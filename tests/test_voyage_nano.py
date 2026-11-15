@@ -59,7 +59,9 @@ def test_failed_nano_uses_normal_hosted_query(monkeypatch, failure):
         with provider() as p:
             p._make_request = Mock(return_value=[[2]])
             assert p.generate_query_embedding("question") == [2]
-            p._make_request.assert_called_once_with(["question"], input_type="query")
+            p._make_request.assert_called_once_with(
+                ["question"], input_type="query", max_wait=p.query_max_retry_wait
+            )
 
 
 def test_nano_uses_query_prefix_and_normalizes_after_dimension_cut():
