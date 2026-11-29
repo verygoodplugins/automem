@@ -1,0 +1,199 @@
+# Install Smoke Test
+#
+# Clean-room Docker Compose verification for AutoMem.
+# Boots FalkorDB, Qdrant, and the Flask API from scratch, waits for /health,
+# stores one memory, recalls it, records time-to-first-memory in
+# $GITHUB_STEP_SUMMARY, and tears down all containers and volumes.
+
+name: Install Smoke Test
+
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - requirements.txt
+      - app.py
+      - "automem/**"
+      - ".github/workflows/install-smoke.yml"
+  pull_request:
+    branches: [main, develop]
+    paths:
+      - Dockerfile
+      - docker-compose.yml
+      - requirements.txt
+      - app.py
+      - "automem/**"
+      - ".github/workflows/install-smoke.yml"
+  workflow_dispatch:
+    inputs:
+      use_prebuilt_image:
+        description: "Pull ghcr.io/verygoodplugins/automem:latest instead of building from Dockerfile"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  clean-room-smoke:
+    name: Clean-room Docker Compose smoke
+    runs-on: ubuntu-latest
+    # Justified at 20 minutes to cover clean image pulls (FalkorDB, Qdrant),
+    # local Flask API image build, first-boot FastEmbed model init, and /health wait.
+    timeout-minutes: 20
+
+    env:
+      AUTOMEM_API_TOKEN: ci-smoke-token
+      ADMIN_API_TOKEN: ci-smoke-admin-token
+      AUTOMEM_API_HOST_PORT: "8001"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Docker Compose availability
+        run: |
+          docker --version
+          docker compose version
+
+      - name: Run clean-room install and time-to-first-memory check
+        id: smoke
+        env:
+          USE_PREBUILT_IMAGE: ${{ inputs.use_prebuilt_image || false }}
+        run: |
+          set -euo pipefail
+
+          START_TS=$(date +%s)
+
+          if [ "${USE_PREBUILT_IMAGE}" = "true" ]; then
+            cat > docker-compose.smoke.yml <<'EOF'
+          services:
+            flask-api:
+              image: ghcr.io/verygoodplugins/automem:latest
+              build: !reset null
+          EOF
+            docker compose -f docker-compose.yml -f docker-compose.smoke.yml pull
+            docker compose -f docker-compose.yml -f docker-compose.smoke.yml up -d
+          else
+            docker compose up -d --build
+          fi
+
+          BOOT_DONE_TS=$(date +%s)
+
+          # Poll /health until both FalkorDB and Qdrant report connected
+          HEALTH_TIMEOUT=180
+          HEALTH_ELAPSED=0
+          HEALTH_OK=0
+          while [ "${HEALTH_ELAPSED}" -lt "${HEALTH_TIMEOUT}" ]; do
+            HEALTH_JSON=$(curl -sf http://127.0.0.1:8001/health || true)
+            if [ -n "${HEALTH_JSON}" ]; then
+              STATUS=$(echo "${HEALTH_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("status",""))' 2>/dev/null || true)
+              FALKOR=$(echo "${HEALTH_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("falkordb",""))' 2>/dev/null || true)
+              QDRANT=$(echo "${HEALTH_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("qdrant",""))' 2>/dev/null || true)
+              if [ "${STATUS}" = "healthy" ] && [ "${FALKOR}" = "connected" ] && [ "${QDRANT}" = "connected" ]; then
+                HEALTH_OK=1
+                echo "Health check passed: ${HEALTH_JSON}"
+                break
+              fi
+            fi
+            sleep 3
+            HEALTH_ELAPSED=$(( $(date +%s) - BOOT_DONE_TS ))
+          done
+
+          if [ "${HEALTH_OK}" -ne 1 ]; then
+            echo "ERROR: AutoMem /health did not reach healthy state within ${HEALTH_TIMEOUT}s"
+            exit 1
+          fi
+
+          HEALTH_TS=$(date +%s)
+
+          # Store 1 memory
+          SMOKE_CONTENT="Clean-room CI install smoke memory token ${GITHUB_RUN_ID:-local}"
+          STORE_RESPONSE=$(curl -sf -X POST http://127.0.0.1:8001/memory \
+            -H "Authorization: Bearer ${AUTOMEM_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"content\": \"${SMOKE_CONTENT}\", \"type\": \"Context\", \"tags\": [\"ci-smoke\"], \"importance\": 0.7}")
+
+          MEMORY_ID=$(echo "${STORE_RESPONSE}" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("status") == "success", d; print(d["memory_id"])')
+          STORE_TS=$(date +%s)
+          echo "Stored memory_id=${MEMORY_ID}"
+
+          # Recall the stored memory (retry briefly in case async embedding is finishing)
+          RECALL_OK=0
+          for attempt in 1 2 3 4 5; do
+            RECALL_RESPONSE=$(curl -sf -G http://127.0.0.1:8001/recall \
+              -H "Authorization: Bearer ${AUTOMEM_API_TOKEN}" \
+              --data-urlencode "query=Clean-room CI install smoke memory" \
+              --data-urlencode "tags=ci-smoke" \
+              --data-urlencode "limit=5" || true)
+
+            if [ -n "${RECALL_RESPONSE}" ] && echo "${RECALL_RESPONSE}" | python3 -c '
+          import json, sys
+          target_id = sys.argv[1]
+          data = json.load(sys.stdin)
+          results = data.get("results") or []
+          matched = any(
+              r.get("id") == target_id
+              or (r.get("memory") or {}).get("id") == target_id
+              for r in results
+          )
+          sys.exit(0 if matched else 1)
+          ' "${MEMORY_ID}"; then
+              RECALL_OK=1
+              break
+            fi
+            sleep 2
+          done
+
+          if [ "${RECALL_OK}" -ne 1 ]; then
+            echo "ERROR: Stored memory ${MEMORY_ID} was not returned by /recall"
+            echo "Last recall payload: ${RECALL_RESPONSE}"
+            exit 1
+          fi
+
+          RECALL_TS=$(date +%s)
+
+          TTFM_SEC=$(( STORE_TS - START_TS ))
+          TOTAL_SEC=$(( RECALL_TS - START_TS ))
+          HEALTH_WAIT_SEC=$(( HEALTH_TS - BOOT_DONE_TS ))
+          COMPOSE_UP_SEC=$(( BOOT_DONE_TS - START_TS ))
+
+          echo "ttfm_sec=${TTFM_SEC}" >> "${GITHUB_OUTPUT}"
+          echo "total_sec=${TOTAL_SEC}" >> "${GITHUB_OUTPUT}"
+          echo "memory_id=${MEMORY_ID}" >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "## Clean-room install smoke summary"
+            echo ""
+            echo "| Metric | Value |"
+            echo "| --- | --- |"
+            echo "| Compose mode | $([ "${USE_PREBUILT_IMAGE}" = "true" ] && echo "prebuilt ghcr.io image" || echo "local Dockerfile build") |"
+            echo "| Compose up duration | ${COMPOSE_UP_SEC}s |"
+            echo "| Health wait duration | ${HEALTH_WAIT_SEC}s |"
+            echo "| Time to first memory | ${TTFM_SEC}s |"
+            echo "| Total store and recall time | ${TOTAL_SEC}s |"
+            echo "| Verified memory ID | \`${MEMORY_ID}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Collect container logs on failure
+        if: failure()
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color --tail=200 || true
+
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: |
+          if [ -f docker-compose.smoke.yml ]; then
+            docker compose -f docker-compose.yml -f docker-compose.smoke.yml down -v --remove-orphans || true
+            rm -f docker-compose.smoke.yml
+          else
+            docker compose down -v --remove-orphans || true
+          fi
