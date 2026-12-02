@@ -1091,3 +1091,52 @@ def test_provider_selection_voyage_input_types_off_sends_no_roles(monkeypatch, v
     kwargs = _init_voyage_with_input_types(monkeypatch, value)
     assert "input_type" not in kwargs
     assert "query_input_type" not in kwargs
+
+
+# ==================== AssetFeedEmbeddingProvider Tests ====================
+
+
+@patch("automem.embedding.assetfeed.httpx.Client")
+def test_assetfeed_roles_batching_and_ordering(mock_httpx_client_class):
+    client = Mock()
+    mock_httpx_client_class.return_value = client
+
+    def post(url, json):
+        response = Mock()
+        response.raise_for_status.return_value = None
+        # Return items out of order to check they are re-sorted by index.
+        response.json.return_value = {
+            "data": [
+                {"index": i, "embedding": [float(json["input"][i][1:])] * 256}
+                for i in reversed(range(len(json["input"])))
+            ]
+        }
+        return response
+
+    client.post.side_effect = post
+    from automem.embedding.assetfeed import AssetFeedEmbeddingProvider
+
+    provider = AssetFeedEmbeddingProvider(api_key="k", dimension=256)
+    texts = [f"t{i}" for i in range(70)]
+    vectors = provider.generate_embeddings_batch(texts)
+    assert [v[0] for v in vectors] == [float(i) for i in range(70)]
+    assert client.post.call_count == 2
+    sent = client.post.call_args_list[0][1]["json"]
+    assert len(sent["input"]) == 64
+    assert sent["input_type"] == "document"
+    assert sent["dimensions"] == 256
+    assert sent["model"] == "assetfeed/assetfeed-embed-v1"
+    provider.generate_query_embedding("t1")
+    assert client.post.call_args[1]["json"]["input_type"] == "query"
+    assert client.post.call_args[0][0].startswith("https://api.assetfeed.com/")
+    assert provider.provider_name() == "assetfeed:assetfeed/assetfeed-embed-v1"
+
+
+def test_assetfeed_rejects_missing_key_and_bad_dimension(monkeypatch):
+    monkeypatch.delenv("ASSETFEED_API_KEY", raising=False)
+    from automem.embedding.assetfeed import AssetFeedEmbeddingProvider
+
+    with pytest.raises(ValueError):
+        AssetFeedEmbeddingProvider()
+    with pytest.raises(ValueError):
+        AssetFeedEmbeddingProvider(api_key="k", dimension=2048)
