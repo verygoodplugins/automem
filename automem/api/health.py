@@ -80,10 +80,23 @@ def create_health_blueprint(
                 # More vectors than memories (orphaned vectors)
                 sync_status = "orphaned_vectors"
 
-        # Overall status considers sync
+        embedding_provider_obj = getattr(state, "embedding_provider", None)
+        embedding_provider_name = (
+            embedding_provider_obj.provider_name()
+            if embedding_provider_obj is not None
+            and hasattr(embedding_provider_obj, "provider_name")
+            else None
+        )
+        placeholder_fallback = bool(getattr(state, "embedding_placeholder_fallback", False))
+
+        # Overall status considers sync and unintended placeholder fallback
         if not graph_available or not qdrant_available:
             status = "degraded"
-        elif sync_status == "drift_detected" or original_text_index in {"unavailable", "failed"}:
+        elif (
+            sync_status == "drift_detected"
+            or original_text_index in {"unavailable", "failed"}
+            or placeholder_fallback
+        ):
             status = "degraded"
         else:
             status = "healthy"
@@ -121,6 +134,8 @@ def create_health_blueprint(
             },
             "embedding": {
                 **state.embedding_stats,
+                "provider": embedding_provider_name,
+                "placeholder_fallback": placeholder_fallback,
                 "queue_depth": state.embedding_queue.qsize() if state.embedding_queue else 0,
                 "pending": len(state.embedding_pending),
                 "inflight": len(state.embedding_inflight),
