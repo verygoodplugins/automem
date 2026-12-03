@@ -102,6 +102,7 @@ def init_embedding_provider(
     if state.embedding_provider is not None:
         return
 
+    state.embedding_placeholder_fallback = False
     provider_config = (os.getenv("EMBEDDING_PROVIDER", "auto") or "auto").strip().lower()
     # Use effective dimension (auto-detected from existing collection or config default).
     # If Qdrant hasn't set it (or config was changed in-process), align to vector_size_config.
@@ -286,6 +287,7 @@ def init_embedding_provider(
         from automem.embedding.placeholder import PlaceholderEmbeddingProvider
 
         state.embedding_provider = PlaceholderEmbeddingProvider(dimension=vector_size)
+        state.embedding_placeholder_fallback = True
         logger.warning(
             "Using placeholder embeddings (no semantic search). "
             "Install fastembed or set VOYAGE_API_KEY/OPENAI_API_KEY for semantic embeddings."
