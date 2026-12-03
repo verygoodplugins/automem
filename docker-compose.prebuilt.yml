@@ -1,0 +1,87 @@
+# docker-compose.prebuilt.yml - Standalone local install using the prebuilt GHCR image.
+#
+# Unlike docker-compose.yml (for source development), this file:
+#   1. Pulls the prebuilt GHCR image instead of building from source (0 B build cache).
+#   2. Omits the `.:/app` bind mount so it can run from any directory containing only
+#      this file and `.env` without shadowing `/app/app.py` inside the container.
+#   3. Binds the API to 127.0.0.1 by default with FLASK_DEBUG=0 and VECTOR_SIZE=768
+#      (BAAI/bge-base-en-v1.5, ~210 MB model, ~68% less API RAM than bge-large).
+
+services:
+  falkordb:
+    # Pinned on purpose: `latest` moved to the 6.0 Rust engine, which cannot load
+    # a volume written by 4.x. Upgrade deliberately, after a backup.
+    image: falkordb/falkordb:v4.20.7
+    ports:
+      - "${AUTOMEM_DB_BIND_ADDRESS:-127.0.0.1}:${FALKORDB_HOST_PORT:-6379}:6379"
+      - "${AUTOMEM_DB_BIND_ADDRESS:-127.0.0.1}:${FALKORDB_BROWSER_HOST_PORT:-3000}:3000"
+    volumes:
+      - falkordb_data:/data
+      - ./backups/falkordb:/backups
+    environment:
+      - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec}
+      - FALKORDB_DATA_PATH=/data
+      - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
+    healthcheck:
+      test: [ "CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:v1.11.3
+    ports:
+      - "${AUTOMEM_DB_BIND_ADDRESS:-127.0.0.1}:${QDRANT_HOST_PORT:-6333}:6333"
+      - "${AUTOMEM_DB_BIND_ADDRESS:-127.0.0.1}:${QDRANT_GRPC_HOST_PORT:-6334}:6334"
+    volumes:
+      - qdrant_data:/qdrant/storage
+      - ./backups/qdrant:/backups
+    restart: unless-stopped
+
+  flask-api:
+    image: ghcr.io/verygoodplugins/automem:${AUTOMEM_IMAGE_TAG:-stable}
+    ports:
+      - "${AUTOMEM_API_BIND_ADDRESS:-127.0.0.1}:${AUTOMEM_API_HOST_PORT:-8001}:8001"
+    environment:
+      FLASK_ENV: production
+      FLASK_DEBUG: "0"
+      PORT: 8001
+      FALKORDB_HOST: falkordb
+      FALKORDB_PORT: 6379
+      FALKORDB_PASSWORD: ${FALKORDB_PASSWORD:-}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:-}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-}
+      QDRANT_ENSURE_PAYLOAD_INDEXES: ${QDRANT_ENSURE_PAYLOAD_INDEXES:-true}
+      AUTOMEM_API_TOKEN: ${AUTOMEM_API_TOKEN:-test-token}
+      ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-test-admin-token}
+      VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
+      VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-4}
+      VOYAGE_INPUT_TYPES: ${VOYAGE_INPUT_TYPES:-query}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
+      OLLAMA_BASE_URL:
+      OLLAMA_MODEL:
+      OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-30}
+      OLLAMA_MAX_RETRIES: ${OLLAMA_MAX_RETRIES:-2}
+      VECTOR_SIZE: ${VECTOR_SIZE:-768}
+      VECTOR_SIZE_AUTODETECT: ${VECTOR_SIZE_AUTODETECT:-true}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-auto}
+      MEMORY_CONTENT_HARD_LIMIT: ${MEMORY_CONTENT_HARD_LIMIT:-2000}
+      MEMORY_AUTO_SUMMARIZE: ${MEMORY_AUTO_SUMMARIZE:-true}
+      AUTOMEM_MODELS_DIR: /root/.config/automem/models
+    depends_on:
+      falkordb:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+    volumes:
+      - fastembed_models:/root/.config/automem/models
+    restart: unless-stopped
+
+volumes:
+  falkordb_data:
+  qdrant_data:
+  fastembed_models:
