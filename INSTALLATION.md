@@ -8,6 +8,7 @@ Complete setup instructions for AutoMem across all environments.
 - [Quick Start](#quick-start)
 - [Deployment](#deployment)
   - [Railway (Recommended)](#railway-recommended)
+  - [Floo](#floo)
   - [Docker Compose (Local)](#docker-compose-local)
   - [Bare API (Development)](#bare-api-development)
 - [Configuration](#configuration)
@@ -360,6 +361,23 @@ curl -X POST https://your-automem.railway.app/memory \
 
 👉 **[Full Railway Guide](docs/RAILWAY_DEPLOYMENT.md)** - Advanced configuration, monitoring, troubleshooting
 👉 **[Post-Deploy Checklist](docs/RAILWAY_DEPLOYMENT.md#post-deploy-checklist)** - Step-by-step verification
+
+---
+
+### Floo
+
+**What is Floo?** A platform for shipping and running production web apps with your agent: hosting, Postgres, auth, scheduled jobs, and storage, managed through the Floo MCP server (`https://api.getfloo.com/mcp`) instead of a hosting dashboard. Floo offers a 7-day free trial; after that, pricing is usage-based.
+
+On Floo, AutoMem runs as the same small group of apps as the Railway setup, using the same pre-built Docker images:
+
+- `automem` — the API (`ghcr.io/verygoodplugins/automem:stable`, port 8001, health check `/health`)
+- `mcp-automem` — the MCP bridge (`ghcr.io/verygoodplugins/mcp-automem:stable`, port 8080)
+- `falkordb` — graph database (`falkordb/falkordb:v4.20.7`, persistent storage at `/var/lib/falkordb/data`)
+- `qdrant` — vector database (`qdrant/qdrant:v1.11.3`, persistent storage at `/qdrant/storage`), or Qdrant Cloud via `QDRANT_URL`/`QDRANT_API_KEY`
+
+Environment variables are identical to the Railway setup; only the internal hostnames change (`FALKORDB_HOST=falkordb`, `QDRANT_HOST=qdrant`, `AUTOMEM_API_URL=http://automem:8001`). `PORT=8001` is required on `automem`, as on Railway.
+
+👉 **[Full Floo Guide](docs/FLOO_DEPLOYMENT.md)** - Service-by-service setup, post-deploy checklist, troubleshooting
 
 ---
 
