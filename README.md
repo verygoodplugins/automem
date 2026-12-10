@@ -152,6 +152,12 @@ Recommended Railway projects run AutoMem as a small service group: `automem` (th
 
 → Full setup: [INSTALLATION.md](INSTALLATION.md#deployment)
 
+### Floo (agent-managed)
+
+Floo runs the same service group (`automem`, `mcp-automem`, `falkordb`, `qdrant`) as apps your agent creates and manages through the Floo MCP server, using the same pre-built Docker images. Connect your agent to `https://api.getfloo.com/mcp` and ask it to deploy AutoMem.
+
+→ Full setup: [docs/FLOO_DEPLOYMENT.md](docs/FLOO_DEPLOYMENT.md)
+
 ### Docker Compose (local)
 
 ```bash
