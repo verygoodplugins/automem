@@ -332,6 +332,37 @@ test("update_memory and delete_memory reject non-UUID ids before calling AutoMem
   assert.deepEqual(requested, [`memory/${id}`, `memory/${id}`]);
 });
 
+test("unauthenticated health probes return only ok or degraded", async () => {
+  const prevUrl = process.env.AUTOMEM_API_URL;
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return originalFetch(url, options);
+    return new Response(
+      JSON.stringify({
+        status: "healthy",
+        falkordb: { graph: "memories", count: 10 },
+        upstream_error: "should-not-leak",
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const app = createApp();
+  try {
+    await withServer(app, async (port) => {
+      const health = await originalFetch(`http://127.0.0.1:${port}/health`);
+      const ready = await originalFetch(`http://127.0.0.1:${port}/ready`);
+      assert.equal(health.status, 200);
+      assert.equal(ready.status, 200);
+      assert.deepEqual(await health.json(), { status: "ok" });
+      assert.deepEqual(await ready.json(), { status: "ok" });
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv("AUTOMEM_API_URL", prevUrl);
+  }
+});
+
 test("upstream health probe does not send a service token", async () => {
   const prevToken = process.env.AUTOMEM_API_TOKEN;
   const prevEndpoint = process.env.AUTOMEM_API_URL;

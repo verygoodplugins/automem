@@ -1864,32 +1864,23 @@ export function createApp() {
   healthProbeTimer.unref?.();
   void probeUpstreamHealth('startup');
 
-  // Liveness probe: returns 200 whenever the Node process is able to serve HTTP.
-  // Upstream AutoMem status is reported in the body for observability but does
-  // NOT gate this endpoint — a bridge should be deployable and able to return
-  // errors to clients even when its upstream is temporarily unavailable.
+  function publicProbeStatus() {
+    return healthState.status === 'healthy' ? 'ok' : 'degraded';
+  }
+
+  // Liveness probe: 200 whenever this process can serve HTTP. The body is only
+  // ok or degraded — upstream DB details stay in the server log.
   // For strict upstream-gated readiness, point your orchestrator at /ready.
   app.get('/health', async (req, res) => {
     if (!healthState.checked_at) {
       void probeUpstreamHealth('request');
     }
 
-    res.status(200).json({
-      status: healthState.status,
-      transports: ['streamable-http', 'sse'],
-      endpoints: { streamableHttp: '/mcp', sse: '/mcp/sse' },
-      upstream: healthState.upstream,
-      upstream_error: healthState.error,
-      upstream_details: healthState.details,
-      checked_at: healthState.checked_at,
-      timestamp: new Date().toISOString(),
-      request_id: req.requestId,
-    });
+    res.status(200).json({ status: publicProbeStatus() });
   });
 
   // Readiness probe: 200 iff upstream is healthy, 503 otherwise.
-  // Use this when the orchestrator should block traffic/deploy on upstream
-  // availability. Not recommended as Railway's healthcheckPath for this bridge.
+  // Not recommended as Railway's healthcheckPath for this bridge.
   app.get('/ready', readyLimiter, async (req, res) => {
     const fresh = typeof healthState.probedAt === 'number'
       && Date.now() - healthState.probedAt < readyCacheTtlMs;
@@ -1897,14 +1888,8 @@ export function createApp() {
       await probeUpstreamHealth('request');
     }
 
-    res.status(healthState.status === 'healthy' ? 200 : 503).json({
-      status: healthState.status,
-      upstream: healthState.upstream,
-      upstream_error: healthState.error,
-      checked_at: healthState.checked_at,
-      timestamp: new Date().toISOString(),
-      request_id: req.requestId,
-    });
+    const status = publicProbeStatus();
+    res.status(status === 'ok' ? 200 : 503).json({ status });
   });
 
 // Helper: validate and extract token from request headers only.
@@ -2017,7 +2002,7 @@ function getAuthToken(req) {
     // Server.connect() starts the SSE transport in current MCP SDK versions.
   } catch (e) {
     log('error', 'mcp_sse_failed', { reqId: req.requestId, error: e?.message || String(e) });
-    try { res.status(500).json({ error: String(e), request_id: req.requestId }); } catch (_) { /* ignore */ }
+    try { res.status(500).json({ error: 'Internal server error', request_id: req.requestId }); } catch (_) { /* ignore */ }
   }
   });
 
@@ -2038,7 +2023,7 @@ function getAuthToken(req) {
     await s.transport.handlePostMessage(req, res, req.body);
   } catch (e) {
     log('error', 'mcp_message_failed', { reqId: req.requestId, sessionId, error: e?.message || String(e) });
-    try { res.status(400).send(String(e)); } catch (_) { /* ignore */ }
+    try { res.status(400).json({ error: 'Bad request', request_id: req.requestId }); } catch (_) { /* ignore */ }
   }
   });
 

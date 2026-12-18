@@ -736,15 +736,7 @@ test("GET /health returns healthy when upstream is reachable", async () => {
       assert.equal(res.status, 200);
 
       const body = await res.json();
-      assert.equal(body.status, "healthy");
-      assert.equal(body.upstream, "reachable");
-      assert.equal(body.upstream_details.status, "healthy");
-      assert.ok(Array.isArray(body.transports));
-      assert.ok(body.transports.includes("streamable-http"));
-      assert.ok(body.transports.includes("sse"));
-      assert.equal(body.endpoints.streamableHttp, "/mcp");
-      assert.equal(body.endpoints.sse, "/mcp/sse");
-      assert.ok(body.request_id);
+      assert.deepEqual(body, { status: "ok" });
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -776,9 +768,7 @@ test("GET /health returns 200 with degraded body when upstream is unreachable", 
       assert.equal(res.status, 200);
 
       const body = await res.json();
-      assert.equal(body.status, "degraded");
-      assert.equal(body.upstream, "unreachable");
-      assert.match(body.upstream_error, /fetch failed/);
+      assert.deepEqual(body, { status: "degraded" });
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -808,9 +798,7 @@ test("GET /ready returns 503 when upstream is unreachable", async () => {
       assert.equal(res.status, 503);
 
       const body = await res.json();
-      assert.equal(body.status, "degraded");
-      assert.equal(body.upstream, "unreachable");
-      assert.match(body.upstream_error, /fetch failed/);
+      assert.deepEqual(body, { status: "degraded" });
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -846,8 +834,7 @@ test("GET /ready returns 200 when upstream is healthy", async () => {
       assert.equal(res.status, 200);
 
       const body = await res.json();
-      assert.equal(body.status, "healthy");
-      assert.equal(body.upstream, "reachable");
+      assert.deepEqual(body, { status: "ok" });
     });
   } finally {
     globalThis.fetch = originalFetch;
