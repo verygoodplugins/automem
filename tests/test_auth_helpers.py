@@ -42,6 +42,24 @@ def test_require_api_token_rejects_mismatch_and_non_string():
         assert caught.value.code == 401
 
 
+def test_require_api_token_compares_non_ascii_without_raising():
+    with pytest.raises(_Abort) as caught:
+        require_api_token(
+            request_obj=_request(),
+            api_token="test-token",
+            extract_api_token_fn=lambda: "café",
+            abort_fn=_abort,
+        )
+    assert caught.value.code == 401
+
+    require_api_token(
+        request_obj=_request(),
+        api_token="café",
+        extract_api_token_fn=lambda: "café",
+        abort_fn=_abort,
+    )
+
+
 def test_require_api_token_skips_health_when_configured():
     require_api_token(
         request_obj=_request(path="/health", endpoint="health.health"),

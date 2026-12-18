@@ -33,7 +33,7 @@ function csvEnv(name) {
 }
 
 function allowedHostnames() {
-  const hosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+  const hosts = new Set(['localhost', '127.0.0.1', '[::1]', 'healthcheck.railway.app']);
   for (const name of ['RAILWAY_PUBLIC_DOMAIN', 'RAILWAY_PRIVATE_DOMAIN']) {
     const value = (process.env[name] || '').trim().toLowerCase();
     if (value) hosts.add(value);

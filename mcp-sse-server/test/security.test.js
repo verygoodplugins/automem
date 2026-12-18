@@ -269,6 +269,9 @@ test("security headers, host, and origin checks", async () => {
     const evilHost = await rawRequest(port, { host: "evil.example" });
     assert.equal(evilHost.statusCode, 403);
 
+    const railwayProbe = await rawRequest(port, { host: "healthcheck.railway.app" });
+    assert.equal(railwayProbe.statusCode, 200);
+
     const evilOrigin = await rawRequest(port, { origin: "https://evil.example" });
     assert.equal(evilOrigin.statusCode, 403);
 

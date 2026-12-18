@@ -8,7 +8,8 @@ from typing import Any, Callable, Optional
 def _tokens_equal(provided: Optional[str], expected: Optional[str]) -> bool:
     if not isinstance(provided, str) or not isinstance(expected, str):
         return False
-    return hmac.compare_digest(provided, expected)
+    # compare_digest rejects non-ASCII str and would turn a bad token into a 500.
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
 
 def _allow_unconfigured_api_token() -> bool:
