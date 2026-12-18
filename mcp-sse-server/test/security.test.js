@@ -59,6 +59,45 @@ test("POST /mcp and GET /mcp/sse return 401 when the caller sends no token", asy
   }
 });
 
+test("query-string tokens are rejected on /mcp and /mcp/sse", async () => {
+  const prevToken = process.env.AUTOMEM_API_TOKEN;
+  process.env.AUTOMEM_API_TOKEN = "server-token-must-not-be-used";
+  try {
+    await withServer(createApp(), async (port) => {
+      for (const query of ["api_key=from-query", "apiKey=from-query", "api_token=from-query"]) {
+        const mcp = await fetch(`http://127.0.0.1:${port}/mcp?${query}`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+          },
+          body: jsonRpcInit(),
+        });
+        assert.equal(mcp.status, 401, query);
+        const body = await mcp.json();
+        assert.equal(body.error.includes("?api_key"), false);
+
+        const sse = await fetch(`http://127.0.0.1:${port}/mcp/sse?${query}`);
+        assert.equal(sse.status, 401, query);
+      }
+
+      const header = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          "X-API-Key": "caller-token",
+        },
+        body: jsonRpcInit(),
+      });
+      assert.equal(header.status, 200);
+    });
+  } finally {
+    if (prevToken === undefined) delete process.env.AUTOMEM_API_TOKEN;
+    else process.env.AUTOMEM_API_TOKEN = prevToken;
+  }
+});
+
 test("update_memory and delete_memory reject non-UUID ids before calling AutoMem", async () => {
   const client = new AutoMemClient({ endpoint: "http://example.test", apiKey: "k" });
   const requested = [];

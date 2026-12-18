@@ -15,6 +15,9 @@ def extract_api_token(request_obj: Any, configured_api_token: Optional[str]) -> 
     if api_key_header:
         return api_key_header.strip()
 
+    # Kept for the documented AutoMem HTTP API (`?api_key=`). No unit test sends
+    # it. Removing it would break INSTALLATION.md and the Railway analyze example,
+    # so the MCP bridge drops query tokens and this API path stays.
     api_key_param = request_obj.args.get("api_key")
     if api_key_param:
         return api_key_param.strip()

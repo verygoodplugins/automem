@@ -1813,10 +1813,11 @@ export function createApp() {
     });
   });
 
-// Helper: validate and extract token from multiple sources
+// Helper: validate and extract token from request headers only.
 /**
- * Resolve the API token from request headers or query params.
- * Order: Bearer Authorization -> X-API-Key/X-API-Token header -> api_key/apiKey/api_token query.
+ * Resolve the API token from headers.
+ * Order: Bearer Authorization -> X-API-Key / X-API-Token.
+ * Query-string tokens are ignored so they cannot land in access logs or Referer.
  */
 function getAuthToken(req) {
   const normalize = (v) => (typeof v === 'string' ? v.trim() : undefined);
@@ -1824,8 +1825,7 @@ function getAuthToken(req) {
   const m = auth ? auth.match(/^Bearer\s+(.+)$/i) : null;
   const bearer = m ? normalize(m[1]) : undefined;
   const headerKey = normalize(req.headers['x-api-key'] || req.headers['x-api-token']);
-  const queryKey = normalize(req.query.api_key || req.query.apiKey || req.query.api_token);
-  return bearer || headerKey || queryKey;
+  return bearer || headerKey;
 }
 
 // Streamable HTTP endpoint (MCP 2025-03-26 protocol)
@@ -1848,7 +1848,7 @@ function getAuthToken(req) {
       const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
       const token = getAuthToken(req);
       if (!token) {
-        return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer, X-API-Key, or ?api_key=)' });
+        return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer or X-API-Key)' });
       }
 
       const client = new AutoMemClient({ endpoint, apiKey: token });
@@ -1887,7 +1887,7 @@ function getAuthToken(req) {
     const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
     const token = getAuthToken(req);
     if (!endpoint) return res.status(500).json({ error: 'AUTOMEM_API_URL not configured' });
-    if (!token) return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer, X-API-Key, or ?api_key=)' });
+    if (!token) return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer or X-API-Key)' });
 
     const client = new AutoMemClient({ endpoint, apiKey: token });
     const server = buildMcpServer(client);

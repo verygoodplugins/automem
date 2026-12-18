@@ -182,11 +182,11 @@ The template includes **mcp-automem**, which exposes AutoMem as an MCP server ov
 
 | Platform          | How to Connect                                                                                 |
 | ----------------- | ---------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | Settings → Connectors → Add Server → `https://your-sse.up.railway.app/mcp?api_token=TOKEN` |
-| **Claude.ai**     | Settings → MCP → `https://your-sse.up.railway.app/mcp?api_token=TOKEN`                     |
-| **Claude Mobile** | Settings → MCP Servers → same URL as above                                                   |
-| **Claude Desktop** | Prefer the same remote MCP URL if you want connector state shared with Claude.ai/iOS        |
-| **ElevenLabs**    | Agent config → MCP → same URL (or use Authorization header)                                  |
+| **ChatGPT**       | Settings → Connectors → Add Server → `https://your-sse.up.railway.app/mcp` with `Authorization: Bearer TOKEN` |
+| **Claude.ai**     | Settings → MCP → `https://your-sse.up.railway.app/mcp` with `Authorization: Bearer TOKEN`                     |
+| **Claude Mobile** | Settings → MCP Servers → same URL and header as above                                                         |
+| **Claude Desktop** | Prefer the same remote MCP URL if you want connector state shared with Claude.ai/iOS                         |
+| **ElevenLabs**    | Agent config → MCP → same URL with an `Authorization: Bearer TOKEN` header                                    |
 
 👉 **See [MCP_SSE.md](MCP_SSE.md)** for detailed setup per platform.
 
