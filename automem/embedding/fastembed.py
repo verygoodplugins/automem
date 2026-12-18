@@ -20,6 +20,48 @@ FASTEMBED_MODELS = {
 }
 
 
+def _is_model_cached(model_name: str, cache_dir: Path) -> bool:
+    """Return True when fastembed can load ``model_name`` from ``cache_dir`` without downloading.
+
+    fastembed keeps a model in the Hugging Face cache layout, in a folder named
+    after the repository it downloads from rather than after the model:
+    ``BAAI/bge-large-en-v1.5`` lives in
+    ``models--qdrant--bge-large-en-v1.5-onnx/snapshots/<revision>/model.onnx``.
+    A model file appears in a snapshot only once its download has finished, so
+    an interrupted download does not count as cached.
+
+    The ``fast-<name>`` folder left by fastembed's storage.googleapis.com
+    fallback does not count either: fastembed tries Hugging Face first and
+    downloads again when the Hugging Face copy is missing.
+
+    This only decides which message is logged, so any failure reads as "not cached".
+    """
+    try:
+        description = next(
+            (
+                model
+                for model in TextEmbedding.list_supported_models()
+                if model["model"].lower() == model_name.lower()
+            ),
+            None,
+        )
+        if description is None:
+            return False
+
+        repo_id = description["sources"]["hf"]
+        files = [description["model_file"], *description.get("additional_files", [])]
+        snapshots = cache_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+        if not snapshots.is_dir():
+            return False
+
+        return any(
+            all((snapshot / name).is_file() for name in files) for snapshot in snapshots.iterdir()
+        )
+    except Exception:
+        logger.debug("Could not check the fastembed cache for %s", model_name, exc_info=True)
+        return False
+
+
 class FastEmbedProvider(EmbeddingProvider):
     """Generates embeddings using local ONNX models via fastembed.
 
@@ -61,19 +103,15 @@ class FastEmbedProvider(EmbeddingProvider):
             )
         cache_dir.mkdir(parents=True, exist_ok=True)
 
-        # Check if model is cached
-        model_dir_name = model_name.replace("/", "--").replace(":", "--")
-        model_cached = any(
-            d.name.startswith(model_dir_name) for d in cache_dir.iterdir() if d.is_dir()
-        )
-
-        if model_cached:
+        if _is_model_cached(model_name, cache_dir):
             logger.info("Loading %s from cache...", model_name)
         else:
+            # The mcp-automem installer reads the first line to show download
+            # progress; keep its wording.
             logger.info(
                 "Downloading %s embedding model (~%s, first time only)\n"
                 "Model will be cached to: %s\n"
-                "This may take 1-2 minutes...",
+                "This can take several minutes on a slow connection...",
                 model_name,
                 self._get_model_size_description(dimension),
                 cache_dir,
