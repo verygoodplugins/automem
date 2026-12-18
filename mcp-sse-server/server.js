@@ -1720,21 +1720,12 @@ export function createApp() {
 
     healthProbePromise = (async () => {
       const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
-      const token = process.env.AUTOMEM_API_TOKEN;
       const requestId = `health-${randomUUID()}`;
 
-      if (!token) {
-        healthState.checked_at = new Date().toISOString();
-        healthState.status = 'degraded';
-        healthState.upstream = 'unconfigured';
-        healthState.details = null;
-        healthState.error = 'AUTOMEM_API_TOKEN not configured';
-        log('warn', 'health_probe_unconfigured', { reqId: requestId, trigger });
-        return healthState;
-      }
-
+      // Upstream /health is exempt from API auth, so the probe must not send a
+      // service token. The bridge does not keep AUTOMEM_API_TOKEN at all.
       try {
-        const client = new AutoMemClient({ endpoint, apiKey: token });
+        const client = new AutoMemClient({ endpoint });
         const result = await client.checkHealth({
           requestId,
           timeoutMs: readIntEnv('HEALTH_TIMEOUT_MS', DEFAULT_HEALTH_TIMEOUT_MS),
@@ -1848,7 +1839,7 @@ function getAuthToken(req) {
       }
 
       const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
-      const token = getAuthToken(req) || process.env.AUTOMEM_API_TOKEN;
+      const token = getAuthToken(req);
       if (!token) {
         return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer, X-API-Key, or ?api_key=)' });
       }
@@ -1887,7 +1878,7 @@ function getAuthToken(req) {
   app.get('/mcp/sse', async (req, res) => {
   try {
     const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
-    const token = getAuthToken(req) || process.env.AUTOMEM_API_TOKEN;
+    const token = getAuthToken(req);
     if (!endpoint) return res.status(500).json({ error: 'AUTOMEM_API_URL not configured' });
     if (!token) return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer, X-API-Key, or ?api_key=)' });
 

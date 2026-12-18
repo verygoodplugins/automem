@@ -687,6 +687,7 @@ test("POST /mcp without Accept header returns error", async () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        Authorization: "Bearer test-token",
         // Missing Accept header
       },
       body: JSON.stringify({
@@ -880,7 +881,7 @@ test("GET /mcp/sse returns an SSE stream and endpoint event", async () => {
 
     const res = await fetch(`http://127.0.0.1:${port}/mcp/sse`, {
       signal: controller.signal,
-      headers: { Accept: "text/event-stream" },
+      headers: { Accept: "text/event-stream", Authorization: "Bearer test-token" },
     });
 
     assert.equal(res.status, 200);

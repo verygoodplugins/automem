@@ -1,0 +1,93 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { createApp } from "../server.js";
+
+async function withServer(app, fn) {
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, "127.0.0.1", () => resolve(s));
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address === "object");
+    return await fn(address.port);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+function jsonRpcInit() {
+  return JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    method: "initialize",
+    params: {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "security-test", version: "1.0" },
+    },
+  });
+}
+
+test("POST /mcp and GET /mcp/sse return 401 when the caller sends no token", async () => {
+  const prevToken = process.env.AUTOMEM_API_TOKEN;
+  const prevEndpoint = process.env.AUTOMEM_API_URL;
+  process.env.AUTOMEM_API_TOKEN = "server-token-must-not-be-used";
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+
+  try {
+    await withServer(createApp(), async (port) => {
+      const mcp = await fetch(`http://127.0.0.1:${port}/mcp`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: jsonRpcInit(),
+      });
+      assert.equal(mcp.status, 401);
+
+      const sse = await fetch(`http://127.0.0.1:${port}/mcp/sse`, {
+        headers: { Accept: "text/event-stream" },
+      });
+      assert.equal(sse.status, 401);
+    });
+  } finally {
+    if (prevToken === undefined) delete process.env.AUTOMEM_API_TOKEN;
+    else process.env.AUTOMEM_API_TOKEN = prevToken;
+    if (prevEndpoint === undefined) delete process.env.AUTOMEM_API_URL;
+    else process.env.AUTOMEM_API_URL = prevEndpoint;
+  }
+});
+
+test("upstream health probe does not send a service token", async () => {
+  const prevToken = process.env.AUTOMEM_API_TOKEN;
+  const prevEndpoint = process.env.AUTOMEM_API_URL;
+  delete process.env.AUTOMEM_API_TOKEN;
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+
+  const originalFetch = globalThis.fetch;
+  let authorization;
+  globalThis.fetch = async (url, options) => {
+    const target = String(url);
+    if (target.startsWith("http://127.0.0.1:")) return originalFetch(url, options);
+    authorization = options?.headers?.Authorization ?? options?.headers?.authorization;
+    return new Response(JSON.stringify({ status: "healthy" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    await withServer(createApp(), async (port) => {
+      const res = await originalFetch(`http://127.0.0.1:${port}/ready`);
+      assert.equal(res.status, 200);
+      assert.equal(authorization, undefined);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevToken === undefined) delete process.env.AUTOMEM_API_TOKEN;
+    else process.env.AUTOMEM_API_TOKEN = prevToken;
+    if (prevEndpoint === undefined) delete process.env.AUTOMEM_API_URL;
+    else process.env.AUTOMEM_API_URL = prevEndpoint;
+  }
+});

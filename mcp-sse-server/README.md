@@ -8,7 +8,7 @@ Express service that bridges the AutoMem HTTP API to MCP over SSE.
 
 ## Env Vars
 - `AUTOMEM_API_URL` (default `http://127.0.0.1:8001`) – AutoMem HTTP base URL.
-- `AUTOMEM_API_TOKEN` – Bearer token for AutoMem HTTP calls (required for MCP).
+- Callers authenticate with `Authorization: Bearer` or `X-API-Key`. The bridge does not read `AUTOMEM_API_TOKEN` and does not accept a missing caller token.
 - `PORT` (optional) – Listener port (default 8080).
 - `AUTOMEM_RECALL_TOKEN_BUDGET` (optional) – Estimated-token budget for one `recall_memory` response (default 18000). Same variable and default as the stdio package.
 

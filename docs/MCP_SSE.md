@@ -129,8 +129,9 @@ If you deployed before the MCP bridge was included, add it manually:
    ```bash
    PORT=8080
    AUTOMEM_API_URL=http://automem.railway.internal:8001
-   AUTOMEM_API_TOKEN=<copy from automem>
    ```
+
+   The bridge does not use `AUTOMEM_API_TOKEN`. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`). Upstream `/health` is unauthenticated, so the readiness probe does not need a service token.
 
    > **Important**: Replace `automem` with your actual AutoMem API service name if different. Check with: `railway variables --service <your-api-service> | grep RAILWAY_PRIVATE_DOMAIN`
 
@@ -432,7 +433,7 @@ retrieve relevant context before answering questions.
 
 ## Security Notes
 
-- **No-token fallback (important)**: the bridge forwards the *client's* token upstream, but when the client sends none it falls back to the bridge service's own `AUTOMEM_API_TOKEN` env var. So **if that env var is set, the bridge is reachable with no client token at all** — the URL alone becomes the credential. A *wrong* client token is still rejected upstream; only a *missing* one triggers the fallback. To **require** a client token (`Authorization: Bearer`, `X-API-Key`, or `?api_token=`), **remove `AUTOMEM_API_TOKEN` from the mcp-sse-server service** — anonymous requests then get `401`. Trade-off: the `/health` upstream probe shares that env var, so removing it makes `/health` report `degraded`/`upstream: unconfigured` (cosmetic — liveness still returns `200` and tokened MCP calls work). A cleaner long-term fix is a dedicated probe token separate from the forwarded client token.
+- **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller omits `Authorization: Bearer` or `X-API-Key`. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong caller token is still rejected by the upstream API.
 - **URL tokens appear in logs**: If using `?api_token=`, be aware tokens may be logged by proxies
 - **Internal networking**: Railway private domains are only accessible within your project
 - **Rate limiting**: Consider adding a reverse proxy with rate limiting for production
