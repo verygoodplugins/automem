@@ -129,8 +129,9 @@ If you deployed before the MCP bridge was included, add it manually:
    ```bash
    PORT=8080
    AUTOMEM_API_URL=http://automem.railway.internal:8001
-   AUTOMEM_API_TOKEN=<copy from automem>
    ```
+
+   The bridge does not use `AUTOMEM_API_TOKEN`. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`). Upstream `/health` is unauthenticated, so the readiness probe does not need a service token.
 
    > **Important**: Replace `automem` with your actual AutoMem API service name if different. Check with: `railway variables --service <your-api-service> | grep RAILWAY_PRIVATE_DOMAIN`
 
@@ -282,19 +283,13 @@ sequenceDiagram
 
 `/mcp` does not rely on server-side Streamable HTTP sessions. The bridge does not return an `Mcp-Session-Id` from initialize, and any incoming session header on `/mcp` is ignored. This matches current remote-client behavior more reliably across ChatGPT, Claude, and other hosted MCP clients.
 
-**Header-based** (preferred when supported):
+Send the AutoMem API token on every request. Query-string tokens are ignored.
 
 ```text
 Authorization: Bearer <AUTOMEM_API_TOKEN>
 ```
 
-**URL-based** (for platforms that only support OAuth):
-
-```url
-https://your-mcp-bridge.up.railway.app/mcp/sse?api_token=<AUTOMEM_API_TOKEN>
-```
-
-> Note: `?api_key=` also works as an alias
+`X-API-Key: <AUTOMEM_API_TOKEN>` is also accepted. `X-API-Token` is an alias of that header.
 
 ---
 
@@ -311,12 +306,13 @@ ChatGPT supports MCP connectors. Use Streamable HTTP if supported, otherwise fal
    - Click `+ Add Server`
    - **Server URL** (try Streamable HTTP first):
      ```url
-     https://your-mcp-bridge.up.railway.app/mcp?api_token=YOUR_TOKEN
+     https://your-mcp-bridge.up.railway.app/mcp
      ```
    - **Fallback** (if Streamable HTTP not supported):
      ```url
-     https://your-mcp-bridge.up.railway.app/mcp/sse?api_token=YOUR_TOKEN
+     https://your-mcp-bridge.up.railway.app/mcp/sse
      ```
+   - **Auth header**: `Authorization: Bearer YOUR_TOKEN` (or `X-API-Key`). A token in the URL is rejected.
 
 3. **Test It**
    - Ask ChatGPT: "Store a memory: I prefer dark mode in all applications"
@@ -329,12 +325,13 @@ ChatGPT supports MCP connectors. Use Streamable HTTP if supported, otherwise fal
 1. Go to Settings → MCP Servers (or similar)
 2. **Server URL** (Streamable HTTP):
    ```url
-   https://your-mcp-bridge.up.railway.app/mcp?api_token=YOUR_TOKEN
+   https://your-mcp-bridge.up.railway.app/mcp
    ```
    Or SSE (if needed):
    ```url
-   https://your-mcp-bridge.up.railway.app/mcp/sse?api_token=YOUR_TOKEN
+   https://your-mcp-bridge.up.railway.app/mcp/sse
    ```
+   Set `Authorization: Bearer YOUR_TOKEN` (or `X-API-Key`). A token in the URL is rejected.
 
 ---
 
@@ -343,25 +340,20 @@ ChatGPT supports MCP connectors. Use Streamable HTTP if supported, otherwise fal
 1. Open Settings → MCP Servers
 2. **Server URL**:
    ```url
-   https://your-mcp-bridge.up.railway.app/mcp?api_token=YOUR_TOKEN
+   https://your-mcp-bridge.up.railway.app/mcp
    ```
+   Set `Authorization: Bearer YOUR_TOKEN`. A token in the URL is rejected.
 
 ---
 
 ### ElevenLabs Agents Setup
 
-ElevenLabs supports custom headers, giving you two options:
-
-**Option 1: Custom Header (Recommended)**
+ElevenLabs supports custom headers:
 
 - **Server URL**: `https://your-mcp-bridge.up.railway.app/mcp/sse`
 - **Custom Header**:
   - Name: `Authorization`
   - Value: `Bearer YOUR_TOKEN`
-
-**Option 2: URL Parameter**
-
-- **Server URL**: `https://your-mcp-bridge.up.railway.app/mcp/sse?api_token=YOUR_TOKEN`
 
 **Using with Voice Agents:**
 ElevenLabs agents can use AutoMem to:
@@ -425,15 +417,13 @@ retrieve relevant context before answering questions.
 
 ### Authentication Errors
 
-- **401 Unauthorized**: Check token matches `AUTOMEM_API_TOKEN` in the AutoMem API service
-- **URL tokens in logs**: Normal for URL-based auth; use header auth if security is critical
+- **401 Unauthorized**: Send `Authorization: Bearer` or `X-API-Key` with the AutoMem API token. Tokens in the query string are not accepted.
 
 ---
 
 ## Security Notes
 
-- **No-token fallback (important)**: the bridge forwards the *client's* token upstream, but when the client sends none it falls back to the bridge service's own `AUTOMEM_API_TOKEN` env var. So **if that env var is set, the bridge is reachable with no client token at all** — the URL alone becomes the credential. A *wrong* client token is still rejected upstream; only a *missing* one triggers the fallback. To **require** a client token (`Authorization: Bearer`, `X-API-Key`, or `?api_token=`), **remove `AUTOMEM_API_TOKEN` from the mcp-sse-server service** — anonymous requests then get `401`. Trade-off: the `/health` upstream probe shares that env var, so removing it makes `/health` report `degraded`/`upstream: unconfigured` (cosmetic — liveness still returns `200` and tokened MCP calls work). A cleaner long-term fix is a dedicated probe token separate from the forwarded client token.
-- **URL tokens appear in logs**: If using `?api_token=`, be aware tokens may be logged by proxies
+- **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller omits `Authorization: Bearer` or `X-API-Key`. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong caller token is still rejected by the upstream API.
 - **Internal networking**: Railway private domains are only accessible within your project
-- **Rate limiting**: Consider adding a reverse proxy with rate limiting for production
+- **Rate limiting**: The bridge limits requests per client IP (`RATE_LIMIT_MAX`, with tighter caps on `/ready` and `/mcp/sse`) and caps concurrent SSE sessions (`MAX_SSE_SESSIONS`). `/ready` reuses a short-lived upstream health cache so probes are not amplified.
 - **Token rotation**: Rotate `AUTOMEM_API_TOKEN` periodically via Railway dashboard

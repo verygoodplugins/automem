@@ -229,7 +229,7 @@ Reference these in AutoMem config via `${{service.<name>.internalHost}}`
 
    - Image: `ghcr.io/verygoodplugins/mcp-automem:stable`
    - Set `AUTOMEM_API_URL` to the internal URL of `automem` (e.g. `http://automem.railway.internal:8001`)
-   - Set `AUTOMEM_API_TOKEN` to the same token as the API service
+   - Do not set `AUTOMEM_API_TOKEN` on the bridge. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`)
    - Generate a public domain so cloud AI clients (ChatGPT, Claude.ai, ElevenLabs) can reach it
 
 #### Step 4: Add the Graph Viewer companion service
@@ -466,7 +466,7 @@ AutoMem loads configuration from:
 
 | Variable            | Description                                     | Default            |
 | ------------------- | ----------------------------------------------- | ------------------ |
-| `AUTOMEM_API_TOKEN` | Required for all endpoints except `/health`     | _unset_ (required) |
+| `AUTOMEM_API_TOKEN` | Required for all endpoints except `/health`. Outside the test suite, an unset token returns 503 instead of leaving the API open. | _unset_ (required) |
 | `ADMIN_API_TOKEN`   | Required for `/admin/*` and enrichment controls | _unset_ (required) |
 
 **Client authentication methods** (in order of preference):

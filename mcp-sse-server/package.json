@@ -8,8 +8,9 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "1.20.0",
-    "express": "^4.19.2"
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "express": "^4.22.3",
+    "express-rate-limit": "^8.7.6"
   },
   "devDependencies": {
     "@verygoodplugins/mcp-automem": "^0.19.3"
