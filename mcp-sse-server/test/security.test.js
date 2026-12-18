@@ -332,6 +332,25 @@ test("update_memory and delete_memory reject non-UUID ids before calling AutoMem
   assert.deepEqual(requested, [`memory/${id}`, `memory/${id}`]);
 });
 
+test("X-Request-Id is reflected only when it matches a short safe token", async () => {
+  const app = createApp();
+  await withServer(app, async (port) => {
+    const ok = await fetch(`http://127.0.0.1:${port}/health`, {
+      headers: { "X-Request-Id": "req_1.ok-ID" },
+    });
+    assert.equal(ok.headers.get("x-request-id"), "req_1.ok-ID");
+
+    for (const bad of ["bad id", "../etc/passwd", "a".repeat(65)]) {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        headers: { "X-Request-Id": bad },
+      });
+      const echoed = res.headers.get("x-request-id");
+      assert.notEqual(echoed, bad);
+      assert.match(echoed, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    }
+  });
+});
+
 test("unauthenticated health probes return only ok or degraded", async () => {
   const prevUrl = process.env.AUTOMEM_API_URL;
   process.env.AUTOMEM_API_URL = "http://upstream.test";

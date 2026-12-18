@@ -73,6 +73,7 @@ function makeRateLimiter(windowMs, limit) {
   });
 }
 const TRANSIENT_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
+const REQUEST_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 function readIntEnv(name, fallback) {
   const raw = process.env[name];
@@ -1741,8 +1742,9 @@ export function createApp() {
     next();
   });
   app.use((req, res, next) => {
-    const requestId = typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
-      ? req.headers['x-request-id'].trim()
+    const supplied = req.headers['x-request-id'];
+    const requestId = typeof supplied === 'string' && REQUEST_ID_RE.test(supplied)
+      ? supplied
       : randomUUID();
     req.requestId = requestId;
     res.set('X-Request-Id', requestId);
