@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createApp } from "../server.js";
+import { AutoMemClient, createApp } from "../server.js";
 
 async function withServer(app, fn) {
   const server = await new Promise((resolve) => {
@@ -57,6 +57,31 @@ test("POST /mcp and GET /mcp/sse return 401 when the caller sends no token", asy
     if (prevEndpoint === undefined) delete process.env.AUTOMEM_API_URL;
     else process.env.AUTOMEM_API_URL = prevEndpoint;
   }
+});
+
+test("update_memory and delete_memory reject non-UUID ids before calling AutoMem", async () => {
+  const client = new AutoMemClient({ endpoint: "http://example.test", apiKey: "k" });
+  const requested = [];
+  client._request = async (_method, path) => {
+    requested.push(path);
+    return { memory_id: "ignored" };
+  };
+
+  const badIds = ["../", "by-tag", "..", "67c0f41f", `${"a".repeat(30)}..`];
+  for (const memoryId of badIds) {
+    await assert.rejects(() => client.updateMemory({ memory_id: memoryId, content: "x" }), {
+      message: "memory_id must be a valid UUID",
+    });
+    await assert.rejects(() => client.deleteMemory({ memory_id: memoryId }), {
+      message: "memory_id must be a valid UUID",
+    });
+  }
+  assert.deepEqual(requested, []);
+
+  const id = "67c0f41f-3818-48fd-8dac-af659cbb2a4f";
+  await client.updateMemory({ memory_id: id, content: "x" });
+  await client.deleteMemory({ memory_id: id });
+  assert.deepEqual(requested, [`memory/${id}`, `memory/${id}`]);
 });
 
 test("upstream health probe does not send a service token", async () => {

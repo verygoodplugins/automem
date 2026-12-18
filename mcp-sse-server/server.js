@@ -652,12 +652,19 @@ export class AutoMemClient {
   }
   async updateMemory(args, options) {
     const { memory_id, ...updates } = args;
-    const r = await this._request('PATCH', `memory/${memory_id}`, updates, options);
+    if (typeof memory_id !== 'string' || !isUuidAcceptedByApi(memory_id)) {
+      throw new Error(INVALID_MEMORY_ID_MESSAGE);
+    }
+    const r = await this._request('PATCH', `memory/${encodeURIComponent(memory_id)}`, updates, options);
     return { memory_id: r.memory_id || memory_id, message: r.message || 'Memory updated successfully' };
   }
   async deleteMemory(args, options) {
-    const r = await this._request('DELETE', `memory/${args.memory_id}`, undefined, options);
-    return { memory_id: r.memory_id || args.memory_id, message: r.message || 'Memory deleted successfully' };
+    const memoryId = args.memory_id;
+    if (typeof memoryId !== 'string' || !isUuidAcceptedByApi(memoryId)) {
+      throw new Error(INVALID_MEMORY_ID_MESSAGE);
+    }
+    const r = await this._request('DELETE', `memory/${encodeURIComponent(memoryId)}`, undefined, options);
+    return { memory_id: r.memory_id || memoryId, message: r.message || 'Memory deleted successfully' };
   }
   async checkHealth(options = {}) {
     return this._request('GET', 'health', undefined, {
