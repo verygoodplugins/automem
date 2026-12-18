@@ -425,5 +425,5 @@ retrieve relevant context before answering questions.
 
 - **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller omits `Authorization: Bearer` or `X-API-Key`. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong caller token is still rejected by the upstream API.
 - **Internal networking**: Railway private domains are only accessible within your project
-- **Rate limiting**: Consider adding a reverse proxy with rate limiting for production
+- **Rate limiting**: The bridge limits requests per client IP (`RATE_LIMIT_MAX`, with tighter caps on `/ready` and `/mcp/sse`) and caps concurrent SSE sessions (`MAX_SSE_SESSIONS`). `/ready` reuses a short-lived upstream health cache so probes are not amplified.
 - **Token rotation**: Rotate `AUTOMEM_API_TOKEN` periodically via Railway dashboard

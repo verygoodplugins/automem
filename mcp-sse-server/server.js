@@ -7,17 +7,35 @@
 //   GET  /health        -> Health probe
 
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
 const DEFAULT_UPSTREAM_MAX_RETRIES = 2;
 const DEFAULT_HEALTH_TIMEOUT_MS = 5000;
 const DEFAULT_HEALTH_PROBE_INTERVAL_MS = 30000;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
+const DEFAULT_JSON_BODY_LIMIT = '1mb';
+const DEFAULT_MAX_SSE_SESSIONS = 100;
+const DEFAULT_READY_CACHE_TTL_MS = 8_000;
+
+function makeRateLimiter(windowMs, limit) {
+  return rateLimit({
+    windowMs,
+    limit,
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    ipv6Subnet: 64,
+    handler(req, res) {
+      res.status(429).json({ error: 'Too many requests', request_id: req.requestId });
+    },
+  });
+}
 const TRANSIENT_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
 
 function readIntEnv(name, fallback) {
@@ -29,6 +47,16 @@ function readIntEnv(name, fallback) {
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function hashAuthToken(token) {
+  return createHash('sha256').update(token, 'utf8').digest();
+}
+
+function authTokenMatches(token, expectedHash) {
+  if (typeof token !== 'string' || !Buffer.isBuffer(expectedHash)) return false;
+  const actual = hashAuthToken(token);
+  return actual.length === expectedHash.length && timingSafeEqual(actual, expectedHash);
 }
 
 function log(level, msg, extra = {}) {
@@ -1668,7 +1696,8 @@ export function buildMcpServer(client) {
 
 export function createApp() {
   const app = express();
-  app.use(express.json({ limit: '4mb' }));
+  const trustProxyHops = readIntEnv('TRUST_PROXY_HOPS', 1);
+  if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
   app.use((req, res, next) => {
     const requestId = typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
       ? req.headers['x-request-id'].trim()
@@ -1678,6 +1707,12 @@ export function createApp() {
     next();
   });
 
+  const rateWindowMs = Math.max(1, readIntEnv('RATE_LIMIT_WINDOW_MS', DEFAULT_RATE_LIMIT_WINDOW_MS));
+  const readyLimiter = makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_READY_MAX', 30)));
+  const sseLimiter = makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_SSE_MAX', 20)));
+  app.use(makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_MAX', 300))));
+  app.use(express.json({ limit: process.env.JSON_BODY_LIMIT || DEFAULT_JSON_BODY_LIMIT }));
+
   // Expose Mcp-Session-Id header for browser-based clients
   app.use((req, res, next) => {
     res.set('Access-Control-Expose-Headers', 'Mcp-Session-Id');
@@ -1686,6 +1721,8 @@ export function createApp() {
 
   // In-memory session store for legacy SSE only.
   const sessions = new Map();
+  const maxSseSessions = Math.max(1, readIntEnv('MAX_SSE_SESSIONS', DEFAULT_MAX_SSE_SESSIONS));
+  const readyCacheTtlMs = readIntEnv('READY_CACHE_TTL_MS', DEFAULT_READY_CACHE_TTL_MS);
 
   // Sweep abandoned SSE sessions every 5 minutes (1-hour idle TTL).
   // A quiet but connected stream is still live; disconnects clean up immediately.
@@ -1719,6 +1756,7 @@ export function createApp() {
     upstream: 'unknown',
     details: null,
     error: null,
+    probedAt: null,
   };
   let healthProbePromise = null;
 
@@ -1758,6 +1796,7 @@ export function createApp() {
         log('warn', 'health_probe_failed', { reqId: requestId, trigger, error: healthState.error });
       }
 
+      healthState.probedAt = Date.now();
       return healthState;
     })();
 
@@ -1800,8 +1839,12 @@ export function createApp() {
   // Readiness probe: 200 iff upstream is healthy, 503 otherwise.
   // Use this when the orchestrator should block traffic/deploy on upstream
   // availability. Not recommended as Railway's healthcheckPath for this bridge.
-  app.get('/ready', async (req, res) => {
-    await probeUpstreamHealth('request');
+  app.get('/ready', readyLimiter, async (req, res) => {
+    const fresh = typeof healthState.probedAt === 'number'
+      && Date.now() - healthState.probedAt < readyCacheTtlMs;
+    if (!fresh) {
+      await probeUpstreamHealth('request');
+    }
 
     res.status(healthState.status === 'healthy' ? 200 : 503).json({
       status: healthState.status,
@@ -1882,12 +1925,15 @@ function getAuthToken(req) {
   });
 
 // SSE endpoint (deprecated HTTP+SSE protocol 2024-11-05)
-  app.get('/mcp/sse', async (req, res) => {
+  app.get('/mcp/sse', sseLimiter, async (req, res) => {
   try {
     const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
     const token = getAuthToken(req);
     if (!endpoint) return res.status(500).json({ error: 'AUTOMEM_API_URL not configured' });
     if (!token) return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer or X-API-Key)' });
+    if (sessions.size >= maxSseSessions) {
+      return res.status(503).json({ error: 'SSE session limit reached', request_id: req.requestId });
+    }
 
     const client = new AutoMemClient({ endpoint, apiKey: token });
     const server = buildMcpServer(client);
@@ -1905,7 +1951,15 @@ function getAuthToken(req) {
       clearInterval(heartbeat);
       sessions.delete(transport.sessionId);
     });
-    sessions.set(transport.sessionId, { transport, server, res, heartbeat, type: 'sse', lastAccess: Date.now() });
+    sessions.set(transport.sessionId, {
+      transport,
+      server,
+      res,
+      heartbeat,
+      type: 'sse',
+      lastAccess: Date.now(),
+      tokenHash: hashAuthToken(token),
+    });
     log('info', 'mcp_session_initialized', { reqId: req.requestId, sessionId: transport.sessionId, transport: 'sse' });
 
     // Server.connect() starts the SSE transport in current MCP SDK versions.
@@ -1924,6 +1978,9 @@ function getAuthToken(req) {
     log('warn', 'mcp_unknown_session', { reqId: req.requestId, sessionId });
     return res.status(404).send('Session not found');
   }
+  if (!authTokenMatches(getAuthToken(req), s.tokenHash)) {
+    return res.status(401).json({ error: 'Unauthorized', request_id: req.requestId });
+  }
   s.lastAccess = Date.now();
   try {
     await s.transport.handlePostMessage(req, res, req.body);
@@ -1931,6 +1988,14 @@ function getAuthToken(req) {
     log('error', 'mcp_message_failed', { reqId: req.requestId, sessionId, error: e?.message || String(e) });
     try { res.status(400).send(String(e)); } catch (_) { /* ignore */ }
   }
+  });
+
+  app.use((err, req, res, next) => {
+    if (err?.status === 413 || err?.type === 'entity.too.large') {
+      res.status(413).json({ error: 'Payload too large', request_id: req.requestId });
+      return;
+    }
+    next(err);
   });
 
   return app;

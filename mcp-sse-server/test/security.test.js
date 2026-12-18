@@ -98,6 +98,160 @@ test("query-string tokens are rejected on /mcp and /mcp/sse", async () => {
   }
 });
 
+test("POST /mcp/messages rejects a missing or different token", async () => {
+  const prevEndpoint = process.env.AUTOMEM_API_URL;
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return originalFetch(url, options);
+    return new Response(JSON.stringify({ status: "healthy" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    await withServer(createApp(), async (port) => {
+      const controller = new AbortController();
+      const sse = await originalFetch(`http://127.0.0.1:${port}/mcp/sse`, {
+        headers: { Authorization: "Bearer caller-token", Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      assert.equal(sse.status, 200);
+      const reader = sse.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (!buf.includes("event: endpoint")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+      }
+      const match = buf.match(/data: ([^\n]+)/);
+      assert.ok(match, buf);
+      const endpoint = match[1];
+
+      const post = (headers) =>
+        originalFetch(`http://127.0.0.1:${port}${endpoint}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", ...headers },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }),
+        });
+
+      assert.equal((await post({})).status, 401);
+      assert.equal((await post({ Authorization: "Bearer other-token" })).status, 401);
+      assert.equal((await post({ Authorization: "Bearer caller-token" })).status, 202);
+      controller.abort();
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevEndpoint === undefined) delete process.env.AUTOMEM_API_URL;
+    else process.env.AUTOMEM_API_URL = prevEndpoint;
+  }
+});
+
+function restoreEnv(name, previous) {
+  if (previous === undefined) delete process.env[name];
+  else process.env[name] = previous;
+}
+
+test("/ready is rate limited and caches the upstream probe", async () => {
+  const prevUrl = process.env.AUTOMEM_API_URL;
+  const prevReady = process.env.RATE_LIMIT_READY_MAX;
+  const prevTtl = process.env.READY_CACHE_TTL_MS;
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+  process.env.RATE_LIMIT_READY_MAX = "1";
+  process.env.READY_CACHE_TTL_MS = "60000";
+  const originalFetch = globalThis.fetch;
+  let healthCalls = 0;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return originalFetch(url, options);
+    if (String(url).endsWith("/health")) healthCalls += 1;
+    return new Response(JSON.stringify({ status: "healthy" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const app = createApp();
+  restoreEnv("RATE_LIMIT_READY_MAX", prevReady);
+  restoreEnv("READY_CACHE_TTL_MS", prevTtl);
+
+  try {
+    await withServer(app, async (port) => {
+      const first = await originalFetch(`http://127.0.0.1:${port}/ready`);
+      assert.equal(first.status, 200);
+      const afterFirst = healthCalls;
+      const second = await originalFetch(`http://127.0.0.1:${port}/ready`);
+      assert.equal(second.status, 429);
+      assert.equal(healthCalls, afterFirst);
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv("AUTOMEM_API_URL", prevUrl);
+  }
+});
+
+test("a full SSE session table returns 503", async () => {
+  const prevUrl = process.env.AUTOMEM_API_URL;
+  const prevMax = process.env.MAX_SSE_SESSIONS;
+  process.env.AUTOMEM_API_URL = "http://upstream.test";
+  process.env.MAX_SSE_SESSIONS = "1";
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return originalFetch(url, options);
+    return new Response(JSON.stringify({ status: "healthy" }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const app = createApp();
+  restoreEnv("MAX_SSE_SESSIONS", prevMax);
+
+  try {
+    await withServer(app, async (port) => {
+      const controller = new AbortController();
+      const first = await originalFetch(`http://127.0.0.1:${port}/mcp/sse`, {
+        headers: { Authorization: "Bearer caller-token", Accept: "text/event-stream" },
+        signal: controller.signal,
+      });
+      assert.equal(first.status, 200);
+      const reader = first.body.getReader();
+      let buf = "";
+      const decoder = new TextDecoder();
+      while (!buf.includes("event: endpoint")) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+      }
+      const second = await originalFetch(`http://127.0.0.1:${port}/mcp/sse`, {
+        headers: { Authorization: "Bearer caller-token", Accept: "text/event-stream" },
+      });
+      assert.equal(second.status, 503);
+      controller.abort();
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreEnv("AUTOMEM_API_URL", prevUrl);
+  }
+});
+
+test("JSON bodies over the configured limit are rejected", async () => {
+  const prevLimit = process.env.JSON_BODY_LIMIT;
+  process.env.JSON_BODY_LIMIT = "32";
+  const app = createApp();
+  restoreEnv("JSON_BODY_LIMIT", prevLimit);
+  await withServer(app, async (port) => {
+    const res = await fetch(`http://127.0.0.1:${port}/mcp`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer caller-token",
+      },
+      body: JSON.stringify({ content: "x".repeat(80) }),
+    });
+    assert.equal(res.status, 413);
+  });
+});
+
 test("update_memory and delete_memory reject non-UUID ids before calling AutoMem", async () => {
   const client = new AutoMemClient({ endpoint: "http://example.test", apiKey: "k" });
   const requested = [];
