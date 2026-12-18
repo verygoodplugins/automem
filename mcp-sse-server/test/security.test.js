@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import http from "node:http";
 import { AutoMemClient, createApp } from "../server.js";
 
 async function withServer(app, fn) {
@@ -232,6 +233,60 @@ test("a full SSE session table returns 503", async () => {
     globalThis.fetch = originalFetch;
     restoreEnv("AUTOMEM_API_URL", prevUrl);
   }
+});
+
+function rawRequest(port, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/health",
+        headers: { host: `127.0.0.1:${port}`, ...headers },
+      },
+      (res) => {
+        res.resume();
+        res.on("end", () => resolve(res));
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+test("security headers, host, and origin checks", async () => {
+  const prevOrigins = process.env.MCP_ALLOWED_ORIGINS;
+  delete process.env.MCP_ALLOWED_ORIGINS;
+  const openApp = createApp();
+  restoreEnv("MCP_ALLOWED_ORIGINS", prevOrigins);
+  await withServer(openApp, async (port) => {
+    const res = await rawRequest(port);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.headers["x-powered-by"], undefined);
+    assert.equal(res.headers["x-content-type-options"], "nosniff");
+    assert.equal(res.headers["x-frame-options"], "DENY");
+
+    const evilHost = await rawRequest(port, { host: "evil.example" });
+    assert.equal(evilHost.statusCode, 403);
+
+    const evilOrigin = await rawRequest(port, { origin: "https://evil.example" });
+    assert.equal(evilOrigin.statusCode, 403);
+
+    const sameOrigin = await rawRequest(port, { origin: `http://127.0.0.1:${port}` });
+    assert.equal(sameOrigin.statusCode, 200);
+  });
+
+  process.env.MCP_ALLOWED_ORIGINS = "https://ok.example";
+  const lockedApp = createApp();
+  restoreEnv("MCP_ALLOWED_ORIGINS", prevOrigins);
+  await withServer(lockedApp, async (port) => {
+    const allowed = await rawRequest(port, { origin: "https://ok.example" });
+    assert.equal(allowed.statusCode, 200);
+    const missing = await rawRequest(port);
+    assert.equal(missing.statusCode, 200);
+    const denied = await rawRequest(port, { origin: `http://127.0.0.1:${port}` });
+    assert.equal(denied.statusCode, 403);
+  });
 });
 
 test("JSON bodies over the configured limit are rejected", async () => {

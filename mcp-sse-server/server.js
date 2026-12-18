@@ -9,6 +9,7 @@
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
@@ -23,6 +24,41 @@ const DEFAULT_RATE_LIMIT_WINDOW_MS = 60_000;
 const DEFAULT_JSON_BODY_LIMIT = '1mb';
 const DEFAULT_MAX_SSE_SESSIONS = 100;
 const DEFAULT_READY_CACHE_TTL_MS = 8_000;
+
+function csvEnv(name) {
+  return (process.env[name] || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function allowedHostnames() {
+  const hosts = new Set(['localhost', '127.0.0.1', '[::1]']);
+  for (const name of ['RAILWAY_PUBLIC_DOMAIN', 'RAILWAY_PRIVATE_DOMAIN']) {
+    const value = (process.env[name] || '').trim().toLowerCase();
+    if (value) hosts.add(value);
+  }
+  for (const host of csvEnv('MCP_ALLOWED_HOSTS')) hosts.add(host.toLowerCase());
+  return [...hosts];
+}
+
+function originAllowed(origin, hosts, allowedOrigins) {
+  if (allowedOrigins.length) return allowedOrigins.includes(origin);
+  try {
+    return hosts.includes(new URL(origin).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function originValidation(hosts, allowedOrigins) {
+  return (req, res, next) => {
+    const origin = req.headers.origin;
+    if (origin === undefined) return next();
+    if (typeof origin === 'string' && originAllowed(origin, hosts, allowedOrigins)) return next();
+    res.status(403).json({ error: 'Invalid origin', request_id: req.requestId });
+  };
+}
 
 function makeRateLimiter(windowMs, limit) {
   return rateLimit({
@@ -1696,8 +1732,14 @@ export function buildMcpServer(client) {
 
 export function createApp() {
   const app = express();
+  app.disable('x-powered-by');
   const trustProxyHops = readIntEnv('TRUST_PROXY_HOPS', 1);
   if (trustProxyHops > 0) app.set('trust proxy', trustProxyHops);
+  app.use((req, res, next) => {
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('X-Frame-Options', 'DENY');
+    next();
+  });
   app.use((req, res, next) => {
     const requestId = typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
       ? req.headers['x-request-id'].trim()
@@ -1706,6 +1748,15 @@ export function createApp() {
     res.set('X-Request-Id', requestId);
     next();
   });
+
+  const hosts = allowedHostnames();
+  const allowedOrigins = csvEnv('MCP_ALLOWED_ORIGINS');
+  const transportSecurity = {
+    enableDnsRebindingProtection: true,
+    ...(allowedOrigins.length ? { allowedOrigins } : {}),
+  };
+  app.use(hostHeaderValidation(hosts));
+  app.use(originValidation(hosts, allowedOrigins));
 
   const rateWindowMs = Math.max(1, readIntEnv('RATE_LIMIT_WINDOW_MS', DEFAULT_RATE_LIMIT_WINDOW_MS));
   const readyLimiter = makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_READY_MAX', 30)));
@@ -1899,6 +1950,7 @@ function getAuthToken(req) {
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
+        ...transportSecurity,
       });
 
       res.on('close', () => {
@@ -1940,7 +1992,7 @@ function getAuthToken(req) {
     // Help with proxy buffering before SSE headers are written
     res.set('X-Accel-Buffering', 'no');
     res.set('Cache-Control', 'no-cache, no-transform');
-    const transport = new SSEServerTransport('/mcp/messages', res);
+    const transport = new SSEServerTransport('/mcp/messages', res, transportSecurity);
     await server.connect(transport);
 
     // Prepare session and lifecycle BEFORE sending the endpoint event to avoid race
