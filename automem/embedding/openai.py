@@ -9,6 +9,7 @@ custom gateway.
 import logging
 import os
 from typing import Any, Dict, List, Optional, Sequence, Union
+from urllib.parse import urlparse
 
 from openai import OpenAI
 
@@ -26,7 +27,46 @@ def _is_openai_native(base_url: Optional[str]) -> bool:
     """Return True when *base_url* points at OpenAI's first-party API."""
     if base_url is None:
         return True  # SDK default → api.openai.com
-    return _OPENAI_API_HOST in base_url
+    hostname = (urlparse(base_url).hostname or "").lower()
+    return hostname == _OPENAI_API_HOST
+
+
+def _order_batch_embeddings(
+    data_items: Sequence[Any], expected_count: int, model: str
+) -> List[List[float]]:
+    """Validate batch count and reorder embeddings by ``item.index`` when present."""
+    if len(data_items) != expected_count:
+        raise ValueError(
+            f"OpenAI API returned {len(data_items)} embeddings for "
+            f"{expected_count} input texts (model={model})."
+        )
+
+    has_int_indices = any(
+        isinstance(getattr(item, "index", None), int)
+        and not isinstance(getattr(item, "index", None), bool)
+        for item in data_items
+    )
+    if not has_int_indices:
+        return [item.embedding for item in data_items]
+
+    ordered: List[Optional[List[float]]] = [None] * expected_count
+    for pos, item in enumerate(data_items):
+        idx = getattr(item, "index", None)
+        if not isinstance(idx, int) or isinstance(idx, bool):
+            raise ValueError(
+                "Batch embedding response mixed indexed and unindexed items "
+                f"at position {pos} (model={model})."
+            )
+        if idx < 0 or idx >= expected_count:
+            raise ValueError(
+                f"Batch embedding index {idx} out of range for "
+                f"{expected_count} texts (model={model})."
+            )
+        if ordered[idx] is not None:
+            raise ValueError(f"Duplicate batch embedding index {idx} in response (model={model}).")
+        ordered[idx] = item.embedding
+
+    return [emb for emb in ordered if emb is not None]
 
 
 class OpenAIEmbeddingProvider(EmbeddingProvider):
@@ -109,6 +149,8 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             Exception: If API call fails
         """
         response = self.client.embeddings.create(**self._create_kwargs(text, self.model))
+        if not response.data:
+            raise ValueError(f"OpenAI API returned no embedding data (model={self.model}).")
         embedding = response.data[0].embedding
         if len(embedding) != self._dimension:
             raise ValueError(
@@ -141,7 +183,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             return []
 
         response = self.client.embeddings.create(**self._create_kwargs(texts, self.model))
-        embeddings = [item.embedding for item in response.data]
+        embeddings = _order_batch_embeddings(response.data, len(texts), self.model)
         bad = next((i for i, e in enumerate(embeddings) if len(e) != self._dimension), None)
         if bad is not None:
             raise ValueError(
