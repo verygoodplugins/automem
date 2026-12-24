@@ -108,6 +108,7 @@ The AutoMem Railway template **includes mcp-sse-server by default**. After deplo
 2. Click Settings → Networking → **Generate Domain**
 3. Your MCP URL is: `https://your-mcp-bridge.up.railway.app/mcp` (Streamable HTTP)
    - Legacy SSE: `https://your-mcp-bridge.up.railway.app/mcp/sse`
+4. If the bridge answers `403 Invalid Host`, redeploy it once. It reads its public domain at startup, so a domain added while it was running is unknown to it until it restarts.
 
 Skip to [Client Setup](#client-setup) below.
 
@@ -146,6 +147,7 @@ If you deployed before the MCP bridge was included, add it manually:
 5. **Generate Public Domain**
    - Settings → Networking → Generate Domain
    - Save your URL: `https://your-mcp-bridge.up.railway.app`
+   - If the bridge answers `403 Invalid Host`, redeploy it once so it starts with the domain in place
 
 ---
 
@@ -310,7 +312,7 @@ OAuth is off until you set `MCP_OAUTH_SECRET` on the bridge service. Use at leas
 openssl rand -base64 48
 ```
 
-The bridge also needs to know its public address. On Railway it reads `RAILWAY_PUBLIC_DOMAIN`, so a generated domain needs no extra setting. For a custom domain set `MCP_PUBLIC_URL=https://memory.example.com`. With a secret but no public address, OAuth stays off and the bridge logs `oauth_disabled`.
+The bridge also needs to know its public address. On Railway it reads `RAILWAY_PUBLIC_DOMAIN` at startup, so a generated domain needs no extra setting, only a redeploy if the domain was added after the bridge last started. For a custom domain set `MCP_PUBLIC_URL=https://memory.example.com`. With a secret but no public address, OAuth stays off and the bridge logs `oauth_disabled`.
 
 What happens when a client connects:
 
@@ -462,10 +464,17 @@ retrieve relevant context before answering questions.
 - Some proxies/firewalls may still timeout; check platform-specific limits
 - ElevenLabs has a 30-second idle timeout; ensure heartbeats are reaching client
 
+### 403 "Invalid Host"
+
+The bridge only answers on hostnames it knows: `localhost`, Railway's public and private domains, and anything in `MCP_ALLOWED_HOSTS`.
+
+- **Right after generating a Railway domain**: redeploy the bridge once. It reads `RAILWAY_PUBLIC_DOMAIN` at startup, so a domain added while it was running is not on the list yet.
+- **Custom domain, or a proxy in front**: set `MCP_ALLOWED_HOSTS=memory.example.com` (comma-separated for several).
+
 ### Authentication Errors
 
 - **401 with a static header**: send `Authorization: Bearer` or `X-API-Key` with the AutoMem API token. A token in the URL is not accepted.
-- **401 right after adding an OAuth connector**: check that `MCP_OAUTH_SECRET` is set and that the bridge logged `oauth_enabled` at startup. `oauth_disabled` means it has no public address yet.
+- **401 right after adding an OAuth connector**: check that `MCP_OAUTH_SECRET` is set and that the bridge logged `oauth_enabled` at startup. `oauth_disabled` means it started with no public address. Redeploy it if the domain was added afterwards.
 - **"AutoMem did not accept that token" on the sign-in page**: the value is not the current `AUTOMEM_API_TOKEN` of the AutoMem service.
 - **An OAuth connector asks you to sign in again**: the API token was rotated, the grant was revoked, `MCP_OAUTH_SECRET` changed, or the connection sat unused for 90 days.
 - **`invalid_target` during sign-in**: the connector URL is not exactly `https://<bridge-domain>/mcp`.
