@@ -11,31 +11,48 @@ All notable changes to AutoMem will be documented in this file.
 * **embedding:** Voyage input_type roles via VOYAGE_INPUT_TYPES (off|query|both) ([#289](https://github.com/verygoodplugins/automem/issues/289)) ([f7ac932](https://github.com/verygoodplugins/automem/commit/f7ac9329a586eb6201251e7e5047a72b0ff522a5))
 * **enrichment:** clear derived keys and re-queue enrichment on content PATCH ([#299](https://github.com/verygoodplugins/automem/issues/299)) ([18569b4](https://github.com/verygoodplugins/automem/commit/18569b4a1399c31dea3a8ec63c3082ab32f0dfb2))
 * **mcp-sse:** add OAuth sign-in to the MCP bridge ([#315](https://github.com/verygoodplugins/automem/issues/315)) ([2fbd45b](https://github.com/verygoodplugins/automem/commit/2fbd45bdc440d294588b356cfb9222ec43ac65bc))
+* **mcp-sse:** bring recall_memory to parity with mcp-automem ([#246](https://github.com/verygoodplugins/automem/issues/246)) ([01a17aa](https://github.com/verygoodplugins/automem/commit/01a17aa38e678924c07a51015ef705b8474e2193))
 * **mcp-sse:** client metadata documents and read-only grants ([#317](https://github.com/verygoodplugins/automem/issues/317)) ([18dfe82](https://github.com/verygoodplugins/automem/commit/18dfe82323b0a55e311618fd22b064f6feb59fb2))
+* **mcp-sse:** remove Alexa skill endpoint ([#248](https://github.com/verygoodplugins/automem/issues/248)) ([a578eb8](https://github.com/verygoodplugins/automem/commit/a578eb8968d33f6c8047d742fd327df5dc7a6370))
 * **memory:** backfill original text search index ([#284](https://github.com/verygoodplugins/automem/issues/284)) ([c84e89f](https://github.com/verygoodplugins/automem/commit/c84e89f91e893b229a542ccdeccdd46623b36f41))
 * **memory:** preserve original text for search ([a5172ed](https://github.com/verygoodplugins/automem/commit/a5172ed08012f0c950eb749de02074bd364f1d2d))
 * **memory:** preserve original text for search ([#283](https://github.com/verygoodplugins/automem/issues/283)) ([0f6af30](https://github.com/verygoodplugins/automem/commit/0f6af30affce29ea2813310a1896ded950b15072))
+* **migration:** scope entity creation by category and references ([#276](https://github.com/verygoodplugins/automem/issues/276)) ([3e6f3ea](https://github.com/verygoodplugins/automem/commit/3e6f3ea8771be99db064ed1ce7145c754a79fbc8))
 * **recall:** search indexed original memory text ([#285](https://github.com/verygoodplugins/automem/issues/285)) ([2a52c48](https://github.com/verygoodplugins/automem/commit/2a52c4824ca20ed5ee84fb7860838ce9fdbf5307))
 
 
 ### Bug Fixes
 
 * **api:** keep caller maps out of FalkorDB query parameters ([#294](https://github.com/verygoodplugins/automem/issues/294)) ([1d65782](https://github.com/verygoodplugins/automem/commit/1d65782dc0127088fc4d3bb092d341d08a98d165))
+* **api:** validate memory types and expose reliable diagnostics ([#268](https://github.com/verygoodplugins/automem/issues/268)) ([c174628](https://github.com/verygoodplugins/automem/commit/c174628befd2b9dc76e4d623315fba61179e7b42))
 * **benchmarks:** report task-averaged LongMemEval accuracy ([#286](https://github.com/verygoodplugins/automem/issues/286)) ([933004a](https://github.com/verygoodplugins/automem/commit/933004ab29b5540992bb5ff14dae5722c46726c3))
 * **docker:** pin FalkorDB image to v4.20.7 ([#281](https://github.com/verygoodplugins/automem/issues/281)) ([e6fa4d9](https://github.com/verygoodplugins/automem/commit/e6fa4d9c576f0e04204b6f0dcdc625dfa28e1e6a)), refs [#244](https://github.com/verygoodplugins/automem/issues/244)
+* **embedding:** retry failures and preserve vector payload state ([#265](https://github.com/verygoodplugins/automem/issues/265)) ([ef7ac0d](https://github.com/verygoodplugins/automem/commit/ef7ac0deeb4a9724d4cb91caa4511691285bb9d0))
 * **embedding:** stop announcing a model download on every start ([#307](https://github.com/verygoodplugins/automem/issues/307)) ([85f1d71](https://github.com/verygoodplugins/automem/commit/85f1d71213f5d0fa23c9b8cfe8a05bb7b7774346))
+* **enrichment:** preserve concurrent memory updates ([#269](https://github.com/verygoodplugins/automem/issues/269)) ([e612750](https://github.com/verygoodplugins/automem/commit/e6127506dfd4aee66103b43e54cc32eccb88ea58))
 * **enrichment:** version-guard derived Qdrant metadata writes ([#270](https://github.com/verygoodplugins/automem/issues/270)) ([#295](https://github.com/verygoodplugins/automem/issues/295)) ([8bb8b2f](https://github.com/verygoodplugins/automem/commit/8bb8b2f571665eb91ed9e316241ff85fcd01d96c))
 * **mcp-sse:** align hosted recall and update descriptions with mcp-automem 0.19.3 ([#267](https://github.com/verygoodplugins/automem/issues/267)) ([429ebd2](https://github.com/verygoodplugins/automem/commit/429ebd2b45a35d777034595557d54a8be9805a42))
+* **mcp-sse:** preserve active legacy SSE sessions ([#262](https://github.com/verygoodplugins/automem/issues/262)) ([d6db08b](https://github.com/verygoodplugins/automem/commit/d6db08b5511a4165255974588b580c36a2018f07))
 * **mcp:** close MCP bridge security audit findings ([#312](https://github.com/verygoodplugins/automem/issues/312)) ([70d3c96](https://github.com/verygoodplugins/automem/commit/70d3c96e49336e6d0b49892d0c2b07e71d773c12))
 * **memory:** recognize index construction status ([72af3e6](https://github.com/verygoodplugins/automem/commit/72af3e6d0c8d1e485ab392653b8051b3a960ddf4))
 * **recall:** enforce expansion result limit ([#288](https://github.com/verygoodplugins/automem/issues/288)) ([090b459](https://github.com/verygoodplugins/automem/commit/090b459c61d66b9041f04ad07616c42857a6ebb5))
 * **recall:** keep the search index source out of inline-enriched results ([#318](https://github.com/verygoodplugins/automem/issues/318)) ([d16d03f](https://github.com/verygoodplugins/automem/commit/d16d03f8a5b2ecb633fb816752b19d2d43f7c97a))
+* **recall:** normalize hierarchical tag prefix filters ([#266](https://github.com/verygoodplugins/automem/issues/266)) ([3eaa1f5](https://github.com/verygoodplugins/automem/commit/3eaa1f5d4a622db8d85fa9e5f45519fbb67f8876))
 * **recall:** respect tag scope in inline relations ([#287](https://github.com/verygoodplugins/automem/issues/287)) ([2085de2](https://github.com/verygoodplugins/automem/commit/2085de2224d58d6eb2ac2381f44133f43e66e74b))
+* **recall:** suppress obsolete inline relation payloads ([#273](https://github.com/verygoodplugins/automem/issues/273)) ([fe0d5c3](https://github.com/verygoodplugins/automem/commit/fe0d5c374f1da65d30aaa9311e24647284d22793))
+* **recovery:** preserve existing graph data during Qdrant salvage ([#263](https://github.com/verygoodplugins/automem/issues/263)) ([a641116](https://github.com/verygoodplugins/automem/commit/a641116105e75602c1427c3d1ffb9b7dce6c4729))
+* **runtime:** preserve retries and honor Qdrant safety settings ([#264](https://github.com/verygoodplugins/automem/issues/264)) ([890acd4](https://github.com/verygoodplugins/automem/commit/890acd49c15ec9625556a4acff8c067b7ab82b85))
+
+
+### Performance Improvements
+
+* **entity_quality:** 2x faster validate_entity_slug for repair plans ([#274](https://github.com/verygoodplugins/automem/issues/274)) ([90f41af](https://github.com/verygoodplugins/automem/commit/90f41af722fce2e461a7dd26ac3daab81b135e3d))
 
 
 ### Documentation
 
 * **benchmarks:** make public benchmark claims accurate ([#292](https://github.com/verygoodplugins/automem/issues/292)) ([f73e9f3](https://github.com/verygoodplugins/automem/commit/f73e9f3642ae3dfe7db5766e1bd7d0f5c1351d39))
+* **benchmarks:** publish completed post-merge baseline ([#272](https://github.com/verygoodplugins/automem/issues/272)) ([f47e189](https://github.com/verygoodplugins/automem/commit/f47e1896764b02f31cd6bb2fbc8a26cc35a219ce))
 
 ## [0.16.3](https://github.com/verygoodplugins/automem/compare/v0.16.2...v0.16.3) (2026-11-08)
 
