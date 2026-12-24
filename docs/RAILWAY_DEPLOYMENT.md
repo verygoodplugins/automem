@@ -309,6 +309,8 @@ Run Qdrant inside your Railway project for lower latency (internal networking, n
    - If using GitHub: Connect repository and set root directory
    - If using Docker: Use existing Dockerfile
 
+   > **Note:** Railway detects the repo's `Dockerfile` and builds from it. The repo has no `railway.json` or `railway.toml`: Railway [deprecated Config as Code](https://docs.railway.com/config-as-code) and stops reading those files on 2027-01-01. The health check in step 3 is a service setting that you set yourself.
+
 2. **Configure environment variables**:
 
    **Option A: Variable References (template style)**
