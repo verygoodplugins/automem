@@ -10,8 +10,11 @@ import automem.api.recall as recall_api
 import automem.search.runtime_recall_helpers as helper
 import automem.utils.scoring as scoring
 from automem.api.recall import handle_recall
-from automem.utils.scoring import _compute_metadata_score
+from automem.enrichment.runtime_orchestration import jit_enrich_lightweight
+from automem.utils.scoring import _compute_metadata_score, _parse_metadata_field
+from automem.utils.tags import _compute_tag_prefixes, _normalize_tag_list
 from automem.utils.text import _extract_keywords
+from tests.support.fake_graph import FakeGraph
 
 
 class Node:
@@ -209,6 +212,70 @@ def test_original_channel_runs_with_full_vector_pool_and_history_mode(monkeypatc
         )
     assert calls and calls[0]["include_seen_ids"] == {"same"}
     assert response.get_json()["results"][0]["match_type"] == "keyword"
+
+
+def test_recall_hides_index_source_from_a_result_enriched_inline(monkeypatch):
+    graph = FakeGraph()
+    graph.memories["fresh"] = {
+        "id": "fresh",
+        "content": "short summary",
+        "tags": ["scope"],
+        "metadata": "{}",
+        "original_search_text": "the full original text behind the summary",
+    }
+
+    def enrich_inline(memory_id, properties):
+        return jit_enrich_lightweight(
+            memory_id=memory_id,
+            properties=properties,
+            get_memory_graph_fn=lambda: graph,
+            get_qdrant_client_fn=lambda: None,
+            parse_metadata_field_fn=_parse_metadata_field,
+            normalize_tag_list_fn=_normalize_tag_list,
+            extract_entities_fn=lambda _content: {},
+            slugify_fn=lambda value: value.lower(),
+            compute_tag_prefixes_fn=_compute_tag_prefixes,
+            enrichment_enable_summaries=False,
+            generate_summary_fn=lambda _content, previous: previous,
+            utc_now_fn=lambda: "2026-12-24T00:00:00Z",
+            collection_name="test",
+            logger=Mock(),
+        )
+
+    unenriched = {
+        "id": "fresh",
+        "memory": {"id": "fresh", "content": "short summary", "tags": ["scope"]},
+        "match_type": "vector",
+        "match_score": 0.9,
+        "score": 0.9,
+    }
+    monkeypatch.setattr(
+        recall_api, "_apply_current_state_filter", lambda **kwargs: (kwargs["results"], {})
+    )
+    with app.app.test_request_context(
+        "/recall?query=summary&limit=1&state_mode=history&adaptive_floor=false"
+    ):
+        response = handle_recall(
+            get_memory_graph=lambda: object(),
+            get_qdrant_client=lambda: object(),
+            normalize_tag_list=lambda value: value if isinstance(value, list) else [],
+            normalize_timestamp=lambda value: value,
+            parse_time_expression=lambda _value: (None, None),
+            extract_keywords=_extract_keywords,
+            compute_metadata_score=lambda result, *_args: (float(result.get("match_score", 0)), {}),
+            result_passes_filters=lambda *_args: True,
+            graph_keyword_search=lambda *_a, **_k: [],
+            vector_search=lambda *_a, **_k: [unenriched],
+            vector_filter_only_tag_search=lambda *_a, **_k: [],
+            recall_max_limit=50,
+            logger=Mock(),
+            jit_enrich_fn=enrich_inline,
+        )
+    result = response.get_json()["results"][0]
+    assert result["jit_enriched"] is True
+    assert result["memory"]["enriched"] is True
+    assert "original_search_text" not in result["memory"]
+    assert "original_search_text" in graph.memories["fresh"]
 
 
 def test_current_pool_filters_before_limit_and_reports_original_suppressions(monkeypatch):
