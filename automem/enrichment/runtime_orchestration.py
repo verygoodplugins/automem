@@ -7,6 +7,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from automem.enrichment.runtime_helpers import EnrichmentWritePlan
 from automem.stores.vector_payload import content_fingerprint
 from automem.utils.entity_quality import validate_entity_value
+from automem.utils.graph import _serialize_node
 
 
 class FalkorDBUnavailableError(RuntimeError):
@@ -377,7 +378,9 @@ def jit_enrich_lightweight(
         logger=logger,
     )
     logger.debug("JIT-enriched memory %s (entities=%s)", memory_id, bool(entities))
-    return updated
+    # `updated` holds the raw node properties. Recall puts this object in its response,
+    # so it leaves here in the same public shape as every other recalled memory.
+    return _serialize_node(updated)
 
 
 def enrich_memory(

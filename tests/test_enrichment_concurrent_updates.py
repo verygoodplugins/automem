@@ -180,6 +180,15 @@ def test_jit_returns_latest_untouched_fields_after_concurrent_importance_edit():
     assert updated["type"] == "Decision"
 
 
+def test_jit_returns_the_public_memory_without_the_search_index_source():
+    graph = InterleavingGraph()
+    graph.memories["memory"]["original_search_text"] = "The full text the summary replaced"
+    updated = perform_enrichment(graph, jit=True)
+    assert updated["enriched"] is True
+    assert "original_search_text" not in updated
+    assert graph.memories["memory"]["original_search_text"] == "The full text the summary replaced"
+
+
 class InterleavingVector:
     def __init__(self, *, content_changed=False, legacy=False):
         self.content_changed = content_changed

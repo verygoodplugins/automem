@@ -1,6 +1,8 @@
 """Comprehensive test suite for embedding providers."""
 
+import logging
 import os
+from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -219,6 +221,152 @@ def test_fastembed_provider_model_selection(mock_text_embedding_class):
     provider = FastEmbedProvider(dimension=1024)
     call_kwargs = mock_text_embedding_class.call_args[1]
     assert "bge-large" in call_kwargs["model_name"]
+
+
+# FastEmbed keeps each model in the Hugging Face cache layout, in a folder named
+# after the repository it downloads from, not after the model. The 768 and 1024
+# rows are copied from a real cache directory written by fastembed 0.4.2; the 384
+# row follows the same Hugging Face naming rule.
+FASTEMBED_CACHE_CASES = [
+    pytest.param(
+        384,
+        "BAAI/bge-small-en-v1.5",
+        "models--qdrant--bge-small-en-v1.5-onnx-q",
+        "model_optimized.onnx",
+        "67MB",
+        id="384",
+    ),
+    pytest.param(
+        768,
+        "BAAI/bge-base-en-v1.5",
+        "models--qdrant--bge-base-en-v1.5-onnx-q",
+        "model_optimized.onnx",
+        "210MB",
+        id="768",
+    ),
+    pytest.param(
+        1024,
+        "BAAI/bge-large-en-v1.5",
+        "models--qdrant--bge-large-en-v1.5-onnx",
+        "model.onnx",
+        "1.2GB",
+        id="1024",
+    ),
+]
+
+FASTEMBED_REVISION = "e93b9305e013fdf771b471426516285da0cca188"
+
+
+def _write_fastembed_download(cache_dir, folder, model_file=None):
+    """Lay out a Hugging Face download in ``cache_dir`` the way fastembed leaves it.
+
+    With ``model_file`` the download is finished: the weights are a blob and the
+    snapshot links to it. Without it the download was interrupted: the small
+    files are in the snapshot and the weights are still an ``.incomplete`` blob.
+    """
+    repo = cache_dir / folder
+    blobs = repo / "blobs"
+    snapshot = repo / "snapshots" / FASTEMBED_REVISION
+    blobs.mkdir(parents=True)
+    snapshot.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs" / "main").write_text(FASTEMBED_REVISION)
+
+    (blobs / "1d5c10a5").write_text("{}")
+    (snapshot / "config.json").symlink_to(Path("..") / ".." / "blobs" / "1d5c10a5")
+
+    if model_file is None:
+        (blobs / "523c08e3.incomplete").write_bytes(b"partial")
+    else:
+        (blobs / "523c08e3").write_bytes(b"onnx")
+        (snapshot / model_file).symlink_to(Path("..") / ".." / "blobs" / "523c08e3")
+
+
+def _fastembed_startup_messages(dimension, cache_dir, caplog):
+    """Start the provider against ``cache_dir`` and return what it logged.
+
+    Only the model load (network and ONNX runtime) is stubbed. The registry that
+    says which repository each model is downloaded from stays real.
+    """
+    from fastembed import TextEmbedding as RealTextEmbedding
+
+    from automem.embedding.fastembed import FastEmbedProvider
+
+    with patch("automem.embedding.fastembed.TextEmbedding") as mock_text_embedding_class:
+        mock_text_embedding_class.list_supported_models.side_effect = (
+            RealTextEmbedding.list_supported_models
+        )
+        mock_text_embedding_class.return_value.embed.return_value = iter([[0.0] * dimension])
+        with caplog.at_level(logging.INFO, logger="automem.embedding.fastembed"):
+            FastEmbedProvider(dimension=dimension, cache_dir=cache_dir)
+
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "automem.embedding.fastembed"
+    ]
+
+
+def _download_announcements(messages):
+    return [message for message in messages if message.startswith("Downloading")]
+
+
+@pytest.mark.parametrize("dimension, model, folder, model_file, size", FASTEMBED_CACHE_CASES)
+def test_fastembed_announces_cache_load_when_model_is_cached(
+    dimension, model, folder, model_file, size, tmp_path, caplog
+):
+    """A start with the model already on disk must not announce a download."""
+    _write_fastembed_download(tmp_path, folder, model_file)
+
+    messages = _fastembed_startup_messages(dimension, tmp_path, caplog)
+
+    assert f"Loading {model} from cache..." in messages
+    assert _download_announcements(messages) == []
+
+
+@pytest.mark.parametrize("dimension, model, folder, model_file, size", FASTEMBED_CACHE_CASES)
+def test_fastembed_announces_download_when_cache_is_empty(
+    dimension, model, folder, model_file, size, tmp_path, caplog
+):
+    """A first start announces the download.
+
+    The first line is read by the mcp-automem installer to show progress, so
+    its wording is part of the contract.
+    """
+    messages = _fastembed_startup_messages(dimension, tmp_path, caplog)
+
+    announcements = _download_announcements(messages)
+    assert len(announcements) == 1
+    assert (
+        announcements[0].splitlines()[0]
+        == f"Downloading {model} embedding model (~{size}, first time only)"
+    )
+    assert f"Loading {model} from cache..." not in messages
+
+
+def test_fastembed_announces_download_when_previous_download_was_interrupted(tmp_path, caplog):
+    """A folder without the finished weights is not a cached model.
+
+    fastembed resumes the download in that case, so the start is still a download.
+    """
+    _write_fastembed_download(tmp_path, "models--qdrant--bge-large-en-v1.5-onnx")
+
+    messages = _fastembed_startup_messages(1024, tmp_path, caplog)
+
+    assert len(_download_announcements(messages)) == 1
+    assert "Loading BAAI/bge-large-en-v1.5 from cache..." not in messages
+
+
+def test_fastembed_announces_download_when_only_another_model_is_cached(tmp_path, caplog):
+    """Switching dimension downloads the new model even though the old one is cached."""
+    _write_fastembed_download(
+        tmp_path, "models--qdrant--bge-base-en-v1.5-onnx-q", "model_optimized.onnx"
+    )
+
+    messages = _fastembed_startup_messages(1024, tmp_path, caplog)
+
+    assert len(_download_announcements(messages)) == 1
+    assert "Loading BAAI/bge-large-en-v1.5 from cache..." not in messages
 
 
 def test_fastembed_provider_import_failure():
