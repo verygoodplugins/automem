@@ -37,6 +37,7 @@ function installUpstream() {
     if (path === "/memory" && options.method === "POST") {
       return json(201, { status: "success", memory_id: STORED_ID, message: "Memory stored" });
     }
+    if (path.startsWith("/recall?")) return json(200, { status: "success", results: [], count: 0 });
     if (path.startsWith("/memory/by-tag?")) {
       const tags = new URLSearchParams(path.split("?")[1]).getAll("tags");
       return json(200, { status: "success", tags, count: 0, limit: 1, offset: 0, has_more: false, memories: [] });
@@ -150,12 +151,12 @@ async function openSignIn(base, clientId, challenge, overrides = {}) {
   return { res, html, ticket };
 }
 
-function submitSignIn(base, ticket, apiToken, headers = {}) {
+function submitSignIn(base, ticket, apiToken, headers = {}, fields = {}) {
   return fetch(`${base}/oauth/consent`, {
     method: "POST",
     redirect: "manual",
     headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
-    body: new URLSearchParams({ ticket, api_token: apiToken }),
+    body: new URLSearchParams({ ticket, api_token: apiToken, ...fields }),
   });
 }
 
@@ -170,12 +171,12 @@ async function tokenRequest(base, params) {
 
 // Registers a client, signs in with the API token and stops at the redirect
 // that carries the authorization code.
-async function signInToCode(base, clientOverrides) {
+async function signInToCode(base, clientOverrides, fields) {
   const { body: client } = await register(base, clientOverrides);
   const { verifier, challenge } = pkcePair();
   const { ticket } = await openSignIn(base, client.client_id, challenge);
   assert.ok(ticket, "sign-in page should carry a ticket");
-  const consent = await submitSignIn(base, ticket, API_TOKEN);
+  const consent = await submitSignIn(base, ticket, API_TOKEN, {}, fields);
   assert.equal(consent.status, 303);
   const location = new URL(consent.headers.get("location"));
   return { client, verifier, location, code: location.searchParams.get("code") };
@@ -193,8 +194,8 @@ function exchangeCode(base, { client, verifier, code }, overrides = {}) {
   });
 }
 
-async function signIn(base, clientOverrides) {
-  const pending = await signInToCode(base, clientOverrides);
+async function signIn(base, clientOverrides, fields) {
+  const pending = await signInToCode(base, clientOverrides, fields);
   const exchanged = await exchangeCode(base, pending);
   assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
   return { ...pending, tokens: exchanged.body };
@@ -1049,5 +1050,79 @@ test("every authorization response names the issuer", async () => {
     const back = new URL(res.headers.get("location"));
     assert.equal(back.searchParams.get("error"), "invalid_target");
     assert.equal(back.searchParams.get("iss"), `${PUBLIC_URL}/`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Read-only grants
+// ---------------------------------------------------------------------------
+
+const READ_TOOLS = ["check_database_health", "recall_memory"];
+const WRITE_CALLS = {
+  store_memory: { content: "should not be stored" },
+  update_memory: { memory_id: STORED_ID, content: "should not change" },
+  delete_memory: { memory_id: STORED_ID },
+  associate_memories: { memory1_id: STORED_ID, memory2_id: STORED_ID, type: "RELATES_TO", strength: 0.5 },
+};
+
+const callTool = async (base, token, name, args) =>
+  (await (await mcpPost(base, bearer(token), { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: args } })).json()).result;
+
+async function toolNames(base, headers) {
+  const listed = await (await mcpPost(base, headers, { jsonrpc: "2.0", id: 3, method: "tools/list" })).json();
+  return listed.result.tools.map((tool) => tool.name).sort();
+}
+
+test("the sign-in page offers full access by default and keeps a read-only choice after an error", async () => {
+  await withBridge({}, async ({ base }) => {
+    const { body: client } = await register(base);
+    const { html, ticket } = await openSignIn(base, client.client_id, pkcePair().challenge);
+    assert.match(html, /name="access" value="full" checked/);
+    assert.match(html, /name="access" value="read">/);
+
+    const retry = await submitSignIn(base, ticket, "wrong-token", {}, { access: "read" });
+    assert.equal(retry.status, 401);
+    assert.match(await retry.text(), /name="access" value="read" checked/);
+  });
+});
+
+test("a read-only connection lists and can call only the tools that read", async () => {
+  await withBridge({}, async ({ base, upstream, logs }) => {
+    const { tokens } = await signIn(base, undefined, { access: "read" });
+    assert.deepEqual(await toolNames(base, bearer(tokens.access_token)), READ_TOOLS);
+    assert.equal(logs.find((entry) => entry.msg === "oauth_grant_issued").access, "read");
+
+    upstream.requests.length = 0;
+    for (const [name, args] of Object.entries(WRITE_CALLS)) {
+      const result = await callTool(base, tokens.access_token, name, args);
+      assert.equal(result.isError, true, name);
+      assert.match(result.content[0].text, /read-only/, name);
+    }
+    assert.equal(upstream.requests.length, 0, "a refused write never reaches AutoMem");
+
+    const recalled = await callTool(base, tokens.access_token, "recall_memory", { query: "anything" });
+    assert.notEqual(recalled.isError, true);
+    assert.ok(upstream.requests.some((request) => request.path.startsWith("/recall?")));
+  });
+});
+
+test("read-only survives a refresh, and full connections still get every tool", async () => {
+  await withBridge({}, async ({ base, logs }) => {
+    const readOnly = await signIn(base, undefined, { access: "read" });
+    const refreshed = await tokenRequest(base, {
+      grant_type: "refresh_token",
+      refresh_token: readOnly.tokens.refresh_token,
+      client_id: readOnly.client.client_id,
+      resource: RESOURCE,
+    });
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.deepEqual(await toolNames(base, bearer(refreshed.body.access_token)), READ_TOOLS);
+
+    const full = await signIn(base);
+    assert.equal(logs.filter((entry) => entry.msg === "oauth_grant_issued").at(-1).access, "full");
+    const everything = await toolNames(base, bearer(full.tokens.access_token));
+    assert.equal(everything.length, 6);
+    assert.ok(everything.includes("store_memory") && everything.includes("delete_memory"));
+    assert.deepEqual(await toolNames(base, { "X-API-Key": API_TOKEN }), everything);
   });
 });

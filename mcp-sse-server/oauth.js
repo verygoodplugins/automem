@@ -246,6 +246,9 @@ p { margin: 0 0 12px; }
 label { display: block; margin: 18px 0 6px; font-size: 14px; font-weight: 600; }
 input[type=password] { width: 100%; padding: 10px 12px; border: 1px solid #a8a29e; border-radius: 8px;
   font: inherit; background: transparent; color: inherit; }
+fieldset { margin: 18px 0 0; padding: 0; border: 0; }
+legend { padding: 0; font-size: 14px; font-weight: 600; }
+label.choice { display: flex; gap: 8px; align-items: baseline; margin: 6px 0 0; font-weight: 400; }
 button { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 8px; font: inherit;
   font-weight: 600; background: #1c1917; color: #fff; cursor: pointer; }
 .hint { margin: 16px 0 0; color: #78716c; font-size: 13px; }
@@ -300,12 +303,14 @@ function describeApp(clientName, clientId) {
   return clientName ? `An app calling itself <strong>${escapeHtml(clientName)}</strong>` : 'An app';
 }
 
-function sendSignInPage(res, status, { clientName, clientId, redirectUri, ticket, error }) {
+function sendSignInPage(res, status, { clientName, clientId, redirectUri, ticket, error, readOnly }) {
+  const choice = (value, checked, text) => '<label class="choice">'
+    + `<input type="radio" name="access" value="${value}"${checked ? ' checked' : ''}> ${text}</label>`;
   const app = describeApp(clientName, clientId);
   const where = escapeHtml(describeRedirect(redirectUri));
   sendPage(res, status, [
     '<h1>Connect to AutoMem</h1>',
-    `<p>${app} wants to read and write your AutoMem memories.</p>`,
+    `<p>${app} wants to connect to your AutoMem memories.</p>`,
     `<p class="where">After you sign in you go back to <strong>${where}</strong>. `
       + 'Only continue if you started this from that app.</p>',
     error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : '',
@@ -314,6 +319,11 @@ function sendSignInPage(res, status, { clientName, clientId, redirectUri, ticket
     '<label for="api_token">AutoMem API token</label>',
     '<input id="api_token" name="api_token" type="password" required autofocus '
       + 'autocomplete="off" autocapitalize="off" spellcheck="false">',
+    '<fieldset>',
+    '<legend>What this app may do</legend>',
+    choice('full', !readOnly, 'Read and write: recall, store, update and delete memories'),
+    choice('read', readOnly, 'Read only: recall memories, nothing else'),
+    '</fieldset>',
     '<button type="submit">Connect</button>',
     '</form>',
     '<p class="hint">This is <code>AUTOMEM_API_TOKEN</code> from your AutoMem service. '
@@ -434,9 +444,12 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
     },
   };
 
-  function issueTokens({ grantId, clientTag, apiToken, signedInAt }) {
+  // r marks a read-only grant. It is copied from the code into every token
+  // and on through each refresh, so a grant never gains access later.
+  function issueTokens({ g: grantId, c: clientTag, t: apiToken, s: signedInAt, r }) {
     const now = Date.now();
     const claims = { g: grantId, c: clientTag, a: resourceTag, t: apiToken, s: signedInAt };
+    if (r === 1) claims.r = 1;
     return {
       access_token: sealer.seal(KIND.access, { ...claims, e: now + config.accessTtlMs }),
       token_type: 'Bearer',
@@ -513,7 +526,7 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
       if (!grantUsable(payload)) {
         throw new InvalidGrantError('Authorization code is invalid or expired');
       }
-      return issueTokens({ grantId: payload.g, clientTag: payload.c, apiToken: payload.t, signedInAt: payload.s });
+      return issueTokens(payload);
     },
 
     async exchangeRefreshToken(client, refreshToken, _scopes, resource) {
@@ -539,7 +552,7 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
       if (verdict !== 'valid') {
         throw new ServerError('AutoMem is not reachable right now; retry the refresh');
       }
-      return issueTokens({ grantId: payload.g, clientTag: payload.c, apiToken: payload.t, signedInAt: payload.s });
+      return issueTokens(payload);
     },
 
     async revokeToken(client, request) {
@@ -561,7 +574,14 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
       sendMessagePage(res, 400, 'This sign-in link has expired', 'Go back to your app and connect again.');
       return;
     }
-    const page = { clientName: ticket.n, clientId: ticket.c, redirectUri: ticket.u, ticket: req.body.ticket };
+    const readOnly = req.body.access === 'read';
+    const page = {
+      clientName: ticket.n,
+      clientId: ticket.c,
+      redirectUri: ticket.u,
+      ticket: req.body.ticket,
+      readOnly,
+    };
     const apiToken = typeof req.body.api_token === 'string' ? req.body.api_token.trim() : '';
     if (!apiToken) {
       sendSignInPage(res, 400, { ...page, error: 'Enter your AutoMem API token.' });
@@ -591,11 +611,13 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
       t: apiToken,
       s: now,
       e: now + CODE_TTL_MS,
+      ...(readOnly ? { r: 1 } : {}),
     });
     log('info', 'oauth_grant_issued', {
       reqId: req.requestId,
       grantId,
       clientName: ticket.n || null,
+      access: readOnly ? 'read' : 'full',
       redirect: describeRedirect(ticket.u),
     });
 
@@ -664,7 +686,7 @@ export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
       if (!payload || payload.e < Date.now() || payload.a !== resourceTag || !grantUsable(payload)) {
         return null;
       }
-      return { apiKey: payload.t, grantId: payload.g };
+      return { apiKey: payload.t, grantId: payload.g, readOnly: payload.r === 1 };
     },
 
     /** WWW-Authenticate value for a 401 on /mcp. */
