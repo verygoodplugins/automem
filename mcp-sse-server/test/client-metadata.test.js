@@ -157,15 +157,24 @@ test("the connection is offered every checked address, and IPv4 when it must pic
 
 test("slow name resolution counts against the time limit", async () => {
   let requests = 0;
+  let slowLookup;
   const started = Date.now();
-  await assert.rejects(
-    fetchClientDocument(CLIENT_ID, {
-      lookup: () => new Promise((resolve) => setTimeout(() => resolve([PUBLIC_ADDRESS]), 2_000).unref()),
-      request: () => { requests += 1; throw new Error("must not be called"); },
-      timeoutMs: 100,
-    }),
-    (error) => error.transient === true,
-  );
+  try {
+    await assert.rejects(
+      fetchClientDocument(CLIENT_ID, {
+        // The slow lookup holds the process open, as a listening server does. The
+        // limit's own timer never does, so on Node 22 and older nothing else would.
+        lookup: () => new Promise((resolve) => {
+          slowLookup = setTimeout(() => resolve([PUBLIC_ADDRESS]), 2_000);
+        }),
+        request: () => { requests += 1; throw new Error("must not be called"); },
+        timeoutMs: 100,
+      }),
+      (error) => error.transient === true,
+    );
+  } finally {
+    clearTimeout(slowLookup);
+  }
   assert.ok(Date.now() - started < 1_000, "gave up at the limit, not when the lookup came back");
   assert.equal(requests, 0);
 });
