@@ -1734,7 +1734,7 @@ export function buildMcpServer(client) {
   return server;
 }
 
-export function createApp() {
+export function createApp({ fetchClientDocument } = {}) {
   const app = express();
   app.disable('x-powered-by');
   const trustProxyHops = readIntEnv('TRUST_PROXY_HOPS', 1);
@@ -1761,6 +1761,7 @@ export function createApp() {
     env: process.env,
     log,
     verifyApiToken: createApiTokenVerifier(upstreamEndpoint),
+    fetchClientDocument,
   });
 
   const hosts = allowedHostnames();

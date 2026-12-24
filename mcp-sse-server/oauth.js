@@ -26,6 +26,7 @@ import {
   InvalidTargetError,
   ServerError,
 } from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { createClientMetadataResolver, parseClientIdUrl } from './client-metadata.js';
 
 const MIN_SECRET_LENGTH = 32;
 const TICKET_TTL_MS = 10 * 60 * 1000;
@@ -289,10 +290,18 @@ function sendMessagePage(res, status, title, message) {
   sendPage(res, status, `<h1>${escapeHtml(title)}</h1>\n<p>${escapeHtml(message)}</p>`);
 }
 
-function sendSignInPage(res, status, { clientName, redirectUri, ticket, error }) {
-  const app = clientName
-    ? `An app calling itself <strong>${escapeHtml(clientName)}</strong>`
-    : 'An app';
+// A URL client id shows which host published the name. A registered client
+// only has what it said about itself.
+function describeApp(clientName, clientId) {
+  const publisher = parseClientIdUrl(clientId)?.host;
+  if (publisher) {
+    return `<strong>${escapeHtml(clientName)}</strong>, published by <strong>${escapeHtml(publisher)}</strong>,`;
+  }
+  return clientName ? `An app calling itself <strong>${escapeHtml(clientName)}</strong>` : 'An app';
+}
+
+function sendSignInPage(res, status, { clientName, clientId, redirectUri, ticket, error }) {
+  const app = describeApp(clientName, clientId);
   const where = escapeHtml(describeRedirect(redirectUri));
   sendPage(res, status, [
     '<h1>Connect to AutoMem</h1>',
@@ -345,8 +354,10 @@ export function createApiTokenVerifier(getEndpoint) {
  * @param {NodeJS.ProcessEnv} options.env
  * @param {(level: string, msg: string, extra?: object) => void} options.log
  * @param {(apiToken: string) => Promise<'valid'|'invalid'|'unavailable'>} options.verifyApiToken
+ * @param {(clientId: string) => Promise<{body: string, maxAge: number|null}>} [options.fetchClientDocument]
+ *   Reads a client metadata document. Defaults to the guarded https fetch.
  */
-export function createOAuth({ env, log, verifyApiToken }) {
+export function createOAuth({ env, log, verifyApiToken, fetchClientDocument }) {
   const config = resolveOAuthConfig(env, log);
   if (!config) return null;
 
@@ -361,8 +372,35 @@ export function createOAuth({ env, log, verifyApiToken }) {
 
   const clientSecretFor = (clientId) => sealer.mac('client-secret', clientId);
 
+  const resolveUrlClient = createClientMetadataResolver({ fetchDocument: fetchClientDocument, validateRedirectUris });
+
+  // A client that names itself with a metadata document URL. It is always a
+  // public client: its document may not ask for a shared secret.
+  async function urlClient(clientId) {
+    try {
+      const found = await resolveUrlClient(clientId);
+      return {
+        ...found,
+        token_endpoint_auth_method: 'none',
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+      };
+    } catch (error) {
+      log('warn', 'oauth_client_document_rejected', {
+        clientId: clientId.slice(0, 200),
+        reason: error?.message || String(error),
+      });
+      // Its host being down is not the client being unknown: let it retry.
+      if (error?.transient) {
+        throw new ServerError('The client metadata document could not be read right now; try again');
+      }
+      return undefined;
+    }
+  }
+
   const clientsStore = {
-    getClient(clientId) {
+    async getClient(clientId) {
+      if (typeof clientId === 'string' && clientId.startsWith('https://')) return urlClient(clientId);
       const payload = sealer.open(KIND.client, clientId);
       if (!payload || !Array.isArray(payload.r)) return undefined;
       const client = {
@@ -441,12 +479,18 @@ export function createOAuth({ env, log, verifyApiToken }) {
       requireThisResource(params.resource);
       const ticket = sealer.seal(KIND.ticket, {
         c: client.client_id,
+        n: client.client_name,
         u: params.redirectUri,
         k: params.codeChallenge,
         st: params.state,
         e: Date.now() + TICKET_TTL_MS,
       });
-      sendSignInPage(res, 200, { clientName: client.client_name, redirectUri: params.redirectUri, ticket });
+      sendSignInPage(res, 200, {
+        clientName: client.client_name,
+        clientId: client.client_id,
+        redirectUri: params.redirectUri,
+        ticket,
+      });
     },
 
     async challengeForAuthorizationCode(client, authorizationCode) {
@@ -510,13 +554,14 @@ export function createOAuth({ env, log, verifyApiToken }) {
   };
 
   async function handleConsent(req, res) {
+    // The ticket was sealed after the client checked out at /authorize, so it
+    // is the record of who asked. Nothing is looked up again here.
     const ticket = sealer.open(KIND.ticket, req.body?.ticket);
-    const client = ticket && ticket.e >= Date.now() ? clientsStore.getClient(ticket.c) : undefined;
-    if (!client) {
+    if (!ticket || ticket.e < Date.now()) {
       sendMessagePage(res, 400, 'This sign-in link has expired', 'Go back to your app and connect again.');
       return;
     }
-    const page = { clientName: client.client_name, redirectUri: ticket.u, ticket: req.body.ticket };
+    const page = { clientName: ticket.n, clientId: ticket.c, redirectUri: ticket.u, ticket: req.body.ticket };
     const apiToken = typeof req.body.api_token === 'string' ? req.body.api_token.trim() : '';
     if (!apiToken) {
       sendSignInPage(res, 400, { ...page, error: 'Enter your AutoMem API token.' });
@@ -540,7 +585,7 @@ export function createOAuth({ env, log, verifyApiToken }) {
     const code = sealer.seal(KIND.code, {
       j: randomUUID(),
       g: grantId,
-      c: tagOf(client.client_id),
+      c: tagOf(ticket.c),
       u: ticket.u,
       k: ticket.k,
       t: apiToken,
@@ -550,13 +595,14 @@ export function createOAuth({ env, log, verifyApiToken }) {
     log('info', 'oauth_grant_issued', {
       reqId: req.requestId,
       grantId,
-      clientName: client.client_name || null,
+      clientName: ticket.n || null,
       redirect: describeRedirect(ticket.u),
     });
 
     const target = new URL(ticket.u);
     target.searchParams.set('code', code);
     if (typeof ticket.st === 'string') target.searchParams.set('state', ticket.st);
+    target.searchParams.set('iss', config.issuer);
     res.set('Cache-Control', 'no-store');
     res.redirect(303, target.href);
   }
@@ -581,7 +627,21 @@ export function createOAuth({ env, log, verifyApiToken }) {
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     revocation_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
+    client_id_metadata_document_supported: true,
+    authorization_response_iss_parameter_supported: true,
   };
+
+  // RFC 9207: every authorization response names the issuer, and that
+  // includes the error redirects the SDK handler builds.
+  function nameIssuer(req, res, next) {
+    const redirect = res.redirect.bind(res);
+    res.redirect = (...args) => {
+      const target = new URL(args.pop());
+      target.searchParams.set('iss', config.issuer);
+      return redirect(...args, target.href);
+    };
+    next();
+  }
 
   return {
     /** Hostname of the public URL, for the Host allowlist. */
@@ -623,7 +683,7 @@ export function createOAuth({ env, log, verifyApiToken }) {
         clientSecretExpirySeconds: 0,
         clientIdGeneration: false,
       }));
-      app.use('/authorize', authorizationHandler({ provider }));
+      app.use('/authorize', nameIssuer, authorizationHandler({ provider }));
       app.use('/token', tokenHandler({ provider }));
       app.use('/revoke', revocationHandler({ provider }));
       app.post(

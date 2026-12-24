@@ -88,13 +88,13 @@ const BASE_ENV = {
   RATE_LIMIT_OAUTH_SIGNIN_MAX: undefined,
 };
 
-async function withBridge(extraEnv, fn) {
+async function withBridge(extraEnv, fn, deps = {}) {
   const restoreEnv = setEnv({ ...BASE_ENV, ...extraEnv });
   const upstream = installUpstream();
   const logs = captureLogs();
   let server;
   try {
-    const app = createApp();
+    const app = createApp(deps);
     server = await new Promise((resolve) => {
       const s = app.listen(0, "127.0.0.1", () => resolve(s));
     });
@@ -906,5 +906,148 @@ test("the legacy SSE endpoint does not take bridge-issued tokens", async () => {
     assert.equal(res.status, 401);
     await res.body?.cancel();
     assert.equal(upstream.requests.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Client metadata documents (URL client ids) and the iss parameter
+// ---------------------------------------------------------------------------
+
+const CIMD_ID = "https://app.example.test/oauth/client.json";
+const cimdDocument = (overrides = {}) => ({
+  client_id: CIMD_ID,
+  client_name: "Example App",
+  redirect_uris: [REDIRECT],
+  token_endpoint_auth_method: "none",
+  ...overrides,
+});
+
+// Stands in for the hosts that publish client metadata documents.
+function documentHost(documents) {
+  const calls = [];
+  return {
+    calls,
+    fetchClientDocument: async (url) => {
+      calls.push(url);
+      const entry = documents[url];
+      if (entry instanceof Error) throw entry;
+      if (!entry) throw Object.assign(new Error("client id URL answered 404"), { transient: false });
+      return { body: JSON.stringify(entry), maxAge: 600 };
+    },
+  };
+}
+
+test("the metadata says URL client ids and the iss parameter are supported", async () => {
+  await withBridge({}, async ({ base }) => {
+    const metadata = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(metadata.client_id_metadata_document_supported, true);
+    assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+    assert.ok(metadata.token_endpoint_auth_methods_supported.includes("none"));
+  });
+});
+
+test("a client known only by its metadata document URL signs in and reaches AutoMem", async () => {
+  const host = documentHost({ [CIMD_ID]: cimdDocument() });
+  await withBridge({}, async ({ base, upstream }) => {
+    const { verifier, challenge } = pkcePair();
+    const { res, html, ticket } = await openSignIn(base, CIMD_ID, challenge);
+    assert.equal(res.status, 200);
+    assert.ok(html.includes("Example App"));
+    assert.ok(html.includes("app.example.test"), "the host that publishes the client should be shown");
+
+    const consent = await submitSignIn(base, ticket, API_TOKEN);
+    assert.equal(consent.status, 303);
+    const code = new URL(consent.headers.get("location")).searchParams.get("code");
+    const client = { client_id: CIMD_ID };
+    const exchanged = await exchangeCode(base, { client, verifier, code });
+    assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
+
+    const stored = await (await mcpPost(base, bearer(exchanged.body.access_token), storeCall)).json();
+    assert.notEqual(stored.result.isError, true);
+    assert.equal(upstream.requests.at(-1).authorization, `Bearer ${API_TOKEN}`);
+
+    const refreshed = await tokenRequest(base, {
+      grant_type: "refresh_token",
+      refresh_token: exchanged.body.refresh_token,
+      client_id: CIMD_ID,
+      resource: RESOURCE,
+    });
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  }, host);
+});
+
+test("a URL client id whose document fails the checks is refused without a redirect", async () => {
+  const dotted = "https://app.example.test/a/../client.json";
+  const host = documentHost({
+    [CIMD_ID]: cimdDocument({ client_id: "https://other.example.test/client.json" }),
+    [dotted]: cimdDocument({ client_id: dotted }),
+  });
+  await withBridge({}, async ({ base, logs }) => {
+    for (const id of [CIMD_ID, "https://missing.example.test/client.json", dotted]) {
+      const { res, html } = await openSignIn(base, id, pkcePair().challenge);
+      assert.equal(res.status, 400, id);
+      assert.equal(JSON.parse(html).error, "invalid_client");
+      assert.equal(res.headers.get("location"), null);
+    }
+    assert.equal(host.calls.includes(dotted), false, "a non-canonical id is never fetched");
+
+    const token = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: "amrt_x", client_id: CIMD_ID });
+    assert.equal(token.status, 400);
+    assert.equal(token.body.error, "invalid_client");
+    assert.ok(logs.some((entry) => entry.msg === "oauth_client_document_rejected"));
+  }, host);
+});
+
+test("when a client's document host is down the answer is a server error, not an unknown client", async () => {
+  const host = documentHost({ [CIMD_ID]: Object.assign(new Error("could not reach the client id URL"), { transient: true }) });
+  await withBridge({}, async ({ base }) => {
+    const { res, html } = await openSignIn(base, CIMD_ID, pkcePair().challenge);
+    assert.equal(res.status, 500);
+    assert.equal(JSON.parse(html).error, "server_error");
+
+    const token = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: "amrt_x", client_id: CIMD_ID });
+    assert.equal(token.status, 500);
+  }, host);
+});
+
+test("a native client's loopback redirect matches on any port, and only its own path", async () => {
+  const id = "https://native.example.test/oauth/client-metadata";
+  const host = documentHost({
+    [id]: cimdDocument({ client_id: id, redirect_uris: ["http://localhost/callback", "http://127.0.0.1/callback"] }),
+  });
+  await withBridge({}, async ({ base }) => {
+    const { verifier, challenge } = pkcePair();
+    const redirect = "http://localhost:53123/callback";
+    const { res, ticket } = await openSignIn(base, id, challenge, { redirect_uri: redirect });
+    assert.equal(res.status, 200);
+
+    const consent = await submitSignIn(base, ticket, API_TOKEN);
+    const location = new URL(consent.headers.get("location"));
+    assert.equal(location.origin + location.pathname, redirect);
+    const exchanged = await exchangeCode(
+      base,
+      { client: { client_id: id }, verifier, code: location.searchParams.get("code") },
+      { redirect_uri: redirect },
+    );
+    assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
+
+    const other = await openSignIn(base, id, challenge, { redirect_uri: "http://localhost:53123/elsewhere" });
+    assert.equal(other.res.status, 400);
+  }, host);
+});
+
+test("every authorization response names the issuer", async () => {
+  await withBridge({}, async ({ base }) => {
+    const pending = await signInToCode(base);
+    assert.equal(pending.location.searchParams.get("iss"), `${PUBLIC_URL}/`);
+
+    // The error redirects the SDK builds carry it too.
+    const { res } = await openSignIn(base, pending.client.client_id, pkcePair().challenge, {
+      resource: "https://elsewhere.example.test/mcp",
+    });
+    assert.equal(res.status, 302);
+    const back = new URL(res.headers.get("location"));
+    assert.equal(back.searchParams.get("error"), "invalid_target");
+    assert.equal(back.searchParams.get("iss"), `${PUBLIC_URL}/`);
   });
 });
