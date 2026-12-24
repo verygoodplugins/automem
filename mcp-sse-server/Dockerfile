@@ -1,15 +1,17 @@
-FROM node:18-slim
+FROM node:22-slim
 
 WORKDIR /app
 
 # Copy package files
 COPY package*.json ./
 
-# Install dependencies
-RUN npm ci --only=production
+# Install production dependencies, then drop root.
+RUN npm ci --omit=dev && chown -R node:node /app
 
 # Copy application code
-COPY server.js ./
+COPY --chown=node:node server.js oauth.js client-metadata.js ./
+
+USER node
 
 # Railway injects PORT automatically
 EXPOSE 8080

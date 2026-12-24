@@ -97,6 +97,8 @@ Once your services are running, Railway pulls new images automatically — no `g
 | `falkordb` | `falkordb/falkordb:latest` | Template default; pin in production |
 
 > **Production recommendation:** For stateful services such as Qdrant and FalkorDB, prefer pinned image versions over mutable tags like `:latest` so Railway redeploys do not unexpectedly roll your database to a new release.
+>
+> **FalkorDB 6.0:** the `latest` tag moved to the 6.0 Rust engine on 2026-09-29, and a volume written by 4.x does not load on it. Stay on a `v4.x` tag until you have a backup and have tested the move on a copy of your data.
 ### How `:stable` is built
 
 Two GitHub Actions workflows publish to GHCR:
@@ -180,11 +182,12 @@ The template includes **mcp-automem**, which exposes AutoMem as an MCP server ov
 
 | Platform          | How to Connect                                                                                 |
 | ----------------- | ---------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | Settings → Connectors → Add Server → `https://your-sse.up.railway.app/mcp?api_token=TOKEN` |
-| **Claude.ai**     | Settings → MCP → `https://your-sse.up.railway.app/mcp?api_token=TOKEN`                     |
-| **Claude Mobile** | Settings → MCP Servers → same URL as above                                                   |
-| **Claude Desktop** | Prefer the same remote MCP URL if you want connector state shared with Claude.ai/iOS        |
-| **ElevenLabs**    | Agent config → MCP → same URL (or use Authorization header)                                  |
+| **Claude** (web, Desktop, mobile) | Settings → Connectors → Add custom connector → `https://your-sse.up.railway.app/mcp`, then OAuth sign-in or an `Authorization: Bearer TOKEN` header |
+| **ChatGPT**       | Add custom MCP server → same URL → OAuth sign-in (needs `MCP_OAUTH_SECRET` on the bridge)                    |
+| **Grok**          | grok.com Connectors → New Connector → Custom → same URL → OAuth sign-in (needs `MCP_OAUTH_SECRET`)           |
+| **ElevenLabs**    | Agent config → MCP → same URL with an `Authorization: Bearer TOKEN` header                                    |
+
+OAuth sign-in is off until you set `MCP_OAUTH_SECRET` on the `mcp-automem` service to 32 or more random characters (`openssl rand -base64 48`). A token in the URL is never accepted.
 
 👉 **See [MCP_SSE.md](MCP_SSE.md)** for detailed setup per platform.
 
@@ -226,7 +229,7 @@ Your tokens were auto-generated during deployment. Find them in:
 
    - Click "+ New Service"
    - Select "Docker Image"
-   - Image: `falkordb/falkordb:latest`
+   - Image: `falkordb/falkordb:v4.20.7`
 
 2. **Add persistent volume** (CRITICAL!)
 
@@ -306,6 +309,8 @@ Run Qdrant inside your Railway project for lower latency (internal networking, n
 
    - If using GitHub: Connect repository and set root directory
    - If using Docker: Use existing Dockerfile
+
+   > **Note:** Railway detects the repo's `Dockerfile` and builds from it. The repo has no `railway.json` or `railway.toml`: Railway [deprecated Config as Code](https://docs.railway.com/config-as-code) and stops reading those files on 2027-01-01. The health check in step 3 is a service setting that you set yourself.
 
 2. **Configure environment variables**:
 
