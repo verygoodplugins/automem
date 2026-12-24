@@ -317,8 +317,8 @@ The bridge also needs to know its public address. On Railway it reads `RAILWAY_P
 What happens when a client connects:
 
 1. The client calls `/mcp` with no token and gets `401` with a `WWW-Authenticate` header that points at `/.well-known/oauth-protected-resource/mcp`.
-2. It reads the metadata, registers itself, and opens `/authorize` in your browser.
-3. The page names the app and shows where you will be sent afterwards. Paste your AutoMem API token and press Connect.
+2. It reads the metadata and says who it is. Claude and ChatGPT do that with the URL of a metadata document they publish, which the bridge fetches and checks. Other clients register with the bridge. Then it opens `/authorize` in your browser.
+3. The page names the app and shows where you will be sent afterwards. For a client with a metadata document it also shows the host that published it. Paste your AutoMem API token and press Connect.
 4. The bridge checks the token against the AutoMem API, then gives the client its own access token (1 hour) and refresh token (90 days, renewed on each use).
 
 The bridge stores nothing. Every value it issues is encrypted with a key derived from `MCP_OAUTH_SECRET`, and the API token travels inside that encryption. The client cannot read it, and the bridge still keeps no AutoMem credential of its own. Connections survive a redeploy as long as the secret stays the same.
@@ -477,6 +477,7 @@ The bridge only answers on hostnames it knows: `localhost`, Railway's public and
 - **401 right after adding an OAuth connector**: check that `MCP_OAUTH_SECRET` is set and that the bridge logged `oauth_enabled` at startup. `oauth_disabled` means it started with no public address. Redeploy it if the domain was added afterwards.
 - **"AutoMem did not accept that token" on the sign-in page**: the value is not the current `AUTOMEM_API_TOKEN` of the AutoMem service.
 - **An OAuth connector asks you to sign in again**: the API token was rotated, the grant was revoked, `MCP_OAUTH_SECRET` changed, or the connection sat unused for 90 days.
+- **`invalid_client` when a client opens the sign-in page**: the bridge could not use the client's metadata document. The log line `oauth_client_document_rejected` gives the reason.
 - **`invalid_target` during sign-in**: the connector URL is not exactly `https://<bridge-domain>/mcp`.
 
 ---
@@ -486,7 +487,8 @@ The bridge only answers on hostnames it knows: `localhost`, Railway's public and
 - **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller sends no credential. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong static token is still rejected by the upstream API.
 - **No tokens in URLs**: query-string tokens are ignored on every endpoint, so they cannot land in access logs or `Referer` headers.
 - **OAuth holds no credential at rest**: with OAuth on, the bridge keeps only `MCP_OAUTH_SECRET`. The API token exists on the bridge only inside a request that presented a valid bridge-issued token. Treat the secret like the API token: anyone with both the secret and a captured token can recover the API token.
-- **The sign-in page is unauthenticated by design**: it grants nothing without the API token, attempts are rate limited per client address (`RATE_LIMIT_OAUTH_SIGNIN_MAX`, default 10 per minute), and it cannot be framed. It shows the app's self-declared name and the address the browser returns to. Only continue if you started the connection from that app.
+- **The sign-in page is unauthenticated by design**: it grants nothing without the API token, attempts are rate limited per client address (`RATE_LIMIT_OAUTH_SIGNIN_MAX`, default 10 per minute), and it cannot be framed. It shows the app's name, the host that published that name when the client has a metadata document, and the address the browser returns to. A name with no host next to it is only what the app said about itself. Only continue if you started the connection from that app.
+- **Client metadata documents are fetched carefully**: a client can name itself with an `https` URL, and the bridge reads the document at that URL. It connects only to public addresses, and to the exact address it checked. It follows no redirects and reads at most 16 KB within 5 seconds. A document that asks for a shared secret, or whose `client_id` is not its own URL, is refused.
 - **Internal networking**: Railway private domains are only accessible within your project
 - **Rate limiting**: The bridge limits requests per client IP (`RATE_LIMIT_MAX`, with tighter caps on `/ready` and `/mcp/sse`) and caps concurrent SSE sessions (`MAX_SSE_SESSIONS`). `/ready` reuses a short-lived upstream health cache so probes are not amplified.
 - **Token rotation**: Rotate `AUTOMEM_API_TOKEN` periodically via Railway dashboard. OAuth clients are asked to sign in again; static-header clients need the new value.
