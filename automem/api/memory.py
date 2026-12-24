@@ -87,6 +87,46 @@ def _enrichment_entity_tags(metadata: Any) -> Set[str]:
     return tags
 
 
+def _memory_properties(graph: Any, memory_id: str) -> Optional[Dict[str, Any]]:
+    """Return the raw graph properties of a memory, or None when it no longer exists."""
+    result = graph.query("MATCH (m:Memory {id: $id}) RETURN m", {"id": memory_id})
+    rows = getattr(result, "result_set", None)
+    if not rows:
+        return None
+    node = rows[0][0]
+    properties = getattr(node, "properties", None)
+    if not isinstance(properties, dict):
+        properties = node if isinstance(node, dict) else {}
+    return properties
+
+
+def _graph_payload_for_content(
+    *, graph: Any, memory_id: str, content: str, logger: Any
+) -> Optional[Dict[str, Any]]:
+    """Build the Qdrant payload from what the graph holds now, if that is still `content`.
+
+    A content PATCH embeds the new text between its graph write and its Qdrant upsert.
+    That takes long enough for another PATCH or an enrichment run to finish, and each
+    of those writes the graph first. Reading the graph again just before the upsert
+    lets the new point carry what they wrote, not the snapshot taken before embedding.
+    Returns None when the memory is gone or a later PATCH has replaced the text.
+    """
+    try:
+        properties = _memory_properties(graph, memory_id)
+    except Exception:
+        logger.exception("Failed to re-read memory %s before its Qdrant upsert", memory_id)
+        return None
+    if not properties or properties.get("content") != content:
+        return None
+    return build_qdrant_payload(properties)
+
+
+def _derived_payload_fields(payload: Dict[str, Any]) -> Any:
+    """The parts of a Qdrant payload that enrichment writes."""
+    metadata = payload.get("metadata") or {}
+    return payload.get("tags"), metadata.get("entities"), metadata.get("enrichment")
+
+
 def _resync_payload_enriched_during_patch(
     *,
     graph: Any,
@@ -94,47 +134,53 @@ def _resync_payload_enriched_during_patch(
     collection_name: str,
     memory_id: str,
     content: str,
+    upserted: Dict[str, Any],
     logger: Any,
 ) -> None:
-    """Copy derived fields onto the new point when enrichment finished before its upsert.
+    """Replay the Qdrant sync that enrichment skipped while a content PATCH was in flight.
 
-    A queued job can start after a content PATCH resets the graph and before the PATCH
-    upserts the new point. It enriches the new text and sets `processed`, but its
-    `content_hash`-guarded Qdrant sync finds only the old point and skips, and the
-    upsert then writes the cleared snapshot. The graph holds the derived tags and
-    metadata, so they are copied over, guarded on the new `content_hash` so a later
-    PATCH that already replaced the point is left alone.
+    Enrichment can run after a content PATCH resets the graph and before the PATCH
+    upserts the new point: a queued job, which sets `processed`, or the inline pass
+    recall runs, which sets only `enriched`. Either enriches the new text in the
+    graph, but its `content_hash`-guarded Qdrant sync finds only the old point and
+    skips. `upserted` is the payload the PATCH just wrote. It was built from the graph
+    moments before the upsert, so it usually carries what that run derived already.
+
+    When the graph holds derived fields `upserted` lacks, the run finished in that last
+    gap, and its sync is replayed here with the same guards. The derived tags replace
+    the upserted tags only while the point still holds exactly those, and derived
+    metadata is merged under its own keys. A tags or metadata PATCH that reaches Qdrant
+    first therefore keeps what it wrote, and a content PATCH that replaced the point is
+    left alone.
     """
-    from qdrant_client import models
+    from automem.enrichment.runtime_orchestration import _sync_enrichment_payload
 
     try:
-        result = graph.query("MATCH (m:Memory {id: $id}) RETURN m", {"id": memory_id})
-        rows = getattr(result, "result_set", None)
-        if not rows:
+        properties = _memory_properties(graph, memory_id)
+        if not properties or properties.get("content") != content:
             return
-        node = rows[0][0]
-        properties = getattr(node, "properties", None)
-        if not isinstance(properties, dict):
-            properties = node if isinstance(node, dict) else {}
-        if not properties.get("processed") or properties.get("content") != content:
+        if not (properties.get("processed") or properties.get("enriched")):
             return
         derived = build_qdrant_payload(properties)
-        qdrant_client.set_payload(
-            collection_name=collection_name,
-            points=models.Filter(
-                must=[
-                    models.HasIdCondition(has_id=[memory_id]),
-                    models.FieldCondition(
-                        key="content_hash",
-                        match=models.MatchValue(value=content_fingerprint(content)),
-                    ),
-                ]
-            ),
-            payload={key: derived[key] for key in ("tags", "tag_prefixes", "metadata")},
-            wait=True,
-        )
     except Exception:
-        logger.exception("Failed to resync enriched Qdrant payload for %s", memory_id)
+        logger.exception("Failed to read enriched fields to resync Qdrant for %s", memory_id)
+        return
+    if _derived_payload_fields(derived) == _derived_payload_fields(upserted):
+        return
+
+    entities = derived["metadata"].get("entities")
+    enrichment = derived["metadata"].get("enrichment")
+    _sync_enrichment_payload(
+        client=qdrant_client,
+        collection_name=collection_name,
+        memory_id=memory_id,
+        content=content,
+        source_tags=upserted["tags"],
+        updated={"tags": derived["tags"], "tag_prefixes": derived["tag_prefixes"]},
+        entities=entities if isinstance(entities, dict) else {},
+        enrichment_updates=enrichment if isinstance(enrichment, dict) else {},
+        logger=logger,
+    )
 
 
 def _explicit_memory_type(raw_type: Any, logger: Any) -> str:
@@ -1169,6 +1215,15 @@ def create_memory_blueprint_full(
                         "metadata": metadata,
                     }
                 )
+                if content_changed:
+                    # The values above predate the embedding call. Prefer the graph's
+                    # present state so a write that finished meanwhile is not replaced.
+                    payload = (
+                        _graph_payload_for_content(
+                            graph=graph, memory_id=memory_id, content=new_content, logger=logger
+                        )
+                        or payload
+                    )
                 try:
                     qdrant_client.upsert(
                         collection_name=collection_name,
@@ -1188,6 +1243,7 @@ def create_memory_blueprint_full(
                             collection_name=collection_name,
                             memory_id=memory_id,
                             content=new_content,
+                            upserted=payload,
                             logger=logger,
                         )
 
