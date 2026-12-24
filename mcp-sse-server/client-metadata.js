@@ -91,26 +91,30 @@ export async function fetchClientDocument(
   { lookup = dns.promises.lookup, request = https.request, timeoutMs = FETCH_TIMEOUT_MS } = {},
 ) {
   const url = new URL(clientId);
+  // One time limit for the whole read, name resolution included.
+  const signal = AbortSignal.timeout(timeoutMs);
+  const tooSlow = () => new ClientDocumentError('the client id URL took too long to answer', true);
   let addresses;
   try {
-    addresses = await lookup(url.hostname.replace(/^\[|\]$/g, ''), { all: true, verbatim: true });
-  } catch {
-    throw new ClientDocumentError('could not resolve the client id host', true);
+    addresses = await Promise.race([
+      lookup(url.hostname.replace(/^\[|\]$/g, ''), { all: true, verbatim: true }),
+      new Promise((_, reject) => signal.addEventListener('abort', () => reject(tooSlow()), { once: true })),
+    ]);
+  } catch (error) {
+    throw error instanceof ClientDocumentError ? error : new ClientDocumentError('could not resolve the client id host', true);
   }
   // One private answer among public ones is enough to refuse.
   if (!addresses.length || !addresses.every((entry) => isPublicAddress(entry.address))) {
     throw new ClientDocumentError('the client id host does not resolve to public addresses only');
   }
-  const pinned = addresses[0];
+  const preferred = addresses.find((entry) => entry.family === 4) || addresses[0];
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    let timer;
     let req;
     const finish = (error, value) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
       req.destroy();
       if (error) reject(error);
       else resolve(value);
@@ -124,9 +128,11 @@ export async function fetchClientDocument(
       method: 'GET',
       agent: false,
       headers: { Accept: 'application/json', 'User-Agent': 'automem-mcp-bridge' },
-      // Connect to the address that was checked, whatever DNS answers now.
+      signal,
+      // Connect only to addresses that were checked, whatever DNS answers now.
+      // Offering all of them lets a host with no IPv6 route fall back to IPv4.
       lookup: (_hostname, options, callback) => (
-        options?.all ? callback(null, [pinned]) : callback(null, pinned.address, pinned.family)
+        options?.all ? callback(null, addresses) : callback(null, preferred.address, preferred.family)
       ),
     }, (res) => {
       res.on('error', () => finish(new ClientDocumentError('reading the client metadata document failed', true)));
@@ -152,11 +158,9 @@ export async function fetchClientDocument(
         maxAge: maxAgeOf(res.headers['cache-control']),
       }));
     });
-    timer = setTimeout(
-      () => finish(new ClientDocumentError('the client id URL took too long to answer', true)),
-      timeoutMs,
-    );
-    req.on('error', () => finish(new ClientDocumentError('could not reach the client id URL', true)));
+    req.on('error', () => finish(
+      signal.aborted ? tooSlow() : new ClientDocumentError('could not reach the client id URL', true),
+    ));
     req.end();
   });
 }

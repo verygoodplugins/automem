@@ -139,6 +139,37 @@ test("the document is read from the address that was checked", async () => {
   );
 });
 
+test("the connection is offered every checked address, and IPv4 when it must pick one", async () => {
+  const v6 = { address: "2606:4700:4700::1111", family: 6 };
+  await withDocumentHost((req, res) => sendJson(res, validDocument()), async ({ request, seen }) => {
+    let offered;
+    await fetchClientDocument(CLIENT_ID, {
+      lookup: async () => [v6, PUBLIC_ADDRESS],
+      request: (options, onResponse) => {
+        options.lookup("ignored.test", { all: true }, (_error, all) => { offered = all; });
+        return request(options, onResponse);
+      },
+    });
+    assert.deepEqual(offered, [v6, PUBLIC_ADDRESS], "a host with no IPv6 route can still fall back");
+    assert.deepEqual(seen.pinned, [PUBLIC_ADDRESS.address]);
+  });
+});
+
+test("slow name resolution counts against the time limit", async () => {
+  let requests = 0;
+  const started = Date.now();
+  await assert.rejects(
+    fetchClientDocument(CLIENT_ID, {
+      lookup: () => new Promise((resolve) => setTimeout(() => resolve([PUBLIC_ADDRESS]), 2_000).unref()),
+      request: () => { requests += 1; throw new Error("must not be called"); },
+      timeoutMs: 100,
+    }),
+    (error) => error.transient === true,
+  );
+  assert.ok(Date.now() - started < 1_000, "gave up at the limit, not when the lookup came back");
+  assert.equal(requests, 0);
+});
+
 test("a document host that cannot be used is refused", async () => {
   const cases = [
     // Even a redirect that carries a usable document in its own body.
