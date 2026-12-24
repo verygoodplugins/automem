@@ -79,7 +79,8 @@ flowchart TB
 
 | Platform              | Needs MCP Bridge? | Notes                           |
 | --------------------- | ----------------- | ------------------------------- |
-| **ChatGPT**           | ✅ Yes            | Web/mobile, uses MCP connectors |
+| **ChatGPT**           | ✅ Yes            | Custom MCP server, OAuth sign-in |
+| **Grok**              | ✅ Yes            | grok.com connectors and Grok Bot, OAuth sign-in |
 | **Claude.ai**         | ✅ Yes            | Web interface MCP support       |
 | **Claude Mobile**     | ✅ Yes            | iOS/Android app                 |
 | **ElevenLabs Agents** | ✅ Yes            | Voice AI with tool calling      |
@@ -107,6 +108,7 @@ The AutoMem Railway template **includes mcp-sse-server by default**. After deplo
 2. Click Settings → Networking → **Generate Domain**
 3. Your MCP URL is: `https://your-mcp-bridge.up.railway.app/mcp` (Streamable HTTP)
    - Legacy SSE: `https://your-mcp-bridge.up.railway.app/mcp/sse`
+4. If the bridge answers `403 Invalid Host`, redeploy it once. It reads its public domain at startup, so a domain added while it was running is unknown to it until it restarts.
 
 Skip to [Client Setup](#client-setup) below.
 
@@ -131,7 +133,9 @@ If you deployed before the MCP bridge was included, add it manually:
    AUTOMEM_API_URL=http://automem.railway.internal:8001
    ```
 
-   The bridge does not use `AUTOMEM_API_TOKEN`. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`). Upstream `/health` is unauthenticated, so the readiness probe does not need a service token.
+   The bridge does not use `AUTOMEM_API_TOKEN`. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`), or sign in with it once over OAuth. Upstream `/health` is unauthenticated, so the readiness probe does not need a service token.
+
+   To let ChatGPT and Grok connect, also set `MCP_OAUTH_SECRET` to 32 or more random characters. See [Authentication](#authentication).
 
    > **Important**: Replace `automem` with your actual AutoMem API service name if different. Check with: `railway variables --service <your-api-service> | grep RAILWAY_PRIVATE_DOMAIN`
 
@@ -143,6 +147,7 @@ If you deployed before the MCP bridge was included, add it manually:
 5. **Generate Public Domain**
    - Settings → Networking → Generate Domain
    - Save your URL: `https://your-mcp-bridge.up.railway.app`
+   - If the bridge answers `403 Invalid Host`, redeploy it once so it starts with the domain in place
 
 ---
 
@@ -244,6 +249,7 @@ are kept in step.
 | SSE (Deprecated)              | `GET /mcp/sse`                      | SSE stream (server → client)                         |
 | SSE (Deprecated)              | `POST /mcp/messages?sessionId=<id>` | Client → server JSON-RPC                             |
 | Shared                        | `GET /health`                       | Health probe                                         |
+| OAuth (optional)              | `/.well-known/oauth-*`, `/register`, `/authorize`, `/token`, `/revoke` | Present only when `MCP_OAUTH_SECRET` is set |
 
 ```mermaid
 sequenceDiagram
@@ -279,11 +285,18 @@ sequenceDiagram
 
 ### Authentication
 
-### Stateless Behavior
+The bridge accepts two kinds of credential on `/mcp`. A token in the URL is never accepted.
 
-`/mcp` does not rely on server-side Streamable HTTP sessions. The bridge does not return an `Mcp-Session-Id` from initialize, and any incoming session header on `/mcp` is ignored. This matches current remote-client behavior more reliably across ChatGPT, Claude, and other hosted MCP clients.
+| Method | Works with | What the client holds |
+| ------ | ---------- | --------------------- |
+| **OAuth sign-in** | ChatGPT, Grok, Claude, any MCP client that follows the 401 challenge | Tokens issued by the bridge. The AutoMem API token never reaches the client. |
+| **Static header** | Claude, Claude Code, Cursor, ElevenLabs, the xAI API, `mcp-remote` | The AutoMem API token itself |
 
-Send the AutoMem API token on every request. Query-string tokens are ignored.
+ChatGPT and Grok Bot have no field for a static header, so they need OAuth. Everything else can use either.
+
+#### Static header
+
+Send the AutoMem API token on every request:
 
 ```text
 Authorization: Bearer <AUTOMEM_API_TOKEN>
@@ -291,58 +304,94 @@ Authorization: Bearer <AUTOMEM_API_TOKEN>
 
 `X-API-Key: <AUTOMEM_API_TOKEN>` is also accepted. `X-API-Token` is an alias of that header.
 
+#### OAuth sign-in
+
+OAuth is off until you set `MCP_OAUTH_SECRET` on the bridge service. Use at least 32 random characters:
+
+```bash
+openssl rand -base64 48
+```
+
+The bridge also needs to know its public address. On Railway it reads `RAILWAY_PUBLIC_DOMAIN` at startup, so a generated domain needs no extra setting, only a redeploy if the domain was added after the bridge last started. For a custom domain set `MCP_PUBLIC_URL=https://memory.example.com`. With a secret but no public address, OAuth stays off and the bridge logs `oauth_disabled`.
+
+What happens when a client connects:
+
+1. The client calls `/mcp` with no token and gets `401` with a `WWW-Authenticate` header that points at `/.well-known/oauth-protected-resource/mcp`.
+2. It reads the metadata, registers itself, and opens `/authorize` in your browser.
+3. The page names the app and shows where you will be sent afterwards. Paste your AutoMem API token and press Connect.
+4. The bridge checks the token against the AutoMem API, then gives the client its own access token (1 hour) and refresh token (90 days, renewed on each use).
+
+The bridge stores nothing. Every value it issues is encrypted with a key derived from `MCP_OAUTH_SECRET`, and the API token travels inside that encryption. The client cannot read it, and the bridge still keeps no AutoMem credential of its own. Connections survive a redeploy as long as the secret stays the same.
+
+Enter the connector URL exactly as `https://your-mcp-bridge.up.railway.app/mcp`. Clients compare it with the resource the bridge advertises.
+
+**Ending a connection**
+
+| To end | Do this |
+| ------ | ------- |
+| One connection | Add its grant id to `MCP_OAUTH_REVOKED_GRANTS` (comma-separated). Each sign-in logs `oauth_grant_issued` with the `grantId`, the app's name and where it redirected. |
+| Everything before a date | Set `MCP_OAUTH_NOT_BEFORE` to an ISO time such as `2026-12-24T00:00:00Z` |
+| Every OAuth connection | Change `MCP_OAUTH_SECRET` |
+| Every connection of any kind | Rotate `AUTOMEM_API_TOKEN` on the AutoMem service |
+
+After you rotate the API token, each OAuth client is asked to sign in again at its next refresh, within the hour.
+
+**Limits to know about**
+
+- A client that disconnects calls `/revoke`. That holds until the bridge restarts. To make it permanent, add the grant id to `MCP_OAUTH_REVOKED_GRANTS`.
+- OAuth covers `/mcp` only. The legacy `/mcp/sse` endpoint takes a static header.
+- Browser-based MCP clients send an `Origin` header and must be listed in `MCP_ALLOWED_ORIGINS`. Claude, ChatGPT and Grok call from their servers and are not affected.
+
+#### Moving off a token in the URL
+
+Older setups used `https://.../mcp?api_key=TOKEN`. The bridge now answers that with `401`.
+
+1. Remove the connector from the client.
+2. Add it again with the plain URL, `https://your-mcp-bridge.up.railway.app/mcp`.
+3. Sign in when the client opens the AutoMem page (OAuth), or enter the token as a header where the client has a field for one.
+4. Rotate `AUTOMEM_API_TOKEN` if the old URL was ever shared, logged or pasted anywhere.
+
+### Stateless Behavior
+
+`/mcp` does not rely on server-side Streamable HTTP sessions. The bridge does not return an `Mcp-Session-Id` from initialize, and any incoming session header on `/mcp` is ignored. This matches current remote-client behavior more reliably across ChatGPT, Claude, and other hosted MCP clients.
+
+---
+
+### Claude Setup (Web, Desktop, iOS, Android)
+
+Add the connector once on claude.ai and it is available in the Claude apps on the same account.
+
+1. Settings → Connectors → **Add custom connector**
+2. **URL**: `https://your-mcp-bridge.up.railway.app/mcp`
+3. Choose how to authenticate:
+   - **OAuth** (needs `MCP_OAUTH_SECRET` on the bridge): keep the default sign-in, then paste your AutoMem API token on the page that opens.
+   - **Static header**: choose the API key option, send it as `Authorization: Bearer`, and enter the token. Or add a request header named `authorization` with the value `Bearer YOUR_TOKEN`.
+
+Claude does not let you change a connector's authentication afterwards. To switch methods, remove the connector and add it again. Anthropic's own steps are in [Add a custom connector](https://claude.com/docs/connectors/custom/add-unlisted).
+
 ---
 
 ### ChatGPT Setup
 
-ChatGPT supports MCP connectors. Use Streamable HTTP if supported, otherwise fall back to SSE:
+ChatGPT offers OAuth or no authentication for a custom MCP server. It has no header field, so set `MCP_OAUTH_SECRET` on the bridge first.
 
-1. **Enable Developer Mode**
+1. On the web, open ChatGPT's plugins page and choose **Add custom MCP server**
+2. **Server URL**: `https://your-mcp-bridge.up.railway.app/mcp`
+3. **Authentication**: OAuth
+4. Paste your AutoMem API token on the page that opens
 
-   - Settings → Connectors → Advanced → Enable Developer Mode
-
-2. **Add MCP Server**
-
-   - Click `+ Add Server`
-   - **Server URL** (try Streamable HTTP first):
-     ```url
-     https://your-mcp-bridge.up.railway.app/mcp
-     ```
-   - **Fallback** (if Streamable HTTP not supported):
-     ```url
-     https://your-mcp-bridge.up.railway.app/mcp/sse
-     ```
-   - **Auth header**: `Authorization: Bearer YOUR_TOKEN` (or `X-API-Key`). A token in the URL is rejected.
-
-3. **Test It**
-   - Ask ChatGPT: "Store a memory: I prefer dark mode in all applications"
-   - Then: "What are my preferences?"
+Custom MCP servers are added on the web, and which plans can add one is OpenAI's decision. See [Connecting custom MCP servers in ChatGPT](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-connectors).
 
 ---
 
-### Claude.ai Setup (Web)
+### Grok Setup
 
-1. Go to Settings → MCP Servers (or similar)
-2. **Server URL** (Streamable HTTP):
-   ```url
-   https://your-mcp-bridge.up.railway.app/mcp
-   ```
-   Or SSE (if needed):
-   ```url
-   https://your-mcp-bridge.up.railway.app/mcp/sse
-   ```
-   Set `Authorization: Bearer YOUR_TOKEN` (or `X-API-Key`). A token in the URL is rejected.
+Both need `MCP_OAUTH_SECRET` on the bridge.
 
----
+- **grok.com**: Connectors → **New Connector** → **Custom**, enter `https://your-mcp-bridge.up.railway.app/mcp`, then sign in on the page that opens.
+- **Grok Bot**: ask the bot to add a custom MCP server with that URL. It shows a connect card. Open it and sign in.
 
-### Claude Mobile Setup (iOS/Android)
-
-1. Open Settings → MCP Servers
-2. **Server URL**:
-   ```url
-   https://your-mcp-bridge.up.railway.app/mcp
-   ```
-   Set `Authorization: Bearer YOUR_TOKEN`. A token in the URL is rejected.
+The xAI API's remote MCP tool takes a static header instead: pass the token in the tool's `authorization` field.
 
 ---
 
@@ -415,15 +464,29 @@ retrieve relevant context before answering questions.
 - Some proxies/firewalls may still timeout; check platform-specific limits
 - ElevenLabs has a 30-second idle timeout; ensure heartbeats are reaching client
 
+### 403 "Invalid Host"
+
+The bridge only answers on hostnames it knows: `localhost`, Railway's public and private domains, and anything in `MCP_ALLOWED_HOSTS`.
+
+- **Right after generating a Railway domain**: redeploy the bridge once. It reads `RAILWAY_PUBLIC_DOMAIN` at startup, so a domain added while it was running is not on the list yet.
+- **Custom domain, or a proxy in front**: set `MCP_ALLOWED_HOSTS=memory.example.com` (comma-separated for several).
+
 ### Authentication Errors
 
-- **401 Unauthorized**: Send `Authorization: Bearer` or `X-API-Key` with the AutoMem API token. Tokens in the query string are not accepted.
+- **401 with a static header**: send `Authorization: Bearer` or `X-API-Key` with the AutoMem API token. A token in the URL is not accepted.
+- **401 right after adding an OAuth connector**: check that `MCP_OAUTH_SECRET` is set and that the bridge logged `oauth_enabled` at startup. `oauth_disabled` means it started with no public address. Redeploy it if the domain was added afterwards.
+- **"AutoMem did not accept that token" on the sign-in page**: the value is not the current `AUTOMEM_API_TOKEN` of the AutoMem service.
+- **An OAuth connector asks you to sign in again**: the API token was rotated, the grant was revoked, `MCP_OAUTH_SECRET` changed, or the connection sat unused for 90 days.
+- **`invalid_target` during sign-in**: the connector URL is not exactly `https://<bridge-domain>/mcp`.
 
 ---
 
 ## Security Notes
 
-- **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller omits `Authorization: Bearer` or `X-API-Key`. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong caller token is still rejected by the upstream API.
+- **Caller token required**: `POST /mcp` and `GET /mcp/sse` return `401` when the caller sends no credential. The bridge never substitutes `AUTOMEM_API_TOKEN`, and that variable is not required on the bridge service. A wrong static token is still rejected by the upstream API.
+- **No tokens in URLs**: query-string tokens are ignored on every endpoint, so they cannot land in access logs or `Referer` headers.
+- **OAuth holds no credential at rest**: with OAuth on, the bridge keeps only `MCP_OAUTH_SECRET`. The API token exists on the bridge only inside a request that presented a valid bridge-issued token. Treat the secret like the API token: anyone with both the secret and a captured token can recover the API token.
+- **The sign-in page is unauthenticated by design**: it grants nothing without the API token, attempts are rate limited per client address (`RATE_LIMIT_OAUTH_SIGNIN_MAX`, default 10 per minute), and it cannot be framed. It shows the app's self-declared name and the address the browser returns to. Only continue if you started the connection from that app.
 - **Internal networking**: Railway private domains are only accessible within your project
 - **Rate limiting**: The bridge limits requests per client IP (`RATE_LIMIT_MAX`, with tighter caps on `/ready` and `/mcp/sse`) and caps concurrent SSE sessions (`MAX_SSE_SESSIONS`). `/ready` reuses a short-lived upstream health cache so probes are not amplified.
-- **Token rotation**: Rotate `AUTOMEM_API_TOKEN` periodically via Railway dashboard
+- **Token rotation**: Rotate `AUTOMEM_API_TOKEN` periodically via Railway dashboard. OAuth clients are asked to sign in again; static-header clients need the new value.
