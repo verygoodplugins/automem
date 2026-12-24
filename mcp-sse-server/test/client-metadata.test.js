@@ -141,7 +141,11 @@ test("the document is read from the address that was checked", async () => {
 
 test("a document host that cannot be used is refused", async () => {
   const cases = [
-    ["a redirect", (req, res) => { res.writeHead(302, { Location: "/elsewhere.json" }); res.end(); }, false],
+    // Even a redirect that carries a usable document in its own body.
+    ["a redirect", (req, res) => {
+      res.writeHead(302, { Location: "/elsewhere.json", "Content-Type": "application/json" });
+      res.end(JSON.stringify(validDocument()));
+    }, false],
     ["a missing document", (req, res) => { res.writeHead(404); res.end(); }, false],
     ["a server error", (req, res) => { res.writeHead(503); res.end(); }, true],
     ["a page that is not JSON", (req, res) => { res.writeHead(200, { "Content-Type": "text/html" }); res.end("<p>hi</p>"); }, false],
