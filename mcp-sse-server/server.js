@@ -15,6 +15,7 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createApiTokenVerifier, createOAuth } from './oauth.js';
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
 const DEFAULT_UPSTREAM_MAX_RETRIES = 2;
@@ -42,7 +43,9 @@ function allowedHostnames() {
   return [...hosts];
 }
 
-function originAllowed(origin, hosts, allowedOrigins) {
+function originAllowed(origin, hosts, allowedOrigins, ownOrigin) {
+  // The OAuth sign-in form posts from the bridge's own page.
+  if (ownOrigin && origin === ownOrigin) return true;
   if (allowedOrigins.length) return allowedOrigins.includes(origin);
   try {
     return hosts.includes(new URL(origin).hostname.toLowerCase());
@@ -51,11 +54,11 @@ function originAllowed(origin, hosts, allowedOrigins) {
   }
 }
 
-function originValidation(hosts, allowedOrigins) {
+function originValidation(hosts, allowedOrigins, ownOrigin) {
   return (req, res, next) => {
     const origin = req.headers.origin;
     if (origin === undefined) return next();
-    if (typeof origin === 'string' && originAllowed(origin, hosts, allowedOrigins)) return next();
+    if (typeof origin === 'string' && originAllowed(origin, hosts, allowedOrigins, ownOrigin)) return next();
     res.status(403).json({ error: 'Invalid origin', request_id: req.requestId });
   };
 }
@@ -1751,14 +1754,24 @@ export function createApp() {
     next();
   });
 
+  const upstreamEndpoint = () =>
+    process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
+  // Null unless MCP_OAUTH_SECRET is set. Header auth works either way.
+  const oauth = createOAuth({
+    env: process.env,
+    log,
+    verifyApiToken: createApiTokenVerifier(upstreamEndpoint),
+  });
+
   const hosts = allowedHostnames();
+  if (oauth && !hosts.includes(oauth.host)) hosts.push(oauth.host);
   const allowedOrigins = csvEnv('MCP_ALLOWED_ORIGINS');
   const transportSecurity = {
     enableDnsRebindingProtection: true,
     ...(allowedOrigins.length ? { allowedOrigins } : {}),
   };
   app.use(hostHeaderValidation(hosts));
-  app.use(originValidation(hosts, allowedOrigins));
+  app.use(originValidation(hosts, allowedOrigins, oauth?.origin));
 
   const rateWindowMs = Math.max(1, readIntEnv('RATE_LIMIT_WINDOW_MS', DEFAULT_RATE_LIMIT_WINDOW_MS));
   const readyLimiter = makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_READY_MAX', 30)));
@@ -1771,6 +1784,13 @@ export function createApp() {
     res.set('Access-Control-Expose-Headers', 'Mcp-Session-Id');
     next();
   });
+
+  if (oauth) {
+    oauth.mount(app, {
+      signInLimiter: makeRateLimiter(rateWindowMs, Math.max(1, readIntEnv('RATE_LIMIT_OAUTH_SIGNIN_MAX', 10))),
+    });
+    log('info', 'oauth_enabled', { issuer: oauth.origin });
+  }
 
   // In-memory session store for legacy SSE only.
   const sessions = new Map();
@@ -1817,7 +1837,7 @@ export function createApp() {
     if (healthProbePromise) return healthProbePromise;
 
     healthProbePromise = (async () => {
-      const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
+      const endpoint = upstreamEndpoint();
       const requestId = `health-${randomUUID()}`;
 
       // Upstream /health is exempt from API auth, so the probe must not send a
@@ -1909,6 +1929,42 @@ function getAuthToken(req) {
   return bearer || headerKey;
 }
 
+const MISSING_TOKEN_MESSAGE = 'Missing API token (use Authorization: Bearer or X-API-Key)';
+const URL_TOKEN_NAMES = ['api_key', 'apiKey', 'api_token', 'apiToken', 'token', 'access_token'];
+
+// Says why an old "token in the URL" connector stopped working. Only the
+// parameter's presence is checked; its value is never read.
+function missingTokenMessage(req) {
+  if (!URL_TOKEN_NAMES.some((name) => req.query?.[name] !== undefined)) return MISSING_TOKEN_MESSAGE;
+  return oauth
+    ? 'Tokens in the URL are not accepted. Remove the token from the connector URL, then sign in when your app asks, or send the token in an Authorization: Bearer or X-API-Key header.'
+    : 'Tokens in the URL are not accepted. Remove the token from the connector URL and send it in an Authorization: Bearer or X-API-Key header.';
+}
+
+/**
+ * Works out which AutoMem API token a /mcp request acts with.
+ * A bridge-issued OAuth access token carries the API token sealed inside it.
+ * Any other header token is the API token itself and is passed through.
+ * Returns { apiKey } or { status, body, challenge } for a refusal.
+ */
+function resolveCaller(req) {
+  const token = getAuthToken(req);
+  if (!token) {
+    return { status: 401, body: { error: missingTokenMessage(req) }, challenge: oauth?.challenge() };
+  }
+  if (!oauth?.isIssuedToken(token)) return { apiKey: token };
+
+  const caller = oauth.verifyAccessToken(token);
+  if (!caller) {
+    return {
+      status: 401,
+      body: { error: 'invalid_token', error_description: 'Access token is invalid, expired or revoked' },
+      challenge: oauth.challenge('invalid_token'),
+    };
+  }
+  return { apiKey: caller.apiKey };
+}
+
 // Streamable HTTP endpoint (MCP 2025-03-26 protocol)
   app.all('/mcp', async (req, res) => {
     log('info', 'mcp_request', { reqId: req.requestId, method: req.method, path: req.path });
@@ -1926,13 +1982,13 @@ function getAuthToken(req) {
         });
       }
 
-      const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
-      const token = getAuthToken(req);
-      if (!token) {
-        return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer or X-API-Key)' });
+      const caller = resolveCaller(req);
+      if (!caller.apiKey) {
+        if (caller.challenge) res.set('WWW-Authenticate', caller.challenge);
+        return res.status(caller.status).json(caller.body);
       }
 
-      const client = new AutoMemClient({ endpoint, apiKey: token });
+      const client = new AutoMemClient({ endpoint: upstreamEndpoint(), apiKey: caller.apiKey });
       const server = buildMcpServer(client);
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -1966,10 +2022,15 @@ function getAuthToken(req) {
 // SSE endpoint (deprecated HTTP+SSE protocol 2024-11-05)
   app.get('/mcp/sse', sseLimiter, async (req, res) => {
   try {
-    const endpoint = process.env.AUTOMEM_API_URL || process.env.AUTOMEM_ENDPOINT || 'http://127.0.0.1:8001';
+    const endpoint = upstreamEndpoint();
     const token = getAuthToken(req);
     if (!endpoint) return res.status(500).json({ error: 'AUTOMEM_API_URL not configured' });
-    if (!token) return res.status(401).json({ error: 'Missing API token (use Authorization: Bearer or X-API-Key)' });
+    if (!token) return res.status(401).json({ error: missingTokenMessage(req) });
+    // OAuth tokens are issued for /mcp. Here one would only be forwarded to
+    // AutoMem as if it were an API token, so refuse it by name.
+    if (oauth?.isIssuedToken(token)) {
+      return res.status(401).json({ error: 'OAuth access tokens are accepted on /mcp only' });
+    }
     if (sessions.size >= maxSseSessions) {
       return res.status(503).json({ error: 'SSE session limit reached', request_id: req.requestId });
     }
