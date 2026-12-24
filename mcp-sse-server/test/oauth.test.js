@@ -4,8 +4,8 @@ import http from "node:http";
 import { createHash } from "node:crypto";
 import { createApp } from "../server.js";
 
-const SECRET = "test-oauth-secret-0123456789abcdef-0123456789";
-const OTHER_SECRET = "another-oauth-secret-fedcba9876543210-fedcba";
+const SECRET = "test-oauth-secret-0123456789abcdef-0123456789"; // pragma: allowlist secret
+const OTHER_SECRET = "another-oauth-secret-fedcba9876543210-fedcba"; // pragma: allowlist secret
 const PUBLIC_URL = "https://bridge.example.test";
 const RESOURCE = "https://bridge.example.test/mcp";
 const API_TOKEN = "good-api-token-7f3c";
@@ -112,7 +112,7 @@ async function withBridge(extraEnv, fn) {
 }
 
 function pkcePair() {
-  const verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEF";
+  const verifier = "test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz-ABCDEF"; // pragma: allowlist secret
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   return { verifier, challenge };
 }
@@ -281,7 +281,7 @@ test("a secret with no public URL leaves OAuth off instead of guessing one", asy
 
 test("an unusable OAuth setting stops the bridge from starting", () => {
   const cases = [
-    [{ MCP_OAUTH_SECRET: "too-short" }, /MCP_OAUTH_SECRET/],
+    [{ MCP_OAUTH_SECRET: "too-short" }, /MCP_OAUTH_SECRET/], // pragma: allowlist secret
     [{ MCP_PUBLIC_URL: "http://bridge.example.test" }, /MCP_PUBLIC_URL/],
     [{ MCP_OAUTH_NOT_BEFORE: "next tuesday-ish" }, /MCP_OAUTH_NOT_BEFORE/],
   ];
