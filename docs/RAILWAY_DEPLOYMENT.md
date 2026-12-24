@@ -182,11 +182,12 @@ The template includes **mcp-automem**, which exposes AutoMem as an MCP server ov
 
 | Platform          | How to Connect                                                                                 |
 | ----------------- | ---------------------------------------------------------------------------------------------- |
-| **ChatGPT**       | Settings → Connectors → Add Server → `https://your-sse.up.railway.app/mcp` with `Authorization: Bearer TOKEN` |
-| **Claude.ai**     | Settings → MCP → `https://your-sse.up.railway.app/mcp` with `Authorization: Bearer TOKEN`                     |
-| **Claude Mobile** | Settings → MCP Servers → same URL and header as above                                                         |
-| **Claude Desktop** | Prefer the same remote MCP URL if you want connector state shared with Claude.ai/iOS                         |
+| **Claude** (web, Desktop, mobile) | Settings → Connectors → Add custom connector → `https://your-sse.up.railway.app/mcp`, then OAuth sign-in or an `Authorization: Bearer TOKEN` header |
+| **ChatGPT**       | Add custom MCP server → same URL → OAuth sign-in (needs `MCP_OAUTH_SECRET` on the bridge)                    |
+| **Grok**          | grok.com Connectors → New Connector → Custom → same URL → OAuth sign-in (needs `MCP_OAUTH_SECRET`)           |
 | **ElevenLabs**    | Agent config → MCP → same URL with an `Authorization: Bearer TOKEN` header                                    |
+
+OAuth sign-in is off until you set `MCP_OAUTH_SECRET` on the `mcp-automem` service to 32 or more random characters (`openssl rand -base64 48`). A token in the URL is never accepted.
 
 👉 **See [MCP_SSE.md](MCP_SSE.md)** for detailed setup per platform.
 

@@ -1,10 +1,19 @@
 # AutoMem MCP SSE Server
 
-Express service that bridges the AutoMem HTTP API to MCP over SSE.
+Express service that bridges the AutoMem HTTP API to MCP over Streamable HTTP and legacy SSE.
 
 ## Endpoints
-- `GET /mcp/sse` and `POST /mcp/messages`: MCP over SSE (tools map to AutoMem HTTP API).
+- `ALL /mcp`: MCP over Streamable HTTP (tools map to AutoMem HTTP API).
+- `GET /mcp/sse` and `POST /mcp/messages`: MCP over SSE (deprecated).
 - `GET /health`: Basic health probe.
+- With `MCP_OAUTH_SECRET` set: `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, `/register`, `/authorize`, `/token`, `/revoke`.
+
+## Authentication
+- **Static header**: `Authorization: Bearer <AUTOMEM_API_TOKEN>` or `X-API-Key`. Always available.
+- **OAuth sign-in** (`oauth.js`): for clients with no header field, such as ChatGPT and Grok Bot. The owner pastes the API token once on the bridge's sign-in page and the client gets bridge-issued tokens. Nothing is stored: tokens are encrypted with a key derived from `MCP_OAUTH_SECRET` and carry the API token inside.
+- A token in the URL is never accepted.
+
+Setup per client and how to revoke a connection: [docs/MCP_SSE.md](../docs/MCP_SSE.md#authentication).
 
 ## Env Vars
 - `AUTOMEM_API_URL` (default `http://127.0.0.1:8001`) – AutoMem HTTP base URL.
@@ -16,6 +25,12 @@ Express service that bridges the AutoMem HTTP API to MCP over SSE.
 - `TRUST_PROXY_HOPS` (optional) – Express trusted proxy hops for client IP (default 1). Set `0` to use the socket address only.
 - `MCP_ALLOWED_HOSTS` (optional) – Extra `Host` names, comma-separated. `localhost`, `127.0.0.1`, `[::1]`, `healthcheck.railway.app`, and Railway's public/private domains are always allowed.
 - `MCP_ALLOWED_ORIGINS` (optional) – Browser `Origin` values, comma-separated. Requests that omit `Origin` are allowed. When unset, a present `Origin` must use an allowed host.
+- `MCP_OAUTH_SECRET` (optional) – Turns on OAuth sign-in. At least 32 random characters; a shorter value stops the bridge from starting. Changing it ends every OAuth connection.
+- `MCP_PUBLIC_URL` (optional) – Public `https://` address of the bridge, used in the OAuth metadata. Defaults to `https://$RAILWAY_PUBLIC_DOMAIN`. Its host is added to the `Host` allowlist. With a secret but no public address, OAuth stays off.
+- `MCP_OAUTH_REVOKED_GRANTS` (optional) – Grant ids to refuse, comma-separated. Each sign-in logs its id as `oauth_grant_issued`.
+- `MCP_OAUTH_NOT_BEFORE` (optional) – ISO 8601 time or Unix timestamp. OAuth sign-ins older than this are refused.
+- `MCP_OAUTH_ACCESS_TTL_SECONDS`, `MCP_OAUTH_REFRESH_TTL_DAYS` (optional) – Token lifetimes (defaults 3600 and 90).
+- `RATE_LIMIT_OAUTH_SIGNIN_MAX` (optional) – Sign-in attempts per IP per `RATE_LIMIT_WINDOW_MS` (default 10).
 - `AUTOMEM_RECALL_TOKEN_BUDGET` (optional) – Estimated-token budget for one `recall_memory` response (default 18000). Same variable and default as the stdio package.
 
 > **Note**: `AUTOMEM_ENDPOINT` is still supported as a legacy fallback but `AUTOMEM_API_URL` is preferred.
