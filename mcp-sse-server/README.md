@@ -10,7 +10,8 @@ Express service that bridges the AutoMem HTTP API to MCP over Streamable HTTP an
 
 ## Authentication
 - **Static header**: `Authorization: Bearer <AUTOMEM_API_TOKEN>` or `X-API-Key`. Always available.
-- **OAuth sign-in** (`oauth.js`): for clients with no header field, such as ChatGPT and Grok Bot. The owner pastes the API token once on the bridge's sign-in page and the client gets bridge-issued tokens. Nothing is stored: tokens are encrypted with a key derived from `MCP_OAUTH_SECRET` and carry the API token inside.
+- **OAuth sign-in** (`oauth.js`): for clients with no header field, such as ChatGPT and Grok Bot. The owner pastes the API token once on the bridge's sign-in page, picks read and write or read only, and the client gets bridge-issued tokens. Nothing is stored: tokens are encrypted with a key derived from `MCP_OAUTH_SECRET` and carry the API token inside.
+- **Who the client is**: a client registers at `/register`, or names itself with the URL of a metadata document it publishes (Claude and ChatGPT do). `client-metadata.js` fetches and checks that document.
 - A token in the URL is never accepted.
 
 Setup per client and how to revoke a connection: [docs/MCP_SSE.md](../docs/MCP_SSE.md#authentication).

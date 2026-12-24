@@ -37,6 +37,7 @@ function installUpstream() {
     if (path === "/memory" && options.method === "POST") {
       return json(201, { status: "success", memory_id: STORED_ID, message: "Memory stored" });
     }
+    if (path.startsWith("/recall?")) return json(200, { status: "success", results: [], count: 0 });
     if (path.startsWith("/memory/by-tag?")) {
       const tags = new URLSearchParams(path.split("?")[1]).getAll("tags");
       return json(200, { status: "success", tags, count: 0, limit: 1, offset: 0, has_more: false, memories: [] });
@@ -88,13 +89,13 @@ const BASE_ENV = {
   RATE_LIMIT_OAUTH_SIGNIN_MAX: undefined,
 };
 
-async function withBridge(extraEnv, fn) {
+async function withBridge(extraEnv, fn, deps = {}) {
   const restoreEnv = setEnv({ ...BASE_ENV, ...extraEnv });
   const upstream = installUpstream();
   const logs = captureLogs();
   let server;
   try {
-    const app = createApp();
+    const app = createApp(deps);
     server = await new Promise((resolve) => {
       const s = app.listen(0, "127.0.0.1", () => resolve(s));
     });
@@ -150,12 +151,12 @@ async function openSignIn(base, clientId, challenge, overrides = {}) {
   return { res, html, ticket };
 }
 
-function submitSignIn(base, ticket, apiToken, headers = {}) {
+function submitSignIn(base, ticket, apiToken, headers = {}, fields = {}) {
   return fetch(`${base}/oauth/consent`, {
     method: "POST",
     redirect: "manual",
     headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
-    body: new URLSearchParams({ ticket, api_token: apiToken }),
+    body: new URLSearchParams({ ticket, api_token: apiToken, ...fields }),
   });
 }
 
@@ -170,12 +171,12 @@ async function tokenRequest(base, params) {
 
 // Registers a client, signs in with the API token and stops at the redirect
 // that carries the authorization code.
-async function signInToCode(base, clientOverrides) {
+async function signInToCode(base, clientOverrides, fields) {
   const { body: client } = await register(base, clientOverrides);
   const { verifier, challenge } = pkcePair();
   const { ticket } = await openSignIn(base, client.client_id, challenge);
   assert.ok(ticket, "sign-in page should carry a ticket");
-  const consent = await submitSignIn(base, ticket, API_TOKEN);
+  const consent = await submitSignIn(base, ticket, API_TOKEN, {}, fields);
   assert.equal(consent.status, 303);
   const location = new URL(consent.headers.get("location"));
   return { client, verifier, location, code: location.searchParams.get("code") };
@@ -193,8 +194,8 @@ function exchangeCode(base, { client, verifier, code }, overrides = {}) {
   });
 }
 
-async function signIn(base, clientOverrides) {
-  const pending = await signInToCode(base, clientOverrides);
+async function signIn(base, clientOverrides, fields) {
+  const pending = await signInToCode(base, clientOverrides, fields);
   const exchanged = await exchangeCode(base, pending);
   assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
   return { ...pending, tokens: exchanged.body };
@@ -906,5 +907,222 @@ test("the legacy SSE endpoint does not take bridge-issued tokens", async () => {
     assert.equal(res.status, 401);
     await res.body?.cancel();
     assert.equal(upstream.requests.length, 0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Client metadata documents (URL client ids) and the iss parameter
+// ---------------------------------------------------------------------------
+
+const CIMD_ID = "https://app.example.test/oauth/client.json";
+const cimdDocument = (overrides = {}) => ({
+  client_id: CIMD_ID,
+  client_name: "Example App",
+  redirect_uris: [REDIRECT],
+  token_endpoint_auth_method: "none",
+  ...overrides,
+});
+
+// Stands in for the hosts that publish client metadata documents.
+function documentHost(documents) {
+  const calls = [];
+  return {
+    calls,
+    fetchClientDocument: async (url) => {
+      calls.push(url);
+      const entry = documents[url];
+      if (entry instanceof Error) throw entry;
+      if (!entry) throw Object.assign(new Error("client id URL answered 404"), { transient: false });
+      return { body: JSON.stringify(entry), maxAge: 600 };
+    },
+  };
+}
+
+test("the metadata says URL client ids and the iss parameter are supported", async () => {
+  await withBridge({}, async ({ base }) => {
+    const metadata = await (await fetch(`${base}/.well-known/oauth-authorization-server`)).json();
+    assert.equal(metadata.client_id_metadata_document_supported, true);
+    assert.equal(metadata.authorization_response_iss_parameter_supported, true);
+    assert.ok(metadata.token_endpoint_auth_methods_supported.includes("none"));
+  });
+});
+
+test("a client known only by its metadata document URL signs in and reaches AutoMem", async () => {
+  const host = documentHost({ [CIMD_ID]: cimdDocument() });
+  await withBridge({}, async ({ base, upstream }) => {
+    const { verifier, challenge } = pkcePair();
+    const { res, html, ticket } = await openSignIn(base, CIMD_ID, challenge);
+    assert.equal(res.status, 200);
+    assert.ok(html.includes("Example App"));
+    assert.ok(html.includes("app.example.test"), "the host that publishes the client should be shown");
+
+    const consent = await submitSignIn(base, ticket, API_TOKEN);
+    assert.equal(consent.status, 303);
+    const code = new URL(consent.headers.get("location")).searchParams.get("code");
+    const client = { client_id: CIMD_ID };
+    const exchanged = await exchangeCode(base, { client, verifier, code });
+    assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
+
+    const stored = await (await mcpPost(base, bearer(exchanged.body.access_token), storeCall)).json();
+    assert.notEqual(stored.result.isError, true);
+    assert.equal(upstream.requests.at(-1).authorization, `Bearer ${API_TOKEN}`);
+
+    const refreshed = await tokenRequest(base, {
+      grant_type: "refresh_token",
+      refresh_token: exchanged.body.refresh_token,
+      client_id: CIMD_ID,
+      resource: RESOURCE,
+    });
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  }, host);
+});
+
+test("a URL client id whose document fails the checks is refused without a redirect", async () => {
+  const dotted = "https://app.example.test/a/../client.json";
+  const host = documentHost({
+    [CIMD_ID]: cimdDocument({ client_id: "https://other.example.test/client.json" }),
+    [dotted]: cimdDocument({ client_id: dotted }),
+  });
+  await withBridge({}, async ({ base, logs }) => {
+    for (const id of [CIMD_ID, "https://missing.example.test/client.json", dotted]) {
+      const { res, html } = await openSignIn(base, id, pkcePair().challenge);
+      assert.equal(res.status, 400, id);
+      assert.equal(JSON.parse(html).error, "invalid_client");
+      assert.equal(res.headers.get("location"), null);
+    }
+    assert.equal(host.calls.includes(dotted), false, "a non-canonical id is never fetched");
+
+    const token = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: "amrt_x", client_id: CIMD_ID });
+    assert.equal(token.status, 400);
+    assert.equal(token.body.error, "invalid_client");
+    assert.ok(logs.some((entry) => entry.msg === "oauth_client_document_rejected"));
+  }, host);
+});
+
+test("when a client's document host is down the answer is a server error, not an unknown client", async () => {
+  const host = documentHost({ [CIMD_ID]: Object.assign(new Error("could not reach the client id URL"), { transient: true }) });
+  await withBridge({}, async ({ base }) => {
+    const { res, html } = await openSignIn(base, CIMD_ID, pkcePair().challenge);
+    assert.equal(res.status, 500);
+    assert.equal(JSON.parse(html).error, "server_error");
+
+    const token = await tokenRequest(base, { grant_type: "refresh_token", refresh_token: "amrt_x", client_id: CIMD_ID });
+    assert.equal(token.status, 500);
+  }, host);
+});
+
+test("a native client's loopback redirect matches on any port, and only its own path", async () => {
+  const id = "https://native.example.test/oauth/client-metadata";
+  const host = documentHost({
+    [id]: cimdDocument({ client_id: id, redirect_uris: ["http://localhost/callback", "http://127.0.0.1/callback"] }),
+  });
+  await withBridge({}, async ({ base }) => {
+    const { verifier, challenge } = pkcePair();
+    const redirect = "http://localhost:53123/callback";
+    const { res, ticket } = await openSignIn(base, id, challenge, { redirect_uri: redirect });
+    assert.equal(res.status, 200);
+
+    const consent = await submitSignIn(base, ticket, API_TOKEN);
+    const location = new URL(consent.headers.get("location"));
+    assert.equal(location.origin + location.pathname, redirect);
+    const exchanged = await exchangeCode(
+      base,
+      { client: { client_id: id }, verifier, code: location.searchParams.get("code") },
+      { redirect_uri: redirect },
+    );
+    assert.equal(exchanged.status, 200, JSON.stringify(exchanged.body));
+
+    const other = await openSignIn(base, id, challenge, { redirect_uri: "http://localhost:53123/elsewhere" });
+    assert.equal(other.res.status, 400);
+  }, host);
+});
+
+test("every authorization response names the issuer", async () => {
+  await withBridge({}, async ({ base }) => {
+    const pending = await signInToCode(base);
+    assert.equal(pending.location.searchParams.get("iss"), `${PUBLIC_URL}/`);
+
+    // The error redirects the SDK builds carry it too.
+    const { res } = await openSignIn(base, pending.client.client_id, pkcePair().challenge, {
+      resource: "https://elsewhere.example.test/mcp",
+    });
+    assert.equal(res.status, 302);
+    const back = new URL(res.headers.get("location"));
+    assert.equal(back.searchParams.get("error"), "invalid_target");
+    assert.equal(back.searchParams.get("iss"), `${PUBLIC_URL}/`);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Read-only grants
+// ---------------------------------------------------------------------------
+
+const READ_TOOLS = ["check_database_health", "recall_memory"];
+const WRITE_CALLS = {
+  store_memory: { content: "should not be stored" },
+  update_memory: { memory_id: STORED_ID, content: "should not change" },
+  delete_memory: { memory_id: STORED_ID },
+  associate_memories: { memory1_id: STORED_ID, memory2_id: STORED_ID, type: "RELATES_TO", strength: 0.5 },
+};
+
+const callTool = async (base, token, name, args) =>
+  (await (await mcpPost(base, bearer(token), { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: args } })).json()).result;
+
+async function toolNames(base, headers) {
+  const listed = await (await mcpPost(base, headers, { jsonrpc: "2.0", id: 3, method: "tools/list" })).json();
+  return listed.result.tools.map((tool) => tool.name).sort();
+}
+
+test("the sign-in page offers full access by default and keeps a read-only choice after an error", async () => {
+  await withBridge({}, async ({ base }) => {
+    const { body: client } = await register(base);
+    const { html, ticket } = await openSignIn(base, client.client_id, pkcePair().challenge);
+    assert.match(html, /name="access" value="full" checked/);
+    assert.match(html, /name="access" value="read">/);
+
+    const retry = await submitSignIn(base, ticket, "wrong-token", {}, { access: "read" });
+    assert.equal(retry.status, 401);
+    assert.match(await retry.text(), /name="access" value="read" checked/);
+  });
+});
+
+test("a read-only connection lists and can call only the tools that read", async () => {
+  await withBridge({}, async ({ base, upstream, logs }) => {
+    const { tokens } = await signIn(base, undefined, { access: "read" });
+    assert.deepEqual(await toolNames(base, bearer(tokens.access_token)), READ_TOOLS);
+    assert.equal(logs.find((entry) => entry.msg === "oauth_grant_issued").access, "read");
+
+    upstream.requests.length = 0;
+    for (const [name, args] of Object.entries(WRITE_CALLS)) {
+      const result = await callTool(base, tokens.access_token, name, args);
+      assert.equal(result.isError, true, name);
+      assert.match(result.content[0].text, /read-only/, name);
+    }
+    assert.equal(upstream.requests.length, 0, "a refused write never reaches AutoMem");
+
+    const recalled = await callTool(base, tokens.access_token, "recall_memory", { query: "anything" });
+    assert.notEqual(recalled.isError, true);
+    assert.ok(upstream.requests.some((request) => request.path.startsWith("/recall?")));
+  });
+});
+
+test("read-only survives a refresh, and full connections still get every tool", async () => {
+  await withBridge({}, async ({ base, logs }) => {
+    const readOnly = await signIn(base, undefined, { access: "read" });
+    const refreshed = await tokenRequest(base, {
+      grant_type: "refresh_token",
+      refresh_token: readOnly.tokens.refresh_token,
+      client_id: readOnly.client.client_id,
+      resource: RESOURCE,
+    });
+    assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+    assert.deepEqual(await toolNames(base, bearer(refreshed.body.access_token)), READ_TOOLS);
+
+    const full = await signIn(base);
+    assert.equal(logs.filter((entry) => entry.msg === "oauth_grant_issued").at(-1).access, "full");
+    const everything = await toolNames(base, bearer(full.tokens.access_token));
+    assert.equal(everything.length, 6);
+    assert.ok(everything.includes("store_memory") && everything.includes("delete_memory"));
+    assert.deepEqual(await toolNames(base, { "X-API-Key": API_TOKEN }), everything);
   });
 });

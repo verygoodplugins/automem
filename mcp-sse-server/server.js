@@ -1557,7 +1557,11 @@ const RECALL_MEMORY_TOOL = {
 };
 
 // Build a new MCP Server instance with AutoMem tool handlers
-export function buildMcpServer(client) {
+// What a read-only OAuth grant may use. Listed by name, so a tool added
+// later stays out until someone puts it here.
+const READ_ONLY_TOOLS = new Set(['recall_memory', 'check_database_health']);
+
+export function buildMcpServer(client, { readOnly = false } = {}) {
   const server = new Server({ name: 'automem-mcp-sse', version: '0.1.0' }, { capabilities: { tools: {} } });
 
   // Authorable relationship types must stay in sync with automem/config.py AUTHORABLE_RELATIONS
@@ -1686,11 +1690,19 @@ export function buildMcpServer(client) {
     }
   ];
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  const offered = readOnly ? tools.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : tools;
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: offered }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
     const requestId = randomUUID();
+    if (readOnly && !READ_ONLY_TOOLS.has(name)) {
+      log('warn', 'tool_refused_read_only', { reqId: requestId, tool: String(name).slice(0, 64) });
+      return {
+        content: [{ type: 'text', text: 'This connection is read-only. Reconnect with read and write access to change memories.' }],
+        isError: true,
+      };
+    }
     try {
       switch (name) {
         case 'store_memory': {
@@ -1734,7 +1746,7 @@ export function buildMcpServer(client) {
   return server;
 }
 
-export function createApp() {
+export function createApp({ fetchClientDocument } = {}) {
   const app = express();
   app.disable('x-powered-by');
   const trustProxyHops = readIntEnv('TRUST_PROXY_HOPS', 1);
@@ -1761,6 +1773,7 @@ export function createApp() {
     env: process.env,
     log,
     verifyApiToken: createApiTokenVerifier(upstreamEndpoint),
+    fetchClientDocument,
   });
 
   const hosts = allowedHostnames();
@@ -1962,7 +1975,7 @@ function resolveCaller(req) {
       challenge: oauth.challenge('invalid_token'),
     };
   }
-  return { apiKey: caller.apiKey };
+  return { apiKey: caller.apiKey, readOnly: caller.readOnly };
 }
 
 // Streamable HTTP endpoint (MCP 2025-03-26 protocol)
@@ -1989,7 +2002,7 @@ function resolveCaller(req) {
       }
 
       const client = new AutoMemClient({ endpoint: upstreamEndpoint(), apiKey: caller.apiKey });
-      const server = buildMcpServer(client);
+      const server = buildMcpServer(client, { readOnly: caller.readOnly === true });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
         enableJsonResponse: true,
