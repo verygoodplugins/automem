@@ -5,6 +5,7 @@ from queue import Empty, Queue
 import pytest
 
 import app
+from automem.api import recall as recall_mod
 from automem.api import stream as stream_mod
 from automem.api.stream import event_count, is_single_memory_store
 from tests.support.fake_graph import FakeGraph
@@ -131,8 +132,47 @@ def test_recall_emits_memory_recall_event(client, auth_headers, sse_queue):
     assert data["query"] == "hello world"
     assert data["limit"] == 7
     assert data["result_count"] == 0
+    assert data["result_ids"] == []
     assert data["tags"] == ["sse"]
     assert "elapsed_ms" in data
+
+
+def test_recall_event_includes_result_ids_in_order(client, auth_headers, sse_queue):
+    mem1 = _store(client, auth_headers, "Alpha stream recall target", tags=["recall-ids"])
+    mem2 = _store(client, auth_headers, "Beta stream recall target", tags=["recall-ids"])
+    _drain(sse_queue)
+
+    response = client.get("/recall?tags=recall-ids&limit=10", headers=auth_headers)
+    assert response.status_code == 200
+    returned_ids = [
+        item.get("id") or (item.get("memory") or {}).get("id")
+        for item in response.get_json().get("results", [])
+    ]
+    events = [event for event in _drain(sse_queue) if event["type"] == "memory.recall"]
+    assert len(events) == 1
+    data = events[0]["data"]
+    assert data["result_count"] == len(returned_ids)
+    assert data["result_ids"] == returned_ids
+    assert set(data["result_ids"]) == {mem1, mem2}
+
+
+def test_recall_event_caps_result_ids_but_not_result_count(
+    client, auth_headers, sse_queue, monkeypatch
+):
+    monkeypatch.setattr(recall_mod, "RECALL_EVENT_ID_CAP", 2)
+    for index in range(3):
+        _store(client, auth_headers, f"Capped stream recall target {index}", tags=["recall-cap"])
+    _drain(sse_queue)
+
+    response = client.get("/recall?tags=recall-cap&limit=10", headers=auth_headers)
+    assert response.status_code == 200
+    returned_ids = [item["id"] for item in response.get_json()["results"]]
+    assert len(returned_ids) == 3
+    events = [event for event in _drain(sse_queue) if event["type"] == "memory.recall"]
+    assert len(events) == 1
+    data = events[0]["data"]
+    assert data["result_count"] == 3
+    assert data["result_ids"] == returned_ids[:2]
 
 
 def test_recall_event_includes_multi_query_text(client, auth_headers, sse_queue):
