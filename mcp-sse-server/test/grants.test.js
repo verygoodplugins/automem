@@ -28,7 +28,7 @@ function stubClient() {
     return result;
   };
   return {
-    config: { apiKey: 'fake-key' },
+    config: { apiKey: 'k' },
     storeMemory: record('storeMemory', {}),
     updateMemory: record('updateMemory', {}),
     deleteMemory: record('deleteMemory', {}),
