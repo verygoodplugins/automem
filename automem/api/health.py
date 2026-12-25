@@ -1,10 +1,38 @@
 from __future__ import annotations
 
+import os
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify
 
 from automem.sync.accounting import count_falkor_memories, count_qdrant_points
+
+
+def configured_mcp_url() -> Optional[str]:
+    """Return the MCP bridge address from `AUTOMEM_MCP_URL`, or None if unusable.
+
+    `/health` is public, so only a plain `https` address ending in `/mcp` is
+    returned. Anything that could carry a credential is dropped, not echoed.
+    """
+    value = (os.environ.get("AUTOMEM_MCP_URL") or "").strip()
+    # urlsplit drops tabs and newlines, and hides an empty query or fragment.
+    if any(char in "?#\\" or char.isspace() or not char.isprintable() for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        parts.port  # Raises ValueError when the port is not a valid number.
+    except ValueError:
+        return None
+
+    path = parts.path.removesuffix("/")
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+        return None
+    if parts.netloc.endswith(":"):  # An empty port parses as None.
+        return None
+    if not path.endswith("/mcp"):
+        return None
+    return f"https://{parts.netloc}{path}"
 
 
 def create_health_blueprint(
@@ -128,6 +156,9 @@ def create_health_blueprint(
             "timestamp": utc_now(),
             "graph": graph_name,
         }
+        mcp_url = configured_mcp_url()
+        if mcp_url:
+            health_data["mcp_url"] = mcp_url
         return jsonify(health_data)
 
     return bp

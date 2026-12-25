@@ -191,6 +191,8 @@ The template includes **mcp-automem**, which exposes AutoMem as an MCP server ov
 
 OAuth sign-in is off until you set `MCP_OAUTH_SECRET` on the `mcp-automem` service to 32 or more random characters (`openssl rand -base64 48`). A token in the URL is never accepted.
 
+Once the bridge has a public domain, you can set `AUTOMEM_MCP_URL=https://<your-mcp-domain>/mcp` on the AutoMem API service. `GET /health` then reports the address as `mcp_url`, so clients can find the bridge. `/health` needs no authentication, so anyone who can reach the API can read the address. Leave the variable unset if you don't want that.
+
 👉 **See [MCP_SSE.md](MCP_SSE.md)** for detailed setup per platform.
 
 **Don't need the MCP bridge?** If you only use Cursor, Claude Code, or direct API access:

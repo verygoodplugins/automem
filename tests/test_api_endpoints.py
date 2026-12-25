@@ -338,6 +338,48 @@ def test_health_endpoint_falkordb_down(client, mock_state):
     assert data["qdrant"] == "connected"
 
 
+def test_health_reports_configured_mcp_url(client, mock_state, monkeypatch):
+    """The bridge address is trimmed and reported in its canonical form."""
+    monkeypatch.setenv("AUTOMEM_MCP_URL", " https://bridge.example.com/mcp/ ")
+    assert client.get("/health").get_json()["mcp_url"] == "https://bridge.example.com/mcp"
+
+
+BRIDGE_HOST = "bridge.example.com"
+UNUSABLE_MCP_URLS = [
+    None,
+    "",
+    f"http://{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}",
+    f"https://{BRIDGE_HOST}/mcp/sse",
+    f"https://u:p@{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}/mcp?x=1",
+    f"https://{BRIDGE_HOST}/mcp#x",
+    "https:///mcp",
+    "https://[bad/mcp",
+    # An empty port, userinfo, query or fragment, and a port that is not one.
+    f"https://{BRIDGE_HOST}:notaport/mcp",
+    f"https://{BRIDGE_HOST}:/mcp",
+    f"https://@{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}/mcp?",
+    f"https://{BRIDGE_HOST}/mcp#",
+    # urlsplit drops tabs and newlines and accepts spaces inside a host.
+    f"https://{BRIDGE_HOST}/a\nb/mcp",
+    "https://bridge example.com/mcp",
+]
+
+
+@pytest.mark.parametrize("value", UNUSABLE_MCP_URLS)
+def test_health_omits_unusable_mcp_url(client, mock_state, monkeypatch, value):
+    """An unset or malformed bridge address is left out, never echoed."""
+    if value is None:
+        monkeypatch.delenv("AUTOMEM_MCP_URL", raising=False)
+    else:
+        monkeypatch.setenv("AUTOMEM_MCP_URL", value)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert "mcp_url" not in response.get_json()
+
+
 def test_health_endpoint_ignores_metapattern_artifacts_in_sync_counts(client, mock_state):
     """MetaPattern graph artifacts should not create health drift."""
     memory_id = "11111111-1111-1111-1111-111111111111"
