@@ -12,6 +12,7 @@ from automem.sync.accounting import count_falkor_memories, count_qdrant_points
 
 _MCP_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _MCP_HOST = re.compile(rf"{_MCP_LABEL}(?:\.{_MCP_LABEL})*")
+_MCP_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
 _MCP_PATH = re.compile(r"(?:/[A-Za-z0-9._~-]+)*/mcp")
 
 
@@ -39,13 +40,14 @@ def configured_mcp_url() -> Optional[str]:
     host = parts.hostname
     if "[" in parts.netloc or not _MCP_HOST.fullmatch(host) or not _MCP_PATH.fullmatch(path):
         return None
-    # A URL parser reads a host whose last label is a number as an IPv4 address.
-    if host.rsplit(".", 1)[-1].isdigit():
+    # A URL parser reads a host whose last label is a number, decimal or
+    # hexadecimal, as an IPv4 address.
+    if _MCP_NUMERIC_LABEL.fullmatch(host.rsplit(".", 1)[-1]):
         try:
             ipaddress.IPv4Address(host)
         except ValueError:
             return None
-    if parts.netloc.endswith(":"):  # An empty port parses as None.
+    if parts.netloc.endswith(":") or parts.port == 0:  # An empty port parses as None.
         return None
     if not path.endswith("/mcp"):
         return None

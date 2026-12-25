@@ -394,6 +394,9 @@ UNUSABLE_MCP_URLS = [
     "https://bridge..example.com/mcp",
     "https://bridge.-example.com/mcp",
     "https://bridge.example.com./mcp",
+    "https://bridge.example.0x1/mcp",
+    "https://0x7f.0.0.1/mcp",
+    f"https://{BRIDGE_HOST}:0/mcp",
 ]
 
 
