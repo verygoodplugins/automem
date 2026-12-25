@@ -15,6 +15,15 @@ const DEFAULT_HEALTH_TIMEOUT_MS = 5000;
 const TRANSIENT_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
 // Node's fetch has its own 300 s limits, which end a request before a longer timeoutMs does.
 const NODE_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+// A failed fetch with one of these never opened a connection, so nothing was sent.
+const NEVER_SENT_CODES = new Set([
+  'ECONNREFUSED',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
 // The API's answer for an id it does not have (`get` in automem/api/memory.py).
 const MEMORY_NOT_FOUND = 'Memory not found';
 
@@ -49,6 +58,22 @@ function sanitizeUrlForLog(rawUrl) {
 function summarizeUpstreamErrorBody(status, data) {
   const message = data?.message || data?.detail || data?.error;
   return message ? String(message) : `HTTP ${status}`;
+}
+
+/** Whether a failed fetch stopped before any request left, on every address it tried. */
+function neverSent(error) {
+  const cause = error?.cause;
+  const causes = Array.isArray(cause?.errors) && cause.errors.length ? cause.errors : [cause];
+  return causes.every((each) => NEVER_SENT_CODES.has(each?.code));
+}
+
+// The API makes a new id for each stored item, so a POST that may have reached it
+// is never sent again: the caller is told to check instead.
+function unconfirmedWrite(detail) {
+  return (
+    `AutoMem did not confirm the write (${detail}). ` +
+    'It may have been saved: check before you send it again.'
+  );
 }
 
 /** The body as a JSON object, or undefined. The API never answers with anything else. */
@@ -96,8 +121,7 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
     if (controller.signal.aborted || nodeTimeout) {
       throw fail('AutoMem request timed out. The service may be slow or restarting.', {
         kind: 'timeout',
-        // The API makes a new id for each stored item, so replaying a slow store
-        // that did commit would duplicate it.
+        // A slow store may have committed, so it is not sent again (see unconfirmedWrite).
         retryable: method !== 'POST',
         detail: nodeTimeout
           ? `request reached Node's own fetch time limit (${nodeTimeout})`
@@ -108,9 +132,10 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
     if (!res) {
       // fetch quotes the whole URL, query included, when it cannot use it.
       const detail = String(error?.message || error).replaceAll(url, logUrl);
-      throw fail(`fetch failed: ${detail}`, {
+      const maySendAgain = method !== 'POST' || neverSent(error);
+      throw fail(maySendAgain ? `fetch failed: ${detail}` : unconfirmedWrite(detail), {
         kind: 'network',
-        retryable: error instanceof TypeError,
+        retryable: error instanceof TypeError && maySendAgain,
         detail,
         cause: error,
       });
@@ -124,10 +149,21 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
   if (!res.ok) {
     const transient = TRANSIENT_STATUS_CODES.has(res.status);
     const detail = summarizeUpstreamErrorBody(res.status, data);
-    throw fail(
-      transient ? `AutoMem service is temporarily unavailable (${detail}). Please retry.` : detail,
-      { status: res.status, kind: 'http', retryable: transient, detail }
-    );
+    // A gateway can answer 408, 502, 503 or 504 after the API has stored the write.
+    // Only a 429 says that the API turned the request away.
+    const maySendAgain = method !== 'POST' || res.status === 429;
+    let message = detail;
+    if (transient) {
+      message = maySendAgain
+        ? `AutoMem service is temporarily unavailable (${detail}). Please retry.`
+        : unconfirmedWrite(detail);
+    }
+    throw fail(message, {
+      status: res.status,
+      kind: 'http',
+      retryable: transient && maySendAgain,
+      detail,
+    });
   }
   if (!data) {
     // A write that answered 2xx was committed; only a read is safe to repeat.

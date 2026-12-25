@@ -223,6 +223,80 @@ test('a POST is never replayed after a timeout', async () => {
   assert.equal(fetches, 1);
 });
 
+const UNCONFIRMED = (detail) =>
+  `AutoMem did not confirm the write (${detail}). It may have been saved: check before you send it again.`;
+const fetchFailed = (...codes) => {
+  const causes = codes.map((code) => Object.assign(new Error(code), { code }));
+  const cause =
+    causes.length > 1 ? Object.assign(new AggregateError(causes), { code: codes[0] }) : causes[0];
+  return () => {
+    throw new TypeError('fetch failed', { cause });
+  };
+};
+
+test('a POST is not replayed after 408, 502, 503 or 504, which may follow a saved write', async () => {
+  for (const status of [408, 502, 503, 504]) {
+    for (const call of [
+      (c) => c.storeMemory({ content: 'x' }),
+      (c) => c.storeMemory({ memories: [{ content: 'x' }] }),
+      (c) =>
+        c.associateMemories({
+          memory1_id: UUID_A,
+          memory2_id: UUID_B,
+          type: 'RELATES_TO',
+          strength: 0.5,
+        }),
+    ]) {
+      fetches = 0;
+      answer(json(status, {}), json(201, { memory_id: UUID_A }));
+      await assert.rejects(call(makeClient()), { message: UNCONFIRMED(`HTTP ${status}`), status });
+      assert.equal(fetches, 1, `HTTP ${status}`);
+    }
+  }
+  assert.deepEqual([...new Set(logs.filter((l) => l.level !== 'info').map((l) => l.msg))], [
+    'upstream_http_error',
+  ]);
+});
+
+test('a POST is replayed after a 429, which the API sends before it stores anything', async () => {
+  answer(json(429, {}), json(201, { memory_id: UUID_A }));
+  assert.equal((await makeClient().storeMemory({ content: 'x' })).memory_id, UUID_A);
+  assert.equal(fetches, 2);
+});
+
+test('a POST is replayed after a network error only if the connection never opened', async () => {
+  for (const neverOpened of [
+    fetchFailed('ECONNREFUSED'),
+    fetchFailed('ECONNREFUSED', 'ECONNREFUSED'),
+    fetchFailed('ENOTFOUND'),
+    fetchFailed('UND_ERR_CONNECT_TIMEOUT'),
+  ]) {
+    fetches = 0;
+    answer(neverOpened, json(201, { memory_id: UUID_A }));
+    assert.equal((await makeClient().storeMemory({ content: 'x' })).memory_id, UUID_A);
+    assert.equal(fetches, 2);
+  }
+  for (const maybeSent of [
+    fetchFailed('ECONNRESET'),
+    fetchFailed('UND_ERR_SOCKET'),
+    fetchFailed('ECONNREFUSED', 'ECONNRESET'),
+    networkError,
+  ]) {
+    fetches = 0;
+    answer(maybeSent, json(201, { memory_id: UUID_A }));
+    await assert.rejects(makeClient().storeMemory({ content: 'x' }), {
+      message: UNCONFIRMED('fetch failed'),
+    });
+    assert.equal(fetches, 1);
+  }
+});
+
+test('a read is still retried after a dropped connection', async () => {
+  answer(fetchFailed('ECONNRESET'), json(200, { results: [] }));
+  assert.deepEqual((await makeClient().recallMemory({ query: 'x' })).results, []);
+  assert.equal(fetches, 2);
+});
+
 test("Node's own response time limit counts as a timeout", async () => {
   // Above 300 s, fetch gives up before the bridge's timer: on the headers it
   // throws, on the body it errors the stream.
