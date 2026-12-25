@@ -438,7 +438,7 @@ curl "https://your-automem.up.railway.app/analyze?api_key=YOUR_API_TOKEN"
 If you get `503`:
 
 - Check FalkorDB is running and healthy
-- Verify `FALKORDB_HOST` is set to private domain (use `falkordb.railway.internal`, not `${{...}}` syntax)
+- Verify `FALKORDB_HOST` is the private domain (`falkordb.railway.internal`, or a reference that resolves to it)
 - Confirm `FALKORDB_PASSWORD` matches between services
 - Test connection: `railway logs --service automem | grep -i falkordb`
 
@@ -691,20 +691,23 @@ QDRANT__SERVICE__HOST=::
 
 **Problem**: Variables using `${{...}}` syntax not resolving (showing literal `${{...}}` in logs)
 
-**Cause**: Railway variable references only work in templates, not manual service configuration
+**Cause**: The reference doesn't match a service or variable in your project. References work in any service, whether it came from the template or you set it up by hand.
 
-**Solution**: Use hardcoded values instead
+**Solution**: Check each reference against the real names. Write the service name the way it appears in your project. The template's service is `falkordb`.
 
 ```bash
-# ❌ Don't use in manual setup:
-FALKORDB_HOST=${{FalkorDB.RAILWAY_PRIVATE_DOMAIN}}
+# Another service's variable: <service name>.<variable>
+FALKORDB_HOST=${{falkordb.RAILWAY_PRIVATE_DOMAIN}}
+FALKORDB_PASSWORD=${{falkordb.FALKOR_PASSWORD}}
 
-# ✅ Do use in manual setup:
-FALKORDB_HOST=falkordb.railway.internal
-FALKORDB_PASSWORD=<copy-exact-value-from-falkordb-service>
+# A shared variable
+FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}
+
+# A variable on the same service
+FALKOR_PORT=${{PORT}}
 ```
 
-**Benefit**: Hardcoded values are more stable, easier to debug, and work consistently across redeployments.
+A hardcoded value (`FALKORDB_HOST=falkordb.railway.internal`) works too, but you then have to change it by hand in every service that holds a copy. That matters most for `FALKORDB_PASSWORD`: a stale copy locks AutoMem out of FalkorDB.
 
 ### Data Loss
 
@@ -722,12 +725,16 @@ FALKORDB_PASSWORD=<copy-exact-value-from-falkordb-service>
 
 **Problem**: FalkorDB using too much RAM
 
-**Solution**:
+**Solution**: Give the `falkordb` service more memory. FalkorDB holds the whole graph in memory, under a single key.
+
+**Don't add an eviction policy.** With `--maxmemory` and `--maxmemory-policy allkeys-lru`, Redis evicts that one key at the limit and the whole graph is gone. Writes keep succeeding, so nothing tells you.
+
+If you need a ceiling, set `--maxmemory` alone and keep the default `noeviction` policy. It is a threshold, not a hard cap: a write that is already running can take memory past it. After that FalkorDB refuses `GRAPH.QUERY` calls with an out-of-memory error, which fails AutoMem's graph reads and writes until you raise it, and the data stays. Leave headroom below the service's own memory limit.
 
 ```bash
-# Add the two memory flags to the value you already have. Setting REDIS_ARGS to
-# those flags alone drops --requirepass and the persistence flags.
-REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{FALKOR_PASSWORD}} --maxmemory 512mb --maxmemory-policy allkeys-lru
+# Add --maxmemory to the value you already have. Setting REDIS_ARGS to that
+# flag alone drops --requirepass and the persistence flags.
+REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{FALKOR_PASSWORD}} --maxmemory 512mb
 ```
 
 ---
