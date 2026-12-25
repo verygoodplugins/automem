@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from collections import defaultdict
 from datetime import datetime, timezone
@@ -36,6 +37,84 @@ TYPE_COLORS: Dict[str, str] = {
     "Context": "#6B7280",  # Gray
     "Memory": "#94A3B8",  # Slate (default)
 }
+
+
+def _number(value: Any, default: float) -> float:
+    """Read a stored or requested value as a finite float, or fall back."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _edge_strength(rel_props: Dict[str, Any]) -> float:
+    """Edge weight in [0, 1], read from whichever property its writer set.
+
+    Only /associate writes ``strength``. Enrichment writes ``score`` on SIMILAR_TO
+    and ``count`` on PRECEDED_BY; consolidation writes ``confidence`` and
+    ``similarity``. The order matches the coalesce() in the recall query.
+    """
+    for key in ("strength", "score", "confidence", "similarity"):
+        number = _number(rel_props.get(key), math.nan)
+        if not math.isnan(number):
+            return min(max(number, 0.0), 1.0)
+    count = _number(rel_props.get("count"), math.nan)
+    if count > 0:
+        # A count starts at 1 and only grows, so squash it: one sighting is 0.5.
+        return count / (count + 1.0)
+    return 0.5
+
+
+def _node_view(node_data: Dict[str, Any], node_id: Any = None) -> Dict[str, Any]:
+    """The node shape every graph endpoint returns, with its 3D visual properties."""
+    importance = _number(node_data.get("importance"), 0.5)
+    confidence = _number(node_data.get("confidence"), 0.8)
+    mem_type = node_data.get("type") or "Memory"
+    metadata = node_data.get("metadata")
+    return {
+        "id": node_data.get("id") if node_id is None else node_id,
+        "content": node_data.get("content", ""),
+        "type": mem_type,
+        "importance": importance,
+        "confidence": confidence,
+        "tags": node_data.get("tags", []),
+        "timestamp": node_data.get("timestamp"),
+        "updated_at": node_data.get("updated_at"),
+        "metadata": {} if metadata is None else metadata,
+        "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
+        "radius": 0.5 + (importance * 1.5),  # 0.5 to 2.0
+        "opacity": 0.4 + (confidence * 0.6),  # 0.4 to 1.0
+    }
+
+
+def _edge_view(
+    source: Any, target: Any, rel_type: str, rel_props: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The edge shape every graph endpoint returns."""
+    return {
+        "id": f"{source}-{rel_type}-{target}",
+        "source": source,
+        "target": target,
+        "type": rel_type,
+        "strength": _edge_strength(rel_props),
+        "color": RELATION_COLORS.get(rel_type, "#94A3B8"),
+        "properties": rel_props,
+    }
+
+
+def _int_arg(name: str, default: int, *, minimum: int, maximum: int) -> int:
+    """Read an integer query parameter, capped at ``maximum``; 400 when it is unusable."""
+    raw = request.args.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        abort(400, description=f"{name} must be an integer")
+    if value < minimum:
+        abort(400, description=f"{name} must be >= {minimum}")
+    return min(value, maximum)
 
 
 def create_graph_blueprint(
@@ -68,7 +147,9 @@ def create_graph_blueprint(
         if limit_raw < 0:
             abort(400, description="limit must be >= 0")
         limit = 0 if limit_raw == 0 else min(limit_raw, 50000)
-        min_importance = float(request.args.get("min_importance", 0.0))
+        min_importance = _number(request.args.get("min_importance", 0.0), math.nan)
+        if math.isnan(min_importance):
+            abort(400, description="min_importance must be a number")
         types_filter = (
             request.args.get("types", "").split(",") if request.args.get("types") else None
         )
@@ -116,29 +197,7 @@ def create_graph_blueprint(
                 node_id = node_data.get("id")
                 if node_id:
                     node_ids.add(node_id)
-
-                    # Compute visual properties
-                    importance = float(node_data.get("importance", 0.5))
-                    confidence = float(node_data.get("confidence", 0.8))
-                    mem_type = node_data.get("type", "Memory")
-
-                    nodes.append(
-                        {
-                            "id": node_id,
-                            "content": node_data.get("content", ""),
-                            "type": mem_type,
-                            "importance": importance,
-                            "confidence": confidence,
-                            "tags": node_data.get("tags", []),
-                            "timestamp": node_data.get("timestamp"),
-                            "updated_at": node_data.get("updated_at"),
-                            "metadata": node_data.get("metadata", {}),
-                            # Visual properties for 3D rendering
-                            "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
-                            "radius": 0.5 + (importance * 1.5),  # 0.5 to 2.0
-                            "opacity": 0.4 + (confidence * 0.6),  # 0.4 to 1.0
-                        }
-                    )
+                    nodes.append(_node_view(node_data))
 
             # Fetch edges between visible nodes
             edges: List[Dict[str, Any]] = []
@@ -154,19 +213,7 @@ def create_graph_blueprint(
                     source, target, rel_type, rel = row
                     rel_props = dict(rel.properties) if hasattr(rel, "properties") else {}
                     rel_type, rel_props = normalize_relation_type(rel_type, rel_props)
-                    strength = float(rel_props.get("strength", 0.5))
-
-                    edges.append(
-                        {
-                            "id": f"{source}-{rel_type}-{target}",
-                            "source": source,
-                            "target": target,
-                            "type": rel_type,
-                            "strength": strength,
-                            "color": RELATION_COLORS.get(rel_type, "#94A3B8"),
-                            "properties": rel_props,
-                        }
-                    )
+                    edges.append(_edge_view(source, target, rel_type, rel_props))
 
             # Compute statistics
             total_query = "MATCH (m:Memory) RETURN count(m) as total"
@@ -220,9 +267,9 @@ def create_graph_blueprint(
         """
         query_start = time.perf_counter()
 
-        depth = min(int(request.args.get("depth", 1)), 3)
+        depth = _int_arg("depth", 1, minimum=1, maximum=3)
         include_semantic = request.args.get("include_semantic", "true").lower() == "true"
-        semantic_limit = min(int(request.args.get("semantic_limit", 5)), 20)
+        semantic_limit = _int_arg("semantic_limit", 5, minimum=0, maximum=20)
 
         graph = get_memory_graph()
         if graph is None:
@@ -263,39 +310,12 @@ def create_graph_blueprint(
 
             if node_id and node_id not in seen_nodes:
                 seen_nodes.add(node_id)
-                importance = float(node_data.get("importance", 0.5))
-                confidence = float(node_data.get("confidence", 0.8))
-                mem_type = node_data.get("type", "Memory")
-
-                graph_neighbors.append(
-                    {
-                        "id": node_id,
-                        "content": node_data.get("content", ""),
-                        "type": mem_type,
-                        "importance": importance,
-                        "confidence": confidence,
-                        "tags": node_data.get("tags", []),
-                        "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
-                        "radius": 0.5 + (importance * 1.5),
-                        "opacity": 0.4 + (confidence * 0.6),
-                    }
-                )
+                graph_neighbors.append(_node_view(node_data))
 
             edge_id = f"{source_id}-{rel_type}-{target_id}"
             if edge_id not in seen_edges:
                 seen_edges.add(edge_id)
-                strength = float(rel_props.get("strength", 0.5))
-
-                edges.append(
-                    {
-                        "id": edge_id,
-                        "source": source_id,
-                        "target": target_id,
-                        "type": rel_type,
-                        "strength": strength,
-                        "color": RELATION_COLORS.get(rel_type, "#94A3B8"),
-                    }
-                )
+                edges.append(_edge_view(source_id, target_id, rel_type, rel_props))
 
         # Get semantic neighbors from Qdrant
         semantic_neighbors: List[Dict[str, Any]] = []
@@ -321,23 +341,10 @@ def create_graph_blueprint(
 
                         for hit in search_result:
                             if hit.id != memory_id and hit.id not in seen_nodes:
-                                payload = hit.payload or {}
-                                mem_type = payload.get("type", "Memory")
-                                importance = float(payload.get("importance", 0.5))
-                                confidence = float(payload.get("confidence", 0.8))
-
                                 semantic_neighbors.append(
                                     {
-                                        "id": hit.id,
-                                        "content": payload.get("content", ""),
-                                        "type": mem_type,
-                                        "importance": importance,
-                                        "confidence": confidence,
-                                        "tags": payload.get("tags", []),
+                                        **_node_view(hit.payload or {}, node_id=hit.id),
                                         "similarity": round(hit.score, 4),
-                                        "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
-                                        "radius": 0.5 + (importance * 1.5),
-                                        "opacity": 0.4 + (confidence * 0.6),
                                     }
                                 )
                 except Exception as e:
@@ -347,12 +354,8 @@ def create_graph_blueprint(
 
         return jsonify(
             {
-                "center": {
-                    **center_node,
-                    "color": TYPE_COLORS.get(
-                        center_node.get("type", "Memory"), TYPE_COLORS["Memory"]
-                    ),
-                },
+                # Raw properties stay for existing clients; the shared shape wins on overlap.
+                "center": {**center_node, **_node_view(center_node)},
                 "graph_neighbors": graph_neighbors,
                 "semantic_neighbors": semantic_neighbors,
                 "edges": edges,
