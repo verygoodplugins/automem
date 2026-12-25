@@ -24,10 +24,13 @@ services:
       - FALKORDB_DATA_PATH=/data
       # Read by the entrypoint check and the healthcheck below.
       - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
-    # run.sh expands REDIS_ARGS unquoted, so a password with a space or tab
-    # reaches redis-server in pieces. Redis then refuses to start and prints
-    # the pieces in its error. Stop first, without echoing the value. Other
-    # punctuation passes through intact.
+    # run.sh expands REDIS_ARGS unquoted. Two things can change the password on
+    # the way to redis-server:
+    # - A space or tab splits it. Redis then refuses to start and prints the
+    #   pieces in its error. Stop first, without echoing the value.
+    # - A wildcard that matches a file is replaced by that path ("/b?n" turns
+    #   into "/bin"). Running run.sh with -f turns that expansion off.
+    # Other punctuation passes through intact.
     entrypoint:
       - /bin/sh
       - -c
@@ -38,7 +41,7 @@ services:
             exit 1
             ;;
         esac
-        exec /var/lib/falkordb/bin/run.sh
+        exec /bin/sh -f /var/lib/falkordb/bin/run.sh
     healthcheck:
       test: [ "CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi" ]
       interval: 10s

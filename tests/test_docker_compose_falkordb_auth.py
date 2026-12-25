@@ -47,8 +47,8 @@ def _password_check(config: dict) -> str:
     shell, flag, script = config["services"]["falkordb"]["entrypoint"]
     assert (shell, flag) == ("/bin/sh", "-c")
     script = script.replace("$$", "$")
-    assert script.count("exec /var/lib/falkordb/bin/run.sh") == 1
-    return script.replace("exec /var/lib/falkordb/bin/run.sh", "exit 0")
+    assert script.count("exec /bin/sh -f /var/lib/falkordb/bin/run.sh") == 1
+    return script.replace("exec /bin/sh -f /var/lib/falkordb/bin/run.sh", "exit 0")
 
 
 @pytest.mark.parametrize(
@@ -74,3 +74,20 @@ def test_falkordb_refuses_a_password_redis_args_would_mangle(tmp_path: Path, pas
     assert result.returncode == 1
     assert "FALKORDB_PASSWORD" in result.stderr
     assert all(part not in result.stderr + result.stdout for part in password.split())
+
+
+def test_a_wildcard_password_reaches_redis_unchanged(tmp_path: Path) -> None:
+    """run.sh expands REDIS_ARGS unquoted: "/b?n" must not turn into "/bin"."""
+    _shell, _flag, script = _compose_config(tmp_path)["services"]["falkordb"]["entrypoint"]
+    stand_in = tmp_path / "run.sh"
+    stand_in.write_text('#!/bin/sh\nfor arg in ${REDIS_ARGS}; do printf "%s\\n" "$arg"; done\n')
+    stand_in.chmod(0o755)
+    script = script.replace("$$", "$")
+    assert script.count("/var/lib/falkordb/bin/run.sh") == 1
+    result = subprocess.run(
+        ["/bin/sh", "-c", script.replace("/var/lib/falkordb/bin/run.sh", str(stand_in))],
+        env={"REDIS_PASSWORD": "/b?n", "REDIS_ARGS": "--requirepass /b?n"},
+        capture_output=True,
+        text=True,
+    )
+    assert result.stdout.split() == ["--requirepass", "/b?n"], result.stderr
