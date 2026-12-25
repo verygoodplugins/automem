@@ -243,6 +243,18 @@ test('a 404 keeps its status so ID fetch stays an empty result', async () => {
   assert.equal((await makeClient().recallMemory({ memory_id: UUID_MISSING })).results.length, 0);
 });
 
+test("a 404 that is not the API's own is an error, not a missing memory", async () => {
+  for (const [notFound, message] of [
+    [raw(404, '<html>not here</html>', 'text/html'), 'HTTP 404'],
+    // What a hosting edge answers while the service is down, in the API's shape.
+    [json(404, { status: 'error', code: 404, message: 'Application not found' }), 'Application not found'],
+  ]) {
+    answer(notFound);
+    await assert.rejects(makeClient().recallMemory({ memory_id: UUID_A }), { message });
+    assert.equal(logs.at(-1).extra.status, 404);
+  }
+});
+
 test('logs are structured and carry no query text', async () => {
   answer(json(503, {}));
   await assert.rejects(makeClient({ maxRetries: 0 }).recallMemory({ query: 'private words' }));

@@ -13,6 +13,8 @@ const DEFAULT_HEALTH_TIMEOUT_MS = 5000;
 const TRANSIENT_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
 // Node's fetch has its own 300 s limits, which end a request before a longer timeoutMs does.
 const NODE_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
+// The API's answer for an id it does not have (`get` in automem/api/memory.py).
+const MEMORY_NOT_FOUND = 'Memory not found';
 
 // What each kind of failure is logged as: [when it will be retried, when it is final].
 const FAILURE_LOGS = {
@@ -59,7 +61,8 @@ function parseJsonObject(text) {
 
 /**
  * `message` is the text the tool result shows; `detail` is what the log records.
- * `status` is set for every HTTP answer, because the package reads it.
+ * `status` is set for every HTTP answer, because the package reads it. The one
+ * exception is a 404 that is not about a memory: see makeRequest.
  */
 class UpstreamRequestError extends Error {
   constructor(message, { status, requestId, kind, retryable, endpoint, detail, cause }) {
@@ -189,7 +192,14 @@ export class BridgeAutoMemClient extends AutoMemClient {
             ? { timeoutMs, error: error.detail }
             : { status: error.status, retryable: error.retryable, message: error.detail }),
         });
-        if (!retry) throw error;
+        if (!retry) {
+          // The package reads a 404 on a read as "no such memory". One from a proxy
+          // or a wrong URL says nothing about the memory, so it must stay an error.
+          if (method === 'GET' && error.status === 404 && error.detail !== MEMORY_NOT_FOUND) {
+            error.status = undefined;
+          }
+          throw error;
+        }
         await sleep(250 * 2 ** attempt + Math.floor(Math.random() * 100));
       }
     }
