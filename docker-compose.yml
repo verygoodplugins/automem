@@ -16,8 +16,14 @@ services:
       # Note: --dir is NOT set here because FalkorDB's run.sh always appends
       # --dir $FALKORDB_DATA_PATH after REDIS_ARGS, so any --dir in REDIS_ARGS
       # is silently overridden. We set FALKORDB_DATA_PATH=/data instead.
-      - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec}
+      #
+      # The image reads no password variable: redis-server only enforces one
+      # passed as --requirepass. It is added when FALKORDB_PASSWORD is set, also
+      # after a custom FALKORDB_REDIS_ARGS. Use letters and digits only, since
+      # run.sh splits REDIS_ARGS on whitespace.
+      - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec} ${FALKORDB_PASSWORD:+--requirepass ${FALKORDB_PASSWORD}}
       - FALKORDB_DATA_PATH=/data
+      # Only the healthcheck below reads this.
       - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
     healthcheck:
       test: [ "CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi" ]
