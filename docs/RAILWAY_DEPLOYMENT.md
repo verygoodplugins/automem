@@ -742,11 +742,12 @@ REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{
 
 **Deployed from the template before 2026-12-25?** That template generated `FALKOR_PASSWORD` and never passed it to FalkorDB, so the database accepts connections without a password. It also gave the `falkordb` service a public domain. To fix an existing project:
 
-1. On the `falkordb` service, add ` --requirepass ${{FALKOR_PASSWORD}}` to the end of `REDIS_ARGS`.
-2. Under Settings → Networking, remove the `falkordb` service's public domain and any TCP proxy.
-3. Redeploy `falkordb`.
+1. Check that the `automem` service's `FALKORDB_PASSWORD` has the same value as the `falkordb` service's `FALKOR_PASSWORD`. The template sets it to `${{falkordb.FALKOR_PASSWORD}}`. A missing or different value only works today because FalkorDB isn't checking it. The same goes for anything else that connects to FalkorDB, such as the graph viewer or a backup job.
+2. On the `falkordb` service, add ` --requirepass ${{FALKOR_PASSWORD}}` to the end of `REDIS_ARGS`.
+3. Under Settings → Networking, remove the `falkordb` service's public domain and any TCP proxy.
+4. Redeploy `falkordb`.
 
-The `automem` service already sends the password, so nothing changes on its side and `/health` stays healthy. To confirm FalkorDB now asks for it, open a shell on the `falkordb` service and run `redis-cli ping`. It should answer `NOAUTH Authentication required.` instead of `PONG`.
+Then check both sides. `/health` on the API should still report `"falkordb": "connected"`. In a shell on the `falkordb` service, `redis-cli ping` should answer `NOAUTH Authentication required.` instead of `PONG`.
 
 **Note on Service Naming**: Railway's internal DNS is based on the service name (e.g., `automem.railway.internal`). If you rename a service, its `RAILWAY_PRIVATE_DOMAIN` updates automatically, but you'll need to update any hardcoded hostnames in other services' environment variables.
 
