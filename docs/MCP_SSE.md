@@ -436,7 +436,7 @@ retrieve relevant context before answering questions.
 
 ## Troubleshooting
 
-Errors from AutoMem or the bridge start with `Error:` and end with a request id, for example `Error: fetch failed: ... (request_id: 7c1e...)`. The same id is in the `X-Request-Id` response header and in the bridge's log lines, as `reqId`.
+Most tool errors start with `Error:` and end with a request id, for example `Error: fetch failed: ... (request_id: 7c1e...)`. The same id is in the `X-Request-Id` response header and in the bridge's log lines, as `reqId`.
 
 ### "fetch failed" or Connection Refused
 
@@ -470,6 +470,7 @@ Errors from AutoMem or the bridge start with `Error:` and end with a request id,
 - **"AutoMem request timed out. The service may be slow or restarting."**: the API did not answer within `UPSTREAM_TIMEOUT_MS` (15 seconds by default). A store that timed out may still have been saved, so check with `recall_memory` before you store it again.
 - **"AutoMem service is temporarily unavailable (...). Please retry."**: the API answered 408, 429, 502, 503 or 504, and the bridge's own retries did not help.
 - **"Invalid JSON response (200)"**: something other than the AutoMem API answered. Check that `AUTOMEM_API_URL` is the API's address.
+- **"Memory rejected: Content length (...) exceeds hard limit"**: a single store is over 2,000 characters. Split it up or shorten it. This message has no request id, because nothing was sent to the API.
 - **"This connection is read-only."**: the app was connected with read-only access. Remove the connector and sign in again with **Read and write**.
 - **`413 Payload too large`**: the request is over `JSON_BODY_LIMIT`. Send a smaller batch.
 - **The app does not show a new tool option**: some clients, such as ChatGPT, keep a copy of the tool list. Refresh the connector in the app.
