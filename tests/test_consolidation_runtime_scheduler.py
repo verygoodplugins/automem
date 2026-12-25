@@ -31,7 +31,7 @@ def test_scheduled_events_report_each_runs_duration():
             "mode": "decay",
             "started_at": "2026-01-01T00:00:00.000000+00:00",
             "completed_at": "2026-01-01T00:00:01.234999+00:00",
-            "steps": {"decay": {"updated": 2}},
+            "steps": {"decay": {"processed": 2}},
             "success": True,
         },
         {

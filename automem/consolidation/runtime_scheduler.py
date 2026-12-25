@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any, Callable, Dict, Optional
+
+from automem.utils.time import _parse_iso_datetime
 
 
 def _run_elapsed_ms(result: Dict[str, Any]) -> Optional[int]:
     """Return the run's duration when both timestamps describe a valid interval."""
-    try:
-        started = datetime.fromisoformat(result["started_at"])
-        completed = datetime.fromisoformat(result["completed_at"])
-        duration = completed - started
-    except (KeyError, TypeError, ValueError):
+    # The shared parser accepts a trailing "Z" on every supported Python;
+    # datetime.fromisoformat only does from 3.11.
+    started = _parse_iso_datetime(result.get("started_at"))
+    completed = _parse_iso_datetime(result.get("completed_at"))
+    if started is None or completed is None:
         return None
+    duration = completed - started
     return duration // timedelta(milliseconds=1) if duration >= timedelta(0) else None
 
 
