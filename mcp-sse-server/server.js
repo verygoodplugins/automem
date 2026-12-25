@@ -8,16 +8,20 @@
 
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
-import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { createAutoMemMcpServer, tools } from '@verygoodplugins/mcp-automem/dist/mcp-surface.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { guardClient, offeredTools } from './grants.js';
 import { createApiTokenVerifier, createOAuth } from './oauth.js';
 import { BridgeAutoMemClient } from './upstream.js';
+
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
 const DEFAULT_UPSTREAM_MAX_RETRIES = 2;
@@ -1563,194 +1567,29 @@ const RECALL_MEMORY_TOOL = {
     },
 };
 
-// Build a new MCP Server instance with AutoMem tool handlers
-// What a read-only OAuth grant may use. Listed by name, so a tool added
-// later stays out until someone puts it here.
-const READ_ONLY_TOOLS = new Set(['recall_memory', 'check_database_health']);
-
+// Builds an MCP server for one caller. The tools, their instructions and their
+// output come from the shared package; the bridge decides what the caller may use.
 export function buildMcpServer(client, { readOnly = false } = {}) {
-  const server = new Server({ name: 'automem-mcp-sse', version: '0.1.0' }, { capabilities: { tools: {} } });
-
-  // Authorable relationship types must stay in sync with automem/config.py AUTHORABLE_RELATIONS
-  const RELATION_TYPES = [
-    'RELATES_TO', 'LEADS_TO', 'OCCURRED_BEFORE',
-    'PREFERS_OVER', 'EXEMPLIFIES', 'CONTRADICTS', 'REINFORCES', 'INVALIDATED_BY',
-    'EVOLVED_INTO', 'DERIVED_FROM', 'PART_OF',
-  ];
-
-  const MEMORY_TYPES = ['Decision', 'Pattern', 'Preference', 'Style', 'Habit', 'Insight', 'Context'];
-
-  const tools = [
-    {
-      name: 'store_memory',
-      description: 'Store a memory with optional tags, importance, metadata, timestamps, and embedding',
-      annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: {
-        type: 'object',
-        properties: {
-          content: { type: 'string', description: 'Memory content text' },
-          type: { type: 'string', enum: MEMORY_TYPES, description: 'Memory type for classification' },
-          confidence: { type: 'number', minimum: 0, maximum: 1, description: 'Classification confidence (0-1, default 0.9 when type provided)' },
-          tags: { type: 'array', items: { type: 'string' }, description: 'Tags for categorization and filtering' },
-          importance: { type: 'number', minimum: 0, maximum: 1, description: 'Importance score (0-1, default 0.5)' },
-          metadata: { type: 'object', description: 'Arbitrary key-value metadata' },
-          timestamp: { type: 'string', description: 'ISO 8601 creation timestamp (defaults to now)' },
-          id: { type: 'string', description: 'Custom memory ID (auto-generated if omitted)' },
-          t_valid: { type: 'string', description: 'ISO 8601 timestamp when the memory becomes valid' },
-          t_invalid: { type: 'string', description: 'ISO 8601 timestamp when the memory expires' },
-          embedding: { type: 'array', items: { type: 'number' }, description: 'Pre-computed embedding vector (auto-generated if omitted)' },
-          updated_at: { type: 'string', description: 'ISO 8601 last-updated timestamp' },
-          last_accessed: { type: 'string', description: 'ISO 8601 last-accessed timestamp' },
-        },
-        required: ['content']
-      }
-    },
-    RECALL_MEMORY_TOOL,
-    {
-      name: 'associate_memories',
-      description: 'Create one association or a batch of associations between memories',
-      annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: {
-        type: 'object',
-        properties: {
-          memory1_id: { type: 'string', description: 'ID of the first memory (source)' },
-          memory2_id: { type: 'string', description: 'ID of the second memory (target)' },
-          type: {
-            type: 'string',
-            enum: RELATION_TYPES,
-            description: 'Relationship type between the two memories',
-          },
-          strength: { type: 'number', minimum: 0, maximum: 1, description: 'Relationship strength (0-1)' },
-          associations: {
-            type: 'array',
-            minItems: 1,
-            maxItems: 500,
-            description: 'Batch of associations to create. Each item uses memory1_id, memory2_id, type, and strength.',
-            items: {
-              type: 'object',
-              properties: {
-                memory1_id: { type: 'string', description: 'ID of the source memory' },
-                memory2_id: { type: 'string', description: 'ID of the target memory' },
-                type: {
-                  type: 'string',
-                  enum: RELATION_TYPES,
-                  description: 'Relationship type between the two memories',
-                },
-                strength: {
-                  type: 'number',
-                  minimum: 0,
-                  maximum: 1,
-                  description: 'Relationship strength (0-1)',
-                },
-              },
-              required: ['memory1_id', 'memory2_id', 'type', 'strength'],
-              additionalProperties: true,
-            },
-          },
-        },
-        anyOf: [
-          { required: ['memory1_id', 'memory2_id', 'type', 'strength'] },
-          { required: ['associations'] },
-        ],
-        additionalProperties: true,
-      }
-    },
-    {
-      name: 'update_memory',
-      description: 'Update an existing memory (content, tags, metadata, timestamps, importance, type, confidence)',
-      annotations: { readOnlyHint: false, destructiveHint: false },
-      inputSchema: {
-        type: 'object',
-        properties: {
-          memory_id: { type: 'string', description: 'ID of the memory to update' },
-          content: { type: 'string', description: 'Updated memory content' },
-          type: { type: 'string', enum: MEMORY_TYPES, description: 'Updated memory type' },
-          confidence: { type: 'number', minimum: 0, maximum: 1, description: 'Updated classification confidence (0-1)' },
-          tags: { type: 'array', items: { type: 'string' }, description: 'Updated tags (replaces existing)' },
-          importance: { type: 'number', minimum: 0, maximum: 1, description: 'Updated importance score (0-1)' },
-          metadata: { type: 'object', description: 'Replaces the stored metadata object. To change one key, fetch the memory first and send the full object. Omit metadata to preserve it.' },
-          timestamp: { type: 'string', description: 'Updated ISO 8601 creation timestamp' },
-          embedding: { type: 'array', items: { type: 'number' }, description: 'Updated embedding vector' },
-          updated_at: { type: 'string', description: 'ISO 8601 last-updated timestamp' },
-          last_accessed: { type: 'string', description: 'ISO 8601 last-accessed timestamp' },
-        },
-        required: ['memory_id']
-      }
-    },
-    {
-      name: 'delete_memory',
-      description: 'Delete a memory by ID',
-      annotations: { readOnlyHint: false, destructiveHint: true },
-      inputSchema: {
-        type: 'object',
-        properties: {
-          memory_id: { type: 'string', description: 'ID of the memory to delete' },
-        },
-        required: ['memory_id']
-      }
-    },
-    {
-      name: 'check_database_health',
-      description: 'Check AutoMem service health (FalkorDB, Qdrant, embedding provider)',
-      annotations: { readOnlyHint: true, destructiveHint: false },
-      inputSchema: { type: 'object', properties: {} }
-    }
-  ];
-
-  const offered = readOnly ? tools.filter((tool) => READ_ONLY_TOOLS.has(tool.name)) : tools;
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: offered }));
-
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
-    const { name, arguments: args } = request.params;
-    const requestId = currentRequestId() ?? randomUUID();
-    if (readOnly && !READ_ONLY_TOOLS.has(name)) {
-      log('warn', 'tool_refused_read_only', { reqId: requestId, tool: String(name).slice(0, 64) });
-      return {
-        content: [{ type: 'text', text: 'This connection is read-only. Reconnect with read and write access to change memories.' }],
-        isError: true,
-      };
-    }
-    try {
-      switch (name) {
-        case 'store_memory': {
-          const r = await client.storeMemory(args || {}, { requestId });
-          return { content: [{ type: 'text', text: `Memory stored: ${r.memory_id}` }] };
-        }
-        case 'recall_memory': {
-          return await buildRecallMemoryResponse(client, args || {}, { requestId });
-        }
-        case 'associate_memories': {
-          const r = await client.associateMemories(args || {}, { requestId });
-          return { content: [{ type: 'text', text: r.message }] };
-        }
-        case 'update_memory': {
-          const r = await client.updateMemory(args || {}, { requestId });
-          return { content: [{ type: 'text', text: `Updated ${r.memory_id}` }] };
-        }
-        case 'delete_memory': {
-          const r = await client.deleteMemory(args || {}, { requestId });
-          return { content: [{ type: 'text', text: `Deleted ${r.memory_id}` }] };
-        }
-        case 'check_database_health': {
-          const r = await client.checkHealth({ requestId });
-          return { content: [{ type: 'text', text: JSON.stringify(r) }] };
-        }
-        default:
-          throw new Error(`Unknown tool: ${name}`);
-      }
-    } catch (e) {
-      log('error', 'tool_request_failed', {
-        reqId: requestId,
-        tool: name,
-        error: e?.message || String(e),
-        status: e?.status,
-        kind: e?.kind,
-      });
-      return { content: [{ type: 'text', text: formatToolError(e, requestId) }], isError: true };
-    }
+  const server = createAutoMemMcpServer({
+    client: guardClient(client, { readOnly, log, requestId: currentRequestId }),
+    name: 'automem-mcp-sse',
+    version,
+    requestIdProvider: currentRequestId,
   });
-
+  if (readOnly) {
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({
+      tools: offeredTools(tools, { readOnly }),
+    }));
+  }
   return server;
+}
+
+// MCP lets a client leave out `arguments`; the package reads them without checking.
+function withDefaultArguments(body) {
+  if (Array.isArray(body)) return body.map(withDefaultArguments);
+  const params = body?.method === 'tools/call' ? body.params : undefined;
+  if (!params || typeof params !== 'object' || params.arguments !== undefined) return body;
+  return { ...body, params: { ...params, arguments: {} } };
 }
 
 export function createApp({ fetchClientDocument } = {}) {
@@ -2008,7 +1847,12 @@ function resolveCaller(req) {
         return res.status(caller.status).json(caller.body);
       }
 
-      const client = new AutoMemClient({ endpoint: upstreamEndpoint(), apiKey: caller.apiKey });
+      const client = new BridgeAutoMemClient({
+        endpoint: upstreamEndpoint(),
+        apiKey: caller.apiKey,
+        log,
+        requestId: currentRequestId,
+      });
       const server = buildMcpServer(client, { readOnly: caller.readOnly === true });
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
@@ -2022,7 +1866,7 @@ function resolveCaller(req) {
 
       await server.connect(transport);
       await requestContext.run({ requestId: req.requestId }, () =>
-        transport.handleRequest(req, res, req.body));
+        transport.handleRequest(req, res, withDefaultArguments(req.body)));
     } catch (e) {
       log('error', 'mcp_request_failed', {
         reqId: req.requestId,
@@ -2056,7 +1900,7 @@ function resolveCaller(req) {
       return res.status(503).json({ error: 'SSE session limit reached', request_id: req.requestId });
     }
 
-    const client = new AutoMemClient({ endpoint, apiKey: token });
+    const client = new BridgeAutoMemClient({ endpoint, apiKey: token, log, requestId: currentRequestId });
     const server = buildMcpServer(client);
     // Help with proxy buffering before SSE headers are written
     res.set('X-Accel-Buffering', 'no');
@@ -2105,7 +1949,7 @@ function resolveCaller(req) {
   s.lastAccess = Date.now();
   try {
     await requestContext.run({ requestId: req.requestId }, () =>
-      s.transport.handlePostMessage(req, res, req.body));
+      s.transport.handlePostMessage(req, res, withDefaultArguments(req.body)));
   } catch (e) {
     log('error', 'mcp_message_failed', { reqId: req.requestId, sessionId, error: e?.message || String(e) });
     try { res.status(400).json({ error: 'Bad request', request_id: req.requestId }); } catch (_) { /* ignore */ }

@@ -212,7 +212,7 @@ test("recall_memory rejects a memory_id that is not a UUID before calling AutoMe
       for (const memoryId of ["67c0f41f", "by-tag", "..", ...routeShaped]) {
         const result = await callTool("recall_memory", { memory_id: memoryId });
         assert.equal(result.isError, true, memoryId);
-        assert.match(result.content[0].text, /^AutoMem error: memory_id must be a valid UUID \(request_id: /);
+        assert.match(result.content[0].text, /^Error: memory_id must be a valid UUID \(request_id: /);
       }
       assert.deepEqual(requested, []);
     },
@@ -508,8 +508,9 @@ test("associate_memories tool returns partial success text without throwing", as
       const body = await res.json();
       assert.equal(
         body.result.content[0].text,
-        "1/2 associations created successfully; failed index 1: One or both memories do not exist",
+        "Association completed with failures.\n\nMessage: 1/2 associations created successfully\n\nCreated: 1\nFailed: 1",
       );
+      assert.equal(body.result.structuredContent.failed[0].reason, "One or both memories do not exist");
     });
   } finally {
     globalThis.fetch = originalFetch;

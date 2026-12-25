@@ -59,6 +59,19 @@ export async function startFakeBridge() {
         postedIds: () => Promise.all(posts),
       };
     },
+    /** POSTs a raw JSON-RPC body and returns the parsed answer. */
+    async post(path, body) {
+      const res = await originalFetch(`${base}${path}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          Authorization: `Bearer ${API_TOKEN}`,
+        },
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    },
     async close() {
       for (const client of clients) await client.close().catch(() => {});
       server.closeAllConnections();
