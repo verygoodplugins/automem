@@ -24,7 +24,7 @@ Setup per client and how to revoke a connection: [docs/MCP_SSE.md](../docs/MCP_S
 - Callers authenticate with `Authorization: Bearer` or `X-API-Key`. The bridge does not read `AUTOMEM_API_TOKEN` and does not accept a missing caller token.
 - `PORT` (optional) – Listener port (default 8080).
 - `JSON_BODY_LIMIT` (optional) – JSON body limit (default `1mb`).
-- `UPSTREAM_TIMEOUT_MS` (optional) – Time limit for one AutoMem API request (default 15000). Raise it if large batch stores time out.
+- `UPSTREAM_TIMEOUT_MS` (optional) – Time limit for one AutoMem API request (default 15000). Raise it if large batch stores time out. Values above 300000 have no effect, because Node ends a request after 300 seconds without an answer.
 - `UPSTREAM_MAX_RETRIES` (optional) – Retries after a 408, 429, 502, 503, 504 or network error (default 2). A `POST` that timed out is not sent again.
 - `HEALTH_TIMEOUT_MS` (optional) – Time limit for a health check of the AutoMem API (default 5000). Health checks are not retried.
 - `MAX_SSE_SESSIONS` (optional) – Concurrent legacy SSE sessions (default 100). Extra connections get `503`.

@@ -11,6 +11,8 @@ const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
 const DEFAULT_UPSTREAM_MAX_RETRIES = 2;
 const DEFAULT_HEALTH_TIMEOUT_MS = 5000;
 const TRANSIENT_STATUS_CODES = new Set([408, 429, 502, 503, 504]);
+// Node's fetch has its own 300 s limits, which end a request before a longer timeoutMs does.
+const NODE_TIMEOUT_CODES = new Set(['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT']);
 
 // What each kind of failure is logged as: [when it will be retried, when it is final].
 const FAILURE_LOGS = {
@@ -85,13 +87,16 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
     res = await fetch(url, { method, headers, body, signal: controller.signal });
     text = await res.text();
   } catch (error) {
-    if (controller.signal.aborted) {
+    const nodeTimeout = NODE_TIMEOUT_CODES.has(error?.cause?.code) ? error.cause.code : undefined;
+    if (controller.signal.aborted || nodeTimeout) {
       throw fail('AutoMem request timed out. The service may be slow or restarting.', {
         kind: 'timeout',
         // The API makes a new id for each stored item, so replaying a slow store
         // that did commit would duplicate it.
         retryable: method !== 'POST',
-        detail: `request timed out after ${timeoutMs}ms`,
+        detail: nodeTimeout
+          ? `request reached Node's own fetch time limit (${nodeTimeout})`
+          : `request timed out after ${timeoutMs}ms`,
         cause: error,
       });
     }

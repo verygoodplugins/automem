@@ -210,6 +210,34 @@ test('a POST is never replayed after a timeout', async () => {
   assert.equal(fetches, 1);
 });
 
+test("Node's own response time limit counts as a timeout", async () => {
+  // Above 300 s, fetch gives up before the bridge's timer: on the headers it
+  // throws, on the body it errors the stream.
+  const nodeLimit = (message, code) => new TypeError(message, { cause: Object.assign(new Error(code), { code }) });
+  const headers = () => {
+    throw nodeLimit('fetch failed', 'UND_ERR_HEADERS_TIMEOUT');
+  };
+  const body = () =>
+    new Response(
+      new ReadableStream({
+        start: (controller) => controller.error(nodeLimit('terminated', 'UND_ERR_BODY_TIMEOUT')),
+      }),
+      { status: 201 }
+    );
+  for (const limit of [headers, body]) {
+    fetches = 0;
+    answer(limit);
+    await assert.rejects(makeClient().storeMemory({ content: 'x' }), { message: TIMED_OUT });
+    assert.equal(fetches, 1);
+    assert.doesNotMatch(logs.at(-1).extra.error, /1000ms/);
+
+    fetches = 0;
+    answer(limit, json(200, { results: [] }));
+    await makeClient().recallMemory({ query: 'x' });
+    assert.equal(fetches, 2);
+  }
+});
+
 test('a 404 keeps its status so ID fetch stays an empty result', async () => {
   answer(json(404, { message: 'Memory not found' }));
   assert.equal((await makeClient().recallMemory({ memory_id: UUID_MISSING })).results.length, 0);

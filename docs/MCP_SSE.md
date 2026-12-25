@@ -168,7 +168,7 @@ A [read-only sign-in](#oauth-sign-in) gets only `recall_memory` and `check_datab
 
 > **Warning:** `delete_memory` with `tags` deletes every memory that has **any** of those tags. There is no preview and no undo. List them first with `recall_memory` and `{ "tags": ["old-project"], "exhaustive": true }`.
 
-**Batch store** takes up to 500 items in `memories`. The whole request must also fit `JSON_BODY_LIMIT` (1 MB by default); a larger one gets `413`. A store that times out is not retried, so raise `UPSTREAM_TIMEOUT_MS` if large batches are slow.
+**Batch store** takes up to 500 items in `memories`. The whole request must also fit `JSON_BODY_LIMIT` (1 MB by default); a larger one gets `413`. A store that times out is not retried, so raise `UPSTREAM_TIMEOUT_MS` (up to 300000, five minutes) if large batches are slow.
 
 **A single store** takes up to 2,000 characters. The bridge refuses a longer one, even if `MEMORY_CONTENT_HARD_LIMIT` is higher on the API.
 
