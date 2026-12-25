@@ -1,3 +1,4 @@
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +47,45 @@ def test_absent_index_is_created_and_rechecked():
     graph = Graph([None, "OPERATIONAL"])
     assert ensure_original_text_index(graph) == "ready"
     assert len(graph.queries) == 3
-    assert "createNodeIndex" in graph.queries[1]
+    assert "FULLTEXT INDEX" in graph.queries[1]
+
+
+class FalkorDB6Graph:
+    """Answers index statements the way FalkorDB 6.4.0 does."""
+
+    DDL = re.compile(
+        r"CREATE FULLTEXT INDEX FOR \((\w+):MemoryOriginalText\) ON \(\1\.original_search_text\)"
+    )
+
+    def __init__(self):
+        self.indexed = False
+
+    def query(self, text):
+        if "db.indexes" in text:
+            row = [
+                "MemoryOriginalText",
+                ["original_search_text"],
+                {"original_search_text": ["FULLTEXT"]},
+                "OPERATIONAL",
+            ]
+            return SimpleNamespace(result_set=[row] if self.indexed else [])
+        if "db.idx.fulltext.createNodeIndex" in text:
+            raise RuntimeError(
+                "Received 2 arguments to procedure 'db.idx.fulltext.createNodeIndex', "
+                "expected at most 1"
+            )
+        if not self.DDL.fullmatch(text.strip()):
+            raise RuntimeError("errMsg: Invalid input")
+        if self.indexed:
+            raise RuntimeError("Attribute 'original_search_text' is already indexed")
+        self.indexed = True
+        return SimpleNamespace(result_set=[])
+
+
+def test_absent_index_is_created_on_falkordb_6():
+    graph = FalkorDB6Graph()
+    assert ensure_original_text_index(graph) == "ready"
+    assert graph.indexed
 
 
 def test_race_is_accepted_only_after_verifying_other_creator():
