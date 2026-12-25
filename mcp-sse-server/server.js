@@ -13,6 +13,7 @@ import { hostHeaderValidation } from '@modelcontextprotocol/sdk/server/middlewar
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createApiTokenVerifier, createOAuth } from './oauth.js';
@@ -89,6 +90,11 @@ function readIntEnv(name, fallback) {
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
+
+// The HTTP request being answered. An MCP server on /mcp/sse outlives the request
+// that made it, so tool code asks for the id when it needs it.
+const requestContext = new AsyncLocalStorage();
+const currentRequestId = () => requestContext.getStore()?.requestId;
 
 function hashAuthToken(token) {
   return createHash('sha256').update(token, 'utf8').digest();
@@ -1696,7 +1702,7 @@ export function buildMcpServer(client, { readOnly = false } = {}) {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: args } = request.params;
-    const requestId = randomUUID();
+    const requestId = currentRequestId() ?? randomUUID();
     if (readOnly && !READ_ONLY_TOOLS.has(name)) {
       log('warn', 'tool_refused_read_only', { reqId: requestId, tool: String(name).slice(0, 64) });
       return {
@@ -2015,7 +2021,8 @@ function resolveCaller(req) {
       });
 
       await server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      await requestContext.run({ requestId: req.requestId }, () =>
+        transport.handleRequest(req, res, req.body));
     } catch (e) {
       log('error', 'mcp_request_failed', {
         reqId: req.requestId,
@@ -2097,7 +2104,8 @@ function resolveCaller(req) {
   }
   s.lastAccess = Date.now();
   try {
-    await s.transport.handlePostMessage(req, res, req.body);
+    await requestContext.run({ requestId: req.requestId }, () =>
+      s.transport.handlePostMessage(req, res, req.body));
   } catch (e) {
     log('error', 'mcp_message_failed', { reqId: req.requestId, sessionId, error: e?.message || String(e) });
     try { res.status(400).json({ error: 'Bad request', request_id: req.requestId }); } catch (_) { /* ignore */ }
