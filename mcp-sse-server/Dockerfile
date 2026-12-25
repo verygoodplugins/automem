@@ -9,7 +9,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev && chown -R node:node /app
 
 # Copy application code
-COPY --chown=node:node server.js oauth.js client-metadata.js ./
+COPY --chown=node:node server.js oauth.js client-metadata.js upstream.js grants.js ./
 
 USER node
 

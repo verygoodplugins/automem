@@ -118,3 +118,19 @@ test('tools/list can be replaced on the returned server', async () => {
 test('server.js exports only the app and the server builder', async () => {
   assert.deepEqual(Object.keys(await import('../server.js')).sort(), ['buildMcpServer', 'createApp']);
 });
+
+test('the image contains every local module the server imports', () => {
+  const read = (file) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+  // The Dockerfile copies files by name, so a missing one only fails at start.
+  const copyLine = read('Dockerfile').match(/^COPY .*\bserver\.js\b.*$/m)?.[0] ?? '';
+  const copied = new Set(copyLine.split(/\s+/));
+
+  const imported = new Set(['server.js']);
+  for (const file of imported) {
+    for (const [, name] of read(file).matchAll(/(?:\bfrom|\bimport\(?)\s*['"]\.\/([^'"]+)['"]/g)) {
+      imported.add(name); // A Set visits what is added while it is iterated.
+    }
+  }
+  assert.ok(imported.size > 1, 'no local imports found: the pattern above no longer matches');
+  assert.deepEqual([...imported].filter((file) => !copied.has(file)), []);
+});
