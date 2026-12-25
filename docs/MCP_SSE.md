@@ -168,7 +168,7 @@ A [read-only sign-in](#oauth-sign-in) gets only `recall_memory` and `check_datab
 
 > **Warning:** `delete_memory` with `tags` deletes every memory that has **any** of those tags. There is no preview and no undo. List them first with `recall_memory` and `{ "tags": ["old-project"], "exhaustive": true }`.
 
-**Batch store** takes up to 500 items in `memories`. The whole request must also fit `JSON_BODY_LIMIT` (1 MB by default); a larger one gets `413`. A store that times out is not retried, so raise `UPSTREAM_TIMEOUT_MS` (up to 300000, five minutes) if large batches are slow.
+**Batch store** takes up to 500 items in `memories`. The whole request must also fit `JSON_BODY_LIMIT` (1 MB by default); a larger one gets `413`. A store that times out, or that a gateway answers with an error, is not sent again, so raise `UPSTREAM_TIMEOUT_MS` (up to 300000, five minutes) if large batches are slow.
 
 **A single store** takes up to 2,000 characters. The bridge refuses a longer one, even if `MEMORY_CONTENT_HARD_LIMIT` is higher on the API.
 
@@ -468,8 +468,9 @@ Most tool errors start with `Error:` and end with a request id, for example `Err
 ### Other Tool Errors
 
 - **"AutoMem request timed out. The service may be slow or restarting."**: the API did not answer within `UPSTREAM_TIMEOUT_MS` (15 seconds by default). A store that timed out may still have been saved, so check with `recall_memory` before you store it again. The same goes for a bulk delete by tag: it may have finished.
-- **"the replacement was kept, because the update of the old memory may have been saved"**: replacing a memory (`supersedes_memory_id`) failed after the new memory was stored, and the bridge cannot tell whether the old one was marked as replaced. Do not repeat the store, because that adds another copy. Read the old memory by `memory_id`. If its metadata has `superseded_by` with the new ID, the update was saved: keep the new memory and link the two with `associate_memories`. If not, update the old memory, or delete the new one.
-- **"AutoMem service is temporarily unavailable (...). Please retry."**: the API answered 408, 429, 502, 503 or 504, and the bridge's own retries did not help.
+- **"the replacement was kept, because the update of the old memory may have been saved"**: replacing a memory (`supersedes_memory_id`) failed after the new memory was stored, and the bridge cannot tell whether the old one was marked as replaced. Do not repeat the store, because that adds another copy. Read the old memory by `memory_id`. Keep the new memory in both cases. If the old memory's metadata has `superseded_by` with the new ID, the update was saved: link the two with `associate_memories` (`INVALIDATED_BY`, old memory first). If it does not, the update may still be on its way, so do not delete the new memory: a late update would leave the old one pointing at nothing. Finish the replacement yourself instead: set `t_invalid` on the old memory with `update_memory`, then add the same link. Doing this twice is harmless.
+- **"AutoMem service is temporarily unavailable (...). Please retry."**: the API answered 408, 429, 502, 503 or 504, and the bridge's own retries did not help. Nothing was changed, or the call is safe to repeat.
+- **"AutoMem did not confirm the write (...). It may have been saved: check before you send it again."**: a store or an association got 408, 502, 503 or 504, or the connection dropped after the request was sent. A gateway can answer that way after the API has saved the write, so the bridge does not send it again. Check with `recall_memory` first. A second store would add a copy, and a second batch would add a copy of every item.
 - **"Invalid JSON response (200)"**: something other than the AutoMem API answered. Check that `AUTOMEM_API_URL` is the API's address.
 - **"Memory rejected: Content length (...) exceeds hard limit"**: a single store is over 2,000 characters. Split it up or shorten it. This message has no request id, because nothing was sent to the API.
 - **"This connection is read-only."**: the app was connected with read-only access. Remove the connector and sign in again with **Read and write**.

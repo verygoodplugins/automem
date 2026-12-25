@@ -190,8 +190,10 @@ It lives in `mcp-sse-server/parity/` with its entry point at
 
 The harness is gated on `AUTOMEM_RUN_PARITY_TESTS=1` because it needs a live
 service. Without the gate only the live audit skips; the deterministic contract
-tests still run in CI's `node-test` job. A full pass is expected. It does not run
-on PRs, because recall text can differ for the reasons above.
+tests still run in CI's `node-test` job. Expect checks 1, 2 and 4 to pass. Check 3
+often fails on a few recall scenarios, a different set on each run, for the
+reasons above, and `make test-parity` then exits with an error. That is why it
+does not run on PRs.
 
 To run it in GitHub Actions, manually dispatch **MCP Transport Parity Audit**
 (`.github/workflows/mcp-parity.yml`) on the branch to audit:
