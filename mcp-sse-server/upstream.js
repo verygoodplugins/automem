@@ -1,9 +1,11 @@
 // The AutoMem API client the bridge uses: the published package's client with a
 // hosted service's HTTP policy. The package words its errors and logs for a
 // local process: it logs full URLs, recall query included, and retries a plain
-// 500 on a write. Every request it makes goes through `makeRequest`, so
-// overriding that one method is enough (pinned by test/package-contract.test.js).
+// 500 on a write. Every request it makes goes through `makeRequest`, so that is
+// the method to override (pinned by test/package-contract.test.js). `storeMemory`
+// is wrapped too, so that a failed supersede cannot lose both memories.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { AutoMemClient } from '@verygoodplugins/mcp-automem/dist/automem-client.js';
 
@@ -141,6 +143,8 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
 export class BridgeAutoMemClient extends AutoMemClient {
   #log;
   #requestId;
+  // One per storeMemory call: an SSE session shares this client between calls.
+  #store = new AsyncLocalStorage();
 
   /** @param {{ endpoint: string, apiKey?: string, timeoutMs?: number, maxRetries?: number,
    *   log: (level: string, msg: string, extra?: object) => void, requestId?: () => string | undefined }} options */
@@ -155,8 +159,22 @@ export class BridgeAutoMemClient extends AutoMemClient {
     this.#requestId = requestId;
   }
 
+  // To supersede, the package stores the replacement and then PATCHes the old memory
+  // to point to it. If the PATCH fails, it deletes the replacement. When the PATCH
+  // did commit and only its answer was lost, that would leave the old memory
+  // invalidated and the new one gone, so makeRequest refuses that delete.
+  async storeMemory(args) {
+    return this.#store.run({ patchMayHaveCommitted: false }, () => super.storeMemory(args));
+  }
+
   // `retryCount` belongs to the package's recursive retry; the loop here replaces it.
   async makeRequest(method, path, body, retryCount = 0, overrides) {
+    const store = this.#store.getStore();
+    if (method === 'DELETE' && store?.patchMayHaveCommitted) {
+      throw new Error(
+        'the replacement was kept, because the update of the old memory may have been saved'
+      );
+    }
     const { endpoint, apiKey } = this.config;
     const url = `${endpoint.replace(/\/$/, '')}/${path.replace(/^\//, '')}`;
     const logUrl = sanitizeUrlForLog(url);
@@ -190,6 +208,9 @@ export class BridgeAutoMemClient extends AutoMemClient {
       } catch (error) {
         if (!(error instanceof UpstreamRequestError)) throw error;
         const retry = error.retryable && attempt < maxRetries;
+        // Only a plain 4xx proves that the API changed nothing.
+        const refused = error.status >= 400 && error.status < 500 && !error.retryable;
+        if (store && method === 'PATCH' && !refused) store.patchMayHaveCommitted = true;
         this.#log(retry ? 'warn' : 'error', FAILURE_LOGS[error.kind][retry ? 0 : 1], {
           ...line,
           ...(error.status === undefined

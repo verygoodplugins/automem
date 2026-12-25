@@ -2,7 +2,7 @@
 import test, { afterEach, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { BridgeAutoMemClient, readIntEnv } from '../upstream.js';
-import { UUID_A, UUID_MISSING } from '../parity/fake-automem.js';
+import { UUID_A, UUID_B, UUID_MISSING } from '../parity/fake-automem.js';
 
 const ENDPOINT = 'http://upstream.unit.test';
 const TIMED_OUT = 'AutoMem request timed out. The service may be slow or restarting.';
@@ -249,6 +249,54 @@ test("Node's own response time limit counts as a timeout", async () => {
     await makeClient().recallMemory({ query: 'x' });
     assert.equal(fetches, 2);
   }
+});
+
+/** An API that holds state: the PATCH commits, then `patchAnswer` decides what the caller sees. */
+function statefulApi(patchAnswer, { commits = true } = {}) {
+  const store = new Map([[UUID_A, { id: UUID_A, content: 'old', metadata: {} }]]);
+  globalThis.fetch = async (url, init) => {
+    const { pathname } = new URL(url);
+    const id = pathname.split('/')[2];
+    const body = init.body && JSON.parse(init.body);
+    if (init.method === 'GET') return json(200, { memory: store.get(id) })();
+    if (init.method === 'POST') {
+      store.set(UUID_B, { id: UUID_B, ...body });
+      return json(201, { memory_id: UUID_B })();
+    }
+    if (init.method === 'PATCH') {
+      if (commits) Object.assign(store.get(id), body);
+      return patchAnswer(init);
+    }
+    store.delete(id);
+    return json(200, { memory_id: id })();
+  };
+  return store;
+}
+
+test('supersede keeps the replacement when the old memory may have been updated', async () => {
+  for (const lostAnswer of [raw(200, '{"memory_id": "'), stalledFetch, networkError, json(504, {})]) {
+    const store = statefulApi(lostAnswer);
+    const client = makeClient({ timeoutMs: 20, maxRetries: 1 });
+    await assert.rejects(
+      client.storeMemory({ content: 'new', supersedes_memory_id: UUID_A }),
+      /the replacement was kept, because the update of the old memory may have been saved/
+    );
+    assert.equal(store.get(UUID_A).metadata.superseded_by, UUID_B);
+    assert.equal(store.get(UUID_B)?.content, 'new');
+
+    // Only that rollback is held back. The caller can still delete the memory.
+    await client.deleteMemory({ memory_id: UUID_B });
+    assert.equal(store.has(UUID_B), false);
+  }
+});
+
+test('supersede removes the replacement when the API refused the update', async () => {
+  const store = statefulApi(json(400, { message: 'bad patch' }), { commits: false });
+  await assert.rejects(
+    makeClient().storeMemory({ content: 'new', supersedes_memory_id: UUID_A }),
+    /replacement cleanup succeeded\): bad patch/
+  );
+  assert.deepEqual([...store.keys()], [UUID_A]);
 });
 
 test('a 404 keeps its status so ID fetch stays an empty result', async () => {
