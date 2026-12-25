@@ -16,6 +16,7 @@ import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprot
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createApiTokenVerifier, createOAuth } from './oauth.js';
+import { BridgeAutoMemClient } from './upstream.js';
 
 const DEFAULT_UPSTREAM_TIMEOUT_MS = 15000;
 const DEFAULT_UPSTREAM_MAX_RETRIES = 2;
@@ -1856,12 +1857,12 @@ export function createApp({ fetchClientDocument } = {}) {
       // Upstream /health is exempt from API auth, so the probe must not send a
       // service token. The bridge does not keep AUTOMEM_API_TOKEN at all.
       try {
-        const client = new AutoMemClient({ endpoint });
-        const result = await client.checkHealth({
-          requestId,
-          timeoutMs: readIntEnv('HEALTH_TIMEOUT_MS', DEFAULT_HEALTH_TIMEOUT_MS),
-          maxRetries: 0,
-        });
+        const client = new BridgeAutoMemClient({ endpoint, log, requestId: () => requestId });
+        // The package reports a failed check as a result; it never throws.
+        const result = await client.checkHealth();
+        if (result.status === 'error') {
+          throw new Error(result.error || 'AutoMem health check failed');
+        }
 
         healthState.checked_at = new Date().toISOString();
         healthState.status = result?.status === 'healthy' ? 'healthy' : 'degraded';

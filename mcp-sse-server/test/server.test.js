@@ -2,6 +2,24 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { AutoMemClient, createApp } from "../server.js";
 
+// Collects the bridge's JSON log lines until restore() is called.
+function captureLogs() {
+  const original = { log: console.log, warn: console.warn };
+  const lines = [];
+  console.log = console.warn = (line) => lines.push(JSON.parse(line));
+  return { lines, restore: () => Object.assign(console, original) };
+}
+
+// /health answers without waiting for the probe, so the log line can follow it.
+async function assertProbeFailureLogged(lines) {
+  const deadline = Date.now() + 2000;
+  while (!lines.some((l) => l.msg === "health_probe_failed") && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(lines.some((l) => l.msg === "health_probe_failed"));
+  assert.ok(!lines.some((l) => l.msg === "health_probe_ok"));
+}
+
 async function withServer(app, fn) {
   const server = await new Promise((resolve) => {
     const s = app.listen(0, "127.0.0.1", () => resolve(s));
@@ -760,6 +778,7 @@ test("GET /health returns 200 with degraded body when upstream is unreachable", 
     throw new TypeError("fetch failed");
   };
 
+  const { lines, restore } = captureLogs();
   try {
     await withServer(createApp(), async (port) => {
       const res = await originalFetch(`http://127.0.0.1:${port}/health`);
@@ -769,8 +788,10 @@ test("GET /health returns 200 with degraded body when upstream is unreachable", 
 
       const body = await res.json();
       assert.deepEqual(body, { status: "degraded" });
+      await assertProbeFailureLogged(lines);
     });
   } finally {
+    restore();
     globalThis.fetch = originalFetch;
     process.env.AUTOMEM_API_TOKEN = prevToken;
     process.env.AUTOMEM_API_URL = prevEndpoint;
@@ -792,6 +813,7 @@ test("GET /ready returns 503 when upstream is unreachable", async () => {
     throw new TypeError("fetch failed");
   };
 
+  const { lines, restore } = captureLogs();
   try {
     await withServer(createApp(), async (port) => {
       const res = await originalFetch(`http://127.0.0.1:${port}/ready`);
@@ -799,8 +821,10 @@ test("GET /ready returns 503 when upstream is unreachable", async () => {
 
       const body = await res.json();
       assert.deepEqual(body, { status: "degraded" });
+      await assertProbeFailureLogged(lines);
     });
   } finally {
+    restore();
     globalThis.fetch = originalFetch;
     process.env.AUTOMEM_API_TOKEN = prevToken;
     process.env.AUTOMEM_API_URL = prevEndpoint;
