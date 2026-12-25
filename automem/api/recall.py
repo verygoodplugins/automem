@@ -41,6 +41,8 @@ DEFAULT_STYLE_PRIORITY_TAGS: Set[str] = {
     "preference:coding",
 }
 
+RECALL_EVENT_ID_CAP = 25
+
 CONTEXT_STYLE_KEYWORDS: Set[str] = {
     "style",
     "styles",
@@ -2857,6 +2859,7 @@ def handle_recall(
             "query": preview_text(recall_preview, 50) if recall_preview else "(no query)",
             "limit": limit,
             "result_count": len(results),
+            "result_ids": [i for i in map(_result_memory_id, results) if i][:RECALL_EVENT_ID_CAP],
             "elapsed_ms": int(response["query_time_ms"]),
             "tags": tag_filters[:3] if tag_filters else [],
         },

@@ -72,11 +72,19 @@ def recall_memories(
 
     elapsed_ms = int((perf_counter_fn() - query_start) * 1000)
     result_count = 0
+    result_ids: list[str] = []
     try:
         resp_data = response[0] if isinstance(response, tuple) else response
         if hasattr(resp_data, "get_json"):
             data = resp_data.get_json(silent=True) or {}
-            result_count = len(data.get("memories", []))
+            memories = data.get("memories", [])
+            result_count = len(memories)
+            result_ids = [
+                str(item.get("id") or (item.get("memory") or {}).get("id") or "")
+                for item in memories
+                if isinstance(item, dict)
+            ]
+            result_ids = [mid for mid in result_ids if mid][:25]
     except (TypeError, ValueError, AttributeError) as exc:
         logger.debug("Failed to parse response for result_count", exc_info=exc)
 
@@ -86,6 +94,7 @@ def recall_memories(
             "query": query_text[:50] if query_text else "(no query)",
             "limit": limit,
             "result_count": result_count,
+            "result_ids": result_ids,
             "elapsed_ms": elapsed_ms,
             "tags": tag_filters[:3] if tag_filters else [],
         },
