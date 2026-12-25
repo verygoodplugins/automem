@@ -524,6 +524,75 @@ def test_is_openai_native_detection():
     assert _is_openai_native("https://openrouter.ai/api/v1") is False
     assert _is_openai_native("https://litellm.example.com/v1") is False
     assert _is_openai_native("http://localhost:4000/v1") is False
+    assert _is_openai_native("https://api.openai.com.proxy.local/v1") is False
+    assert _is_openai_native("https://proxy.example.com/?target=api.openai.com") is False
+
+
+def test_openai_provider_reorders_batch_by_index(mock_openai_client):
+    """Test batch embeddings are aligned by item.index when out of order."""
+    with patch("automem.embedding.openai.OpenAI") as mock_openai_class:
+        mock_openai_class.return_value = mock_openai_client
+        mock_openai_client.embeddings.create.return_value = Mock(
+            data=[
+                Mock(index=2, embedding=[0.3] * 768),
+                Mock(index=0, embedding=[0.1] * 768),
+                Mock(index=1, embedding=[0.2] * 768),
+            ]
+        )
+
+        from automem.embedding.openai import OpenAIEmbeddingProvider
+
+        provider = OpenAIEmbeddingProvider(api_key="test-key", dimension=768)
+        embeddings = provider.generate_embeddings_batch(["a", "b", "c"])
+
+        assert [emb[0] for emb in embeddings] == [0.1, 0.2, 0.3]
+
+
+def test_openai_provider_rejects_mismatched_batch_count_and_bad_indices(mock_openai_client):
+    """Test batch embedding raises ValueError on short responses or invalid indices."""
+    with patch("automem.embedding.openai.OpenAI") as mock_openai_class:
+        mock_openai_class.return_value = mock_openai_client
+
+        from automem.embedding.openai import OpenAIEmbeddingProvider
+
+        provider = OpenAIEmbeddingProvider(api_key="test-key", dimension=768)
+
+        mock_openai_client.embeddings.create.return_value = Mock(
+            data=[Mock(index=0, embedding=[0.1] * 768)]
+        )
+        with pytest.raises(ValueError, match="returned 1 embeddings for 2 input texts"):
+            provider.generate_embeddings_batch(["a", "b"])
+
+        mock_openai_client.embeddings.create.return_value = Mock(
+            data=[
+                Mock(index=0, embedding=[0.1] * 768),
+                Mock(index=0, embedding=[0.2] * 768),
+            ]
+        )
+        with pytest.raises(ValueError, match="Duplicate batch embedding index 0"):
+            provider.generate_embeddings_batch(["a", "b"])
+
+        mock_openai_client.embeddings.create.return_value = Mock(
+            data=[
+                Mock(index=0, embedding=[0.1] * 768),
+                Mock(index=5, embedding=[0.2] * 768),
+            ]
+        )
+        with pytest.raises(ValueError, match="index 5 out of range"):
+            provider.generate_embeddings_batch(["a", "b"])
+
+
+def test_openai_provider_rejects_empty_single_response(mock_openai_client):
+    """Test single embedding raises ValueError when API returns empty data."""
+    with patch("automem.embedding.openai.OpenAI") as mock_openai_class:
+        mock_openai_class.return_value = mock_openai_client
+        mock_openai_client.embeddings.create.return_value = Mock(data=[])
+
+        from automem.embedding.openai import OpenAIEmbeddingProvider
+
+        provider = OpenAIEmbeddingProvider(api_key="test-key", dimension=768)
+        with pytest.raises(ValueError, match="returned no embedding data"):
+            provider.generate_embedding("test")
 
 
 def test_openai_provider_import_failure():
