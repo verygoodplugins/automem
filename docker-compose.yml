@@ -24,16 +24,17 @@ services:
       - FALKORDB_DATA_PATH=/data
       # Read by the entrypoint check and the healthcheck below.
       - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
-    # run.sh expands REDIS_ARGS unquoted, so a password with spaces, quotes or
-    # wildcards reaches redis-server in pieces. Redis then refuses to start and
-    # prints the pieces in its error. Stop first, without echoing the value.
+    # run.sh expands REDIS_ARGS unquoted, so a password with a space or tab
+    # reaches redis-server in pieces. Redis then refuses to start and prints
+    # the pieces in its error. Stop first, without echoing the value. Other
+    # punctuation passes through intact.
     entrypoint:
       - /bin/sh
       - -c
       - |
         case "$$REDIS_PASSWORD" in
-          -* | *[!A-Za-z0-9._-]*)
-            echo "FALKORDB_PASSWORD may only use letters, digits, '.', '_' and '-', and cannot start with '-'. FalkorDB was not started." >&2
+          *[[:space:]]*)
+            echo "FALKORDB_PASSWORD cannot contain spaces, tabs or line breaks. FalkorDB was not started." >&2
             exit 1
             ;;
         esac

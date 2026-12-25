@@ -51,8 +51,13 @@ def _password_check(config: dict) -> str:
     return script.replace("exec /var/lib/falkordb/bin/run.sh", "exit 0")
 
 
-@pytest.mark.parametrize("password", ["", "localOnly123", "a.b_c-d9"])
-def test_falkordb_starts_with_a_password_redis_args_can_carry(tmp_path: Path, password: str) -> None:
+@pytest.mark.parametrize(
+    "password",
+    ["", "localOnly123", "a.b_c-d9", "pa+ss", 'quo"te', "star*", "back\\slash", "$dollar", "-dash"],
+)
+def test_falkordb_starts_with_a_password_redis_args_can_carry(
+    tmp_path: Path, password: str
+) -> None:
     script = _password_check(_compose_config(tmp_path))
     result = subprocess.run(
         ["/bin/sh", "-c", script], env={"REDIS_PASSWORD": password}, capture_output=True, text=True
@@ -60,10 +65,7 @@ def test_falkordb_starts_with_a_password_redis_args_can_carry(tmp_path: Path, pa
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize(
-    "password",
-    ["two words", "tab\there", 'quo"te', "star*", "que?stion", "back\\slash", "$dollar", "-dash"],
-)
+@pytest.mark.parametrize("password", ["qxzv wkjp", "qxzv\twkjp", "qxzv\nwkjp", " "])
 def test_falkordb_refuses_a_password_redis_args_would_mangle(tmp_path: Path, password: str) -> None:
     script = _password_check(_compose_config(tmp_path))
     result = subprocess.run(
@@ -71,4 +73,4 @@ def test_falkordb_refuses_a_password_redis_args_would_mangle(tmp_path: Path, pas
     )
     assert result.returncode == 1
     assert "FALKORDB_PASSWORD" in result.stderr
-    assert password not in result.stderr + result.stdout
+    assert all(part not in result.stderr + result.stdout for part in password.split())

@@ -20,7 +20,7 @@ nano .env
 |----------|-------------|---------|---------|
 | `FALKORDB_HOST` | FalkorDB hostname | `localhost` | `falkordb.railway.internal` |
 | `FALKORDB_PORT` | FalkorDB port | `6379` | `6379` |
-| `FALKORDB_PASSWORD` | FalkorDB password (optional). With Docker Compose, setting it also makes the bundled FalkorDB require it. Use letters, digits, `.`, `_` and `-`. | - | `yourSecurePassword123` |
+| `FALKORDB_PASSWORD` | FalkorDB password (optional). With Docker Compose, setting it also makes the bundled FalkorDB require it. It can't contain spaces. | - | `yourSecurePassword123` |
 | `FALKORDB_GRAPH` | Graph database name | `memories` | `memories` |
 
 ### Local Docker Compose host ports
