@@ -94,11 +94,13 @@ Once your services are running, Railway pulls new images automatically — no `g
 | `automem` | `ghcr.io/verygoodplugins/automem:stable` | Auto-redeploy nightly |
 | `mcp-automem` | `ghcr.io/verygoodplugins/mcp-automem:stable` | Auto-redeploy nightly |
 | `qdrant` | `qdrant/qdrant:v1.11.3` | Pinned; upgrade deliberately |
-| `falkordb` | `falkordb/falkordb:latest` | Template default; pin in production |
+| `falkordb` | `falkordb/falkordb:v4.20.7` | Pinned; upgrade deliberately |
 
 > **Production recommendation:** For stateful services such as Qdrant and FalkorDB, prefer pinned image versions over mutable tags like `:latest` so Railway redeploys do not unexpectedly roll your database to a new release.
 >
 > **FalkorDB 6.0:** the `latest` tag moved to the 6.0 Rust engine on 2026-09-29, and a volume written by 4.x does not load on it. Stay on a `v4.x` tag until you have a backup and have tested the move on a copy of your data.
+>
+> The template has pinned FalkorDB to `v4.20.7` since 2026-12-25. Projects deployed before that still run `falkordb/falkordb:latest`. On FalkorDB 6, AutoMem 0.17.0 can't create its original-text index and `/health` reports `degraded`. Later releases create it on 4.x and 6.x.
 ### How `:stable` is built
 
 Two GitHub Actions workflows publish to GHCR:

@@ -11,7 +11,9 @@ CALL db.indexes() YIELD label, properties, types, status
 WHERE label = 'MemoryOriginalText'
 RETURN label, properties, types, status
 """
-_CREATE = "CALL db.idx.fulltext.createNodeIndex('MemoryOriginalText', 'original_search_text')"
+# FalkorDB 6 takes a single argument in db.idx.fulltext.createNodeIndex and rejects
+# the two-argument call. The Cypher statement is accepted from 4.0 through 6.x.
+_CREATE = "CREATE FULLTEXT INDEX FOR (m:MemoryOriginalText) ON (m.original_search_text)"
 
 
 def _read_status(graph: Any) -> str | None:
