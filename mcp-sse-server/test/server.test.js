@@ -35,7 +35,7 @@ async function withServer(app, fn) {
 }
 
 // Boots the bridge against a stubbed AutoMem. `upstream(path)` returns a JSON
-// body for that path, or undefined for a 404. Hands `fn` a tools/call helper
+// body for that path, or undefined for the 404 of an unknown memory. Hands `fn` a tools/call helper
 // and the list of upstream paths requested (health probes excluded).
 async function withStubbedUpstream(upstream, fn) {
   const prevToken = process.env.AUTOMEM_API_TOKEN;
@@ -53,7 +53,7 @@ async function withStubbedUpstream(upstream, fn) {
     const path = target.slice("http://upstream.test".length);
     if (path !== "/health") requested.push(path);
     const body = path === "/health" ? { status: "healthy" } : upstream(path);
-    return new Response(JSON.stringify(body ?? { status: "error", code: 404, message: "Not Found" }), {
+    return new Response(JSON.stringify(body ?? { status: "error", code: 404, message: "Memory not found" }), {
       status: body ? 200 : 404,
       headers: { "content-type": "application/json" },
     });
