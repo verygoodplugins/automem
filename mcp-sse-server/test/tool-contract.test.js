@@ -10,7 +10,7 @@ import test, { after, before, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { AUTOMEM_INSTRUCTIONS, tools } from '@verygoodplugins/mcp-automem/dist/mcp-surface.js';
-import { NEW_ID, UUID_A, UUID_B } from '../parity/fake-automem.js';
+import { NEW_ID, UUID_A, UUID_B, UUID_C } from '../parity/fake-automem.js';
 import { startFakeBridge } from '../parity/fake-bridge.js';
 
 const bridgePkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
@@ -120,6 +120,18 @@ test('associate with a relation property', async () => {
   };
   await call('associate_memories', association);
   assert.deepEqual(fake.takeWrites(), [{ method: 'POST', path: '/associate', body: association }]);
+});
+
+test('batch associate', async () => {
+  const associations = [UUID_B, UUID_C].map((id) => ({
+    memory1_id: UUID_A,
+    memory2_id: id,
+    type: 'RELATES_TO',
+    strength: 0.8,
+  }));
+  const result = await call('associate_memories', { associations });
+  assert.deepEqual(fake.takeWrites(), [{ method: 'POST', path: '/associate', body: { associations } }]);
+  assert.equal(result.structuredContent.created_count, 2);
 });
 
 test('update with t_valid', async () => {

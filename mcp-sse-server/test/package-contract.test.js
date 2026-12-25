@@ -114,3 +114,7 @@ test('tools/list can be replaced on the returned server', async () => {
     await server.close();
   }
 });
+
+test('server.js exports only the app and the server builder', async () => {
+  assert.deepEqual(Object.keys(await import('../server.js')).sort(), ['buildMcpServer', 'createApp']);
+});
