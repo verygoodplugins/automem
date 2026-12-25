@@ -1,0 +1,272 @@
+/** BridgeAutoMemClient: the package client with the bridge's HTTP policy and logs. */
+import test, { afterEach, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { BridgeAutoMemClient, readIntEnv } from '../upstream.js';
+import { UUID_A, UUID_MISSING } from '../parity/fake-automem.js';
+
+const ENDPOINT = 'http://upstream.unit.test';
+const TIMED_OUT = 'AutoMem request timed out. The service may be slow or restarting.';
+
+const originalFetch = globalThis.fetch;
+const originalConsoleError = console.error;
+let fetches;
+let sent;
+let logs;
+let consoleErrors;
+
+beforeEach(() => {
+  fetches = 0;
+  sent = [];
+  logs = [];
+  consoleErrors = [];
+  console.error = (...args) => consoleErrors.push(args);
+});
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  console.error = originalConsoleError;
+});
+
+const json = (status, body) => () =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const raw = (status, text, type = 'application/json') => () =>
+  new Response(text, { status, headers: { 'content-type': type } });
+const aborted = () => new DOMException('This operation was aborted', 'AbortError');
+// Like the real fetch, both stalls end only when the caller's signal aborts.
+const stalledFetch = (init) =>
+  new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(aborted())));
+const stalledBody = (init) =>
+  new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"results":'));
+        init.signal.addEventListener('abort', () => controller.error(aborted()));
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+const droppedBody = () =>
+  new Response(
+    new ReadableStream({
+      start(controller) {
+        controller.error(new TypeError('terminated'));
+      },
+    }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+const networkError = () => {
+  throw new TypeError('fetch failed');
+};
+
+/** Answers each request with the next responder; the last one repeats. */
+function answer(...responders) {
+  globalThis.fetch = async (url, init) => {
+    const responder = responders[Math.min(fetches, responders.length - 1)];
+    fetches += 1;
+    sent.push({ url: String(url), init });
+    return responder(init);
+  };
+}
+
+const makeClient = (options = {}) =>
+  new BridgeAutoMemClient({
+    endpoint: ENDPOINT,
+    timeoutMs: 1000,
+    maxRetries: 2,
+    log: (level, msg, extra) => logs.push({ level, msg, extra }),
+    requestId: () => 'req-1',
+    ...options,
+  });
+
+test('sends the caller key and JSON body, and no key when there is none', async () => {
+  answer(json(201, { memory_id: UUID_A }));
+  await makeClient({ apiKey: 'k' }).storeMemory({ content: 'x' });
+  await makeClient().storeMemory({ content: 'x' });
+  assert.equal(sent[0].url, `${ENDPOINT}/memory`);
+  assert.equal(sent[0].init.method, 'POST');
+  assert.equal(JSON.parse(sent[0].init.body).content, 'x');
+  assert.equal(sent[0].init.headers.Authorization, 'Bearer k');
+  assert.equal(sent[1].init.headers.Authorization, undefined);
+});
+
+test('retries 408, 429, 502, 503 and 504, then succeeds', async () => {
+  await Promise.all(
+    // One stub per status, told apart by endpoint, so the back-offs overlap.
+    [408, 429, 502, 503, 504].map(async (status) => {
+      const endpoint = `http://s${status}.unit.test`;
+      let calls = 0;
+      const previous = globalThis.fetch;
+      globalThis.fetch = async (url, init) => {
+        if (!String(url).startsWith(endpoint)) return previous(url, init);
+        calls += 1;
+        return calls === 1 ? json(status, {})() : json(200, { results: [] })();
+      };
+      await makeClient({ endpoint }).recallMemory({ query: 'x' });
+      assert.equal(calls, 2, `HTTP ${status}`);
+    })
+  );
+  assert.equal(logs.filter((l) => l.msg === 'upstream_request_recovered').length, 5);
+});
+
+test('does not retry a 500', async () => {
+  answer(json(500, { message: 'boom' }));
+  await assert.rejects(
+    makeClient().storeMemory({ content: 'x' }),
+    (e) => e.status === 500 && e.message === 'boom'
+  );
+  assert.equal(fetches, 1);
+});
+
+test('a down service is named as such after the retry budget', async () => {
+  answer(json(503, {}));
+  await assert.rejects(makeClient().recallMemory({ query: 'x' }), {
+    message: 'AutoMem service is temporarily unavailable (HTTP 503). Please retry.',
+    status: 503,
+  });
+  assert.equal(fetches, 3);
+});
+
+test('a gateway HTML page is retried by status and never quoted', async () => {
+  answer(raw(502, '<html>bad gateway</html>', 'text/html'));
+  await assert.rejects(makeClient({ maxRetries: 1 }).recallMemory({ query: 'x' }), {
+    message: 'AutoMem service is temporarily unavailable (HTTP 502). Please retry.',
+    status: 502,
+  });
+  assert.equal(fetches, 2);
+  assert.doesNotMatch(JSON.stringify(logs), /bad gateway/);
+});
+
+test('a network error is retried, then reported', async () => {
+  answer(networkError);
+  await assert.rejects(makeClient({ maxRetries: 1 }).recallMemory({ query: 'x' }), /fetch failed/);
+  assert.equal(fetches, 2);
+  assert.deepEqual(
+    logs.filter((l) => l.level !== 'info').map((l) => l.msg),
+    ['upstream_fetch_retry', 'upstream_fetch_failed']
+  );
+});
+
+test('a timeout is readable, including one while the body is read', async () => {
+  for (const stall of [stalledFetch, stalledBody]) {
+    answer(stall);
+    await assert.rejects(makeClient({ timeoutMs: 20, maxRetries: 0 }).recallMemory({ query: 'x' }), {
+      message: TIMED_OUT,
+    });
+  }
+  assert.equal(fetches, 2);
+});
+
+test('a timeout is retried for GET, PATCH and DELETE', async () => {
+  for (const [body, call] of [
+    [{ results: [] }, (c) => c.recallMemory({ query: 'x' })],
+    [{ memory_id: UUID_A }, (c) => c.updateMemory({ memory_id: UUID_A, content: 'y' })],
+    [{ memory_id: UUID_A }, (c) => c.deleteMemory({ memory_id: UUID_A })],
+  ]) {
+    fetches = 0;
+    answer(stalledFetch, json(200, body));
+    await call(makeClient({ timeoutMs: 20 }));
+    assert.equal(fetches, 2);
+  }
+});
+
+test('a 200 that is not JSON is an error, not an empty recall', async () => {
+  // JSON that is not an object has no `results` either.
+  for (const text of ['<html></html>', '{"results": [', '', '[]', '"ok"', 'null']) {
+    answer(raw(200, text));
+    await assert.rejects(
+      makeClient({ maxRetries: 0 }).recallMemory({ query: 'x' }),
+      { message: 'Invalid JSON response (200)' },
+      text
+    );
+  }
+});
+
+test('an unreadable success is retried for a read', async () => {
+  answer(droppedBody, json(200, { results: [] }));
+  assert.deepEqual((await makeClient().recallMemory({ query: 'x' })).results, []);
+  assert.equal(fetches, 2);
+});
+
+test('a write is never replayed after an unreadable success', async () => {
+  for (const unreadable of [raw(201, '{"memory_id": "'), droppedBody]) {
+    for (const call of [
+      (c) => c.storeMemory({ content: 'x' }),
+      (c) => c.updateMemory({ memory_id: UUID_A, content: 'y' }),
+      (c) => c.deleteMemory({ memory_id: UUID_A }),
+    ]) {
+      fetches = 0;
+      answer(unreadable);
+      await assert.rejects(call(makeClient()), /Invalid JSON response/);
+      assert.equal(fetches, 1);
+    }
+  }
+});
+
+test('a POST is never replayed after a timeout', async () => {
+  answer(stalledFetch);
+  await assert.rejects(
+    makeClient({ timeoutMs: 20 }).storeMemory({ memories: [{ content: 'x' }] }),
+    /timed out/
+  );
+  assert.equal(fetches, 1);
+});
+
+test('a 404 keeps its status so ID fetch stays an empty result', async () => {
+  answer(json(404, { message: 'Memory not found' }));
+  assert.equal((await makeClient().recallMemory({ memory_id: UUID_MISSING })).results.length, 0);
+});
+
+test('logs are structured and carry no query text', async () => {
+  answer(json(503, {}));
+  await assert.rejects(makeClient({ maxRetries: 0 }).recallMemory({ query: 'private words' }));
+  // A fetch that cannot parse its URL quotes all of it.
+  answer(() => {
+    throw new TypeError(`Failed to parse URL from ${sent.at(-1).url}`);
+  });
+  await assert.rejects(
+    makeClient({ maxRetries: 0 }).recallMemory({ query: 'private words' }),
+    (e) => !/private/.test(`${e.message} ${e.endpoint}`)
+  );
+
+  assert.equal(consoleErrors.length, 0);
+  assert.ok(logs.some((l) => l.msg === 'upstream_request' && l.extra.reqId === 'req-1'));
+  assert.ok(logs.some((l) => l.msg === 'upstream_http_error' && l.extra.reqId === 'req-1'));
+  assert.doesNotMatch(JSON.stringify(logs), /private/);
+});
+
+test('timeout and retries default to the environment', async (t) => {
+  t.after(() => {
+    delete process.env.UPSTREAM_TIMEOUT_MS;
+    delete process.env.UPSTREAM_MAX_RETRIES;
+  });
+  const limits = () => {
+    const { timeoutMs, maxRetries } = logs.findLast((l) => l.msg === 'upstream_request').extra;
+    return { timeoutMs, maxRetries };
+  };
+  const client = () => makeClient({ timeoutMs: undefined, maxRetries: undefined });
+  answer(json(200, { results: [] }));
+
+  delete process.env.UPSTREAM_TIMEOUT_MS;
+  delete process.env.UPSTREAM_MAX_RETRIES;
+  await client().recallMemory({ query: 'x' });
+  assert.deepEqual(limits(), { timeoutMs: 15000, maxRetries: 2 });
+
+  process.env.UPSTREAM_TIMEOUT_MS = '1234';
+  process.env.UPSTREAM_MAX_RETRIES = '0';
+  await client().recallMemory({ query: 'x' });
+  assert.deepEqual(limits(), { timeoutMs: 1234, maxRetries: 0 });
+  assert.equal(readIntEnv('UPSTREAM_TIMEOUT_MS', 1), 1234);
+});
+
+test('checkHealth uses the health timeout and never retries', async (t) => {
+  const previous = process.env.HEALTH_TIMEOUT_MS;
+  t.after(() => {
+    if (previous === undefined) delete process.env.HEALTH_TIMEOUT_MS;
+    else process.env.HEALTH_TIMEOUT_MS = previous;
+  });
+  process.env.HEALTH_TIMEOUT_MS = '20';
+  answer(stalledFetch);
+  const health = await makeClient().checkHealth();
+  assert.equal(health.status, 'error');
+  assert.equal(health.error, TIMED_OUT);
+  assert.equal(fetches, 1);
+});
