@@ -102,9 +102,9 @@ npx @verygoodplugins/mcp-automem cursor  # or 'claude' or 'claude-code'
 
 ### Already Using the Template?
 
-The AutoMem Railway template **includes mcp-sse-server by default**. After deploying:
+The AutoMem Railway template **includes the MCP bridge by default**, as a service named `mcp-automem`. After deploying:
 
-1. Go to Railway Dashboard → `mcp-sse-server` service
+1. Go to Railway Dashboard → `mcp-automem` service
 2. Click Settings → Networking → **Generate Domain**
 3. Your MCP URL is: `https://your-mcp-bridge.up.railway.app/mcp` (Streamable HTTP)
    - Legacy SSE: `https://your-mcp-bridge.up.railway.app/mcp/sse`
@@ -433,7 +433,7 @@ retrieve relevant context before answering questions.
 
 1. **Check the AutoMem API service has `PORT=8001`**
 
-   - Most common cause. Without it, Flask defaults to port 5000.
+   - Most common cause. Without it, Railway injects its own `PORT` and the API listens there instead of on `8001`.
    - Fix: Add `PORT=8001` to the AutoMem API service environment variables.
 
 2. **Verify AUTOMEM_API_URL**

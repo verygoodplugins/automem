@@ -1,4 +1,5 @@
 import json
+import time
 from queue import Empty, Queue
 
 import pytest
@@ -318,3 +319,39 @@ def test_stream_status_reports_subscriber_count(client, auth_headers, sse_queue)
     response = client.get("/stream/status", headers=auth_headers)
     assert response.status_code == 200
     assert response.get_json()["subscribers"] >= 1
+
+
+def test_stream_emits_initial_comment_before_first_event(client, auth_headers):
+    """GET /stream must yield an initial SSE comment immediately so headers flush."""
+    before_count = stream_mod.get_subscriber_count()
+    started = time.monotonic()
+    response = client.get("/stream", headers=auth_headers, buffered=False)
+    try:
+        assert response.status_code == 200
+        assert response.mimetype == "text/event-stream"
+        assert response.headers["Cache-Control"] == "no-cache"
+        assert response.headers["X-Accel-Buffering"] == "no"
+
+        stream_iter = iter(response.response)
+        first_chunk = next(stream_iter)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"/stream waited {elapsed:.2f}s before yielding its first chunk"
+        assert first_chunk == b": connected\n\n"
+
+        # Subscription must already be active when the initial comment arrives
+        assert stream_mod.get_subscriber_count() == before_count + 1
+
+        stream_mod.emit_event(
+            "memory.store",
+            {"id": "mem-1", "count": 1},
+            lambda: "2026-12-25T00:00:00+00:00",
+        )
+        second_chunk = next(stream_iter)
+        assert second_chunk.startswith(b"data: ")
+        payload = json.loads(second_chunk[len(b"data: ") :].decode("utf-8").strip())
+        assert payload["type"] == "memory.store"
+        assert payload["data"]["id"] == "mem-1"
+    finally:
+        response.close()
+
+    assert stream_mod.get_subscriber_count() == before_count

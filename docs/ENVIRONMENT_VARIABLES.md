@@ -20,7 +20,7 @@ nano .env
 |----------|-------------|---------|---------|
 | `FALKORDB_HOST` | FalkorDB hostname | `localhost` | `falkordb.railway.internal` |
 | `FALKORDB_PORT` | FalkorDB port | `6379` | `6379` |
-| `FALKORDB_PASSWORD` | FalkorDB password (optional) | - | `your-secure-password` |
+| `FALKORDB_PASSWORD` | FalkorDB password (optional). With Docker Compose, setting it also makes the bundled FalkorDB require it. It can't contain spaces. | - | `yourSecurePassword123` |
 | `FALKORDB_GRAPH` | Graph database name | `memories` | `memories` |
 
 ### Local Docker Compose host ports
@@ -221,7 +221,7 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 |----------|-------------|---------|----------|
 | `PORT` | Flask server port | `8001` | ✅ **Yes** (Railway) |
 
-**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. Without it, Flask defaults to port 5000, causing service connection failures. This is **required** for Railway deployments, even though it has a default in local development.
+**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. The server falls back to `8001` only when `PORT` is unset, and Railway injects its own `PORT` when you don't set one. The server then listens on that port while other services still call `8001`, so their connections fail.
 
 ### Viewer Compatibility
 
@@ -547,7 +547,7 @@ FALKORDB_HOST = (
 **Check**:
 1. `FALKORDB_HOST` is correct (Railway: use `${{FalkorDB.RAILWAY_PRIVATE_DOMAIN}}`)
 2. `FALKORDB_PORT` matches service port
-3. `FALKORDB_PASSWORD` matches FalkorDB's `REDIS_PASSWORD`
+3. `FALKORDB_PASSWORD` matches the password FalkorDB requires (`--requirepass` in its `REDIS_ARGS`)
 4. FalkorDB service is running and healthy
 
 ### "Qdrant is not available"
