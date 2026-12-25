@@ -97,6 +97,8 @@ def create_stream_blueprint(
             _subscribers.append(client_queue)
 
         try:
+            # Flush status line and SSE headers immediately rather than blocking up to 30s
+            yield ": connected\n\n"
             while True:
                 try:
                     event_str = client_queue.get(timeout=30)
