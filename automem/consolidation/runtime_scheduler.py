@@ -1,6 +1,18 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, Optional
+
+
+def _run_elapsed_ms(result: Dict[str, Any]) -> Optional[int]:
+    """Return the run's duration when both timestamps describe a valid interval."""
+    try:
+        started = datetime.fromisoformat(result["started_at"])
+        completed = datetime.fromisoformat(result["completed_at"])
+        duration = completed - started
+    except (KeyError, TypeError, ValueError):
+        return None
+    return duration // timedelta(milliseconds=1) if duration >= timedelta(0) else None
 
 
 def run_consolidation_tick(
@@ -23,9 +35,10 @@ def run_consolidation_tick(
         return
 
     try:
+        batch_start = perf_counter_fn()
         results = scheduler.run_scheduled_tasks(decay_threshold=decay_importance_threshold)
+        batch_seconds = perf_counter_fn() - batch_start
         for result in results:
-            task_start = perf_counter_fn()
             persist_consolidation_run_fn(graph, result)
 
             task_type = result.get("mode", "unknown")
@@ -45,7 +58,10 @@ def run_consolidation_tick(
                 affected_count += steps["identity"].get("identities_synthesized", 0)
                 affected_count += len(steps["identity"].get("merges_performed", []))
 
-            elapsed_ms = int((perf_counter_fn() - task_start) * 1000)
+            elapsed_ms = _run_elapsed_ms(result)
+            # A batch clock can identify one missing duration only when there was one task.
+            if elapsed_ms is None and len(results) == 1 and batch_seconds >= 0:
+                elapsed_ms = int(batch_seconds * 1000)
             next_runs = scheduler.get_next_runs()
 
             emit_event_fn(
