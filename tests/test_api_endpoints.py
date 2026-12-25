@@ -338,6 +338,16 @@ def test_health_endpoint_falkordb_down(client, mock_state):
     assert data["qdrant"] == "connected"
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["https://Bridge.Example.com:8443/mcp", "https://bridge.example.com/automem-1/mcp"],
+)
+def test_health_keeps_a_port_and_a_path_prefix(client, mock_state, monkeypatch, value):
+    """A port and a plain path prefix are part of a usable bridge address."""
+    monkeypatch.setenv("AUTOMEM_MCP_URL", value)
+    assert client.get("/health").get_json()["mcp_url"] == value
+
+
 def test_health_reports_configured_mcp_url(client, mock_state, monkeypatch):
     """The bridge address is trimmed and reported in its canonical form."""
     monkeypatch.setenv("AUTOMEM_MCP_URL", " https://bridge.example.com/mcp/ ")
@@ -365,6 +375,14 @@ UNUSABLE_MCP_URLS = [
     # urlsplit drops tabs and newlines and accepts spaces inside a host.
     f"https://{BRIDGE_HOST}/a\nb/mcp",
     "https://bridge example.com/mcp",
+    # A placeholder nobody filled in, and hosts or paths that are not plain names.
+    "https://<your-mcp-domain>/mcp",
+    "https://${{mcp-automem.RAILWAY_PUBLIC_DOMAIN}}/mcp",
+    'https://b"><script>/mcp',
+    "https://-/mcp",
+    "https://u%3Ap%40bridge.example.com/mcp",
+    f"https://{BRIDGE_HOST}/x;api_key=abc/mcp",
+    f"https://{BRIDGE_HOST}/%2e%2e/mcp",
 ]
 
 

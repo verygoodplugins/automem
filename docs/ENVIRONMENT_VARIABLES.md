@@ -248,7 +248,7 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 **Behavior**:
 - Set it on the AutoMem API service, not on the bridge. The bridge's own `MCP_PUBLIC_URL` is a different setting: an origin without `/mcp`.
 - `/health` needs no authentication, so anyone who can reach the API can read this address. It is unset by default, and `/health` then has no `mcp_url` field.
-- The value must use `https` and end in `/mcp`, with no credentials, query or fragment. A trailing slash is removed. Any other value is left out of the response.
+- The value must use `https`, name a plain host (letters, digits, dots and hyphens, with an optional port) and end in `/mcp`, with no credentials, query or fragment. A trailing slash is removed. Any other value, including an unfilled placeholder such as `https://<your-mcp-domain>/mcp`, is left out of the response.
 - Clients treat the address as a hint. It does not turn the bridge on or change how the bridge authenticates.
 
 ### Scripts Only
