@@ -19,12 +19,25 @@ services:
       #
       # The image reads no password variable: redis-server only enforces one
       # passed as --requirepass. It is added when FALKORDB_PASSWORD is set, also
-      # after a custom FALKORDB_REDIS_ARGS. Use letters and digits only, since
-      # run.sh splits REDIS_ARGS on whitespace.
+      # after a custom FALKORDB_REDIS_ARGS.
       - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec} ${FALKORDB_PASSWORD:+--requirepass ${FALKORDB_PASSWORD}}
       - FALKORDB_DATA_PATH=/data
-      # Only the healthcheck below reads this.
+      # Read by the entrypoint check and the healthcheck below.
       - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
+    # run.sh expands REDIS_ARGS unquoted, so a password with spaces, quotes or
+    # wildcards reaches redis-server in pieces. Redis then refuses to start and
+    # prints the pieces in its error. Stop first, without echoing the value.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        case "$$REDIS_PASSWORD" in
+          -* | *[!A-Za-z0-9._-]*)
+            echo "FALKORDB_PASSWORD may only use letters, digits, '.', '_' and '-', and cannot start with '-'. FalkorDB was not started." >&2
+            exit 1
+            ;;
+        esac
+        exec /var/lib/falkordb/bin/run.sh
     healthcheck:
       test: [ "CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi" ]
       interval: 10s

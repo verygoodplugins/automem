@@ -729,7 +729,7 @@ A hardcoded value (`FALKORDB_HOST=falkordb.railway.internal`) works too, but you
 
 **Don't add an eviction policy.** With `--maxmemory` and `--maxmemory-policy allkeys-lru`, Redis evicts that one key at the limit and the whole graph is gone. Writes keep succeeding, so nothing tells you.
 
-If you need a hard limit, set `--maxmemory` alone and keep the default `noeviction` policy. At the limit FalkorDB refuses queries with an out-of-memory error, and the data stays.
+If you need a ceiling, set `--maxmemory` alone and keep the default `noeviction` policy. It is a threshold, not a hard cap: a write that is already running can take memory past it. After that FalkorDB refuses `GRAPH.QUERY` calls with an out-of-memory error, which fails AutoMem's graph reads and writes until you raise it, and the data stays. Leave headroom below the service's own memory limit.
 
 ```bash
 # Add --maxmemory to the value you already have. Setting REDIS_ARGS to that

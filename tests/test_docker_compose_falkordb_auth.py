@@ -4,7 +4,10 @@ The image starts redis-server from REDIS_ARGS and reads no password variable,
 so the password only counts when it reaches REDIS_ARGS as --requirepass.
 """
 
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from tests.test_docker_compose_port_security import _compose_config
 
@@ -37,3 +40,35 @@ def test_api_and_healthcheck_use_the_same_password(tmp_path: Path) -> None:
     config = _compose_config(tmp_path, {"FALKORDB_PASSWORD": "localOnly123"})
     assert config["services"]["flask-api"]["environment"]["FALKORDB_PASSWORD"] == "localOnly123"
     assert config["services"]["falkordb"]["environment"]["REDIS_PASSWORD"] == "localOnly123"
+
+
+def _password_check(config: dict) -> str:
+    """The entrypoint's shell script, with the hand-off to the image stubbed out."""
+    shell, flag, script = config["services"]["falkordb"]["entrypoint"]
+    assert (shell, flag) == ("/bin/sh", "-c")
+    script = script.replace("$$", "$")
+    assert script.count("exec /var/lib/falkordb/bin/run.sh") == 1
+    return script.replace("exec /var/lib/falkordb/bin/run.sh", "exit 0")
+
+
+@pytest.mark.parametrize("password", ["", "localOnly123", "a.b_c-d9"])
+def test_falkordb_starts_with_a_password_redis_args_can_carry(tmp_path: Path, password: str) -> None:
+    script = _password_check(_compose_config(tmp_path))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env={"REDIS_PASSWORD": password}, capture_output=True, text=True
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "password",
+    ["two words", "tab\there", 'quo"te', "star*", "que?stion", "back\\slash", "$dollar", "-dash"],
+)
+def test_falkordb_refuses_a_password_redis_args_would_mangle(tmp_path: Path, password: str) -> None:
+    script = _password_check(_compose_config(tmp_path))
+    result = subprocess.run(
+        ["/bin/sh", "-c", script], env={"REDIS_PASSWORD": password}, capture_output=True, text=True
+    )
+    assert result.returncode == 1
+    assert "FALKORDB_PASSWORD" in result.stderr
+    assert password not in result.stderr + result.stdout
