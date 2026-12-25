@@ -67,13 +67,15 @@ function neverSent(error) {
   return causes.every((each) => NEVER_SENT_CODES.has(each?.code));
 }
 
-// The API makes a new id for each stored item, so a POST that may have reached it
-// is never sent again: the caller is told to check instead.
-function unconfirmedWrite(detail) {
-  return (
-    `AutoMem did not confirm the write (${detail}). ` +
-    'It may have been saved: check before you send it again.'
-  );
+// The API makes a new id for each stored item, and a bulk delete removes whatever
+// matches when it arrives. Neither is sent again once it may have reached the API:
+// the caller is told to check instead.
+function unconfirmed(method, detail) {
+  return method === 'DELETE'
+    ? `AutoMem did not confirm the delete (${detail}). ` +
+        'Memories may already be gone: check what is left before you send it again.'
+    : `AutoMem did not confirm the write (${detail}). ` +
+        'It may have been saved: check before you send it again.';
 }
 
 /** The body as a JSON object, or undefined. The API never answers with anything else. */
@@ -104,8 +106,11 @@ class UpstreamRequestError extends Error {
   }
 }
 
-/** One attempt: the parsed body, or an UpstreamRequestError that says whether to retry. */
-async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, logUrl }) {
+/**
+ * One attempt: the parsed body, or an UpstreamRequestError that says whether to retry.
+ * `once` marks a request that must not be sent twice if the first may have arrived.
+ */
+async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, logUrl, once }) {
   const fail = (message, extra) =>
     new UpstreamRequestError(message, { requestId, endpoint: logUrl, ...extra });
   const controller = new AbortController();
@@ -119,21 +124,20 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
   } catch (error) {
     const nodeTimeout = NODE_TIMEOUT_CODES.has(error?.cause?.code) ? error.cause.code : undefined;
     if (controller.signal.aborted || nodeTimeout) {
-      throw fail('AutoMem request timed out. The service may be slow or restarting.', {
-        kind: 'timeout',
-        // A slow store may have committed, so it is not sent again (see unconfirmedWrite).
-        retryable: method !== 'POST',
-        detail: nodeTimeout
-          ? `request reached Node's own fetch time limit (${nodeTimeout})`
-          : `request timed out after ${timeoutMs}ms`,
-        cause: error,
-      });
+      const detail = nodeTimeout
+        ? `request reached Node's own fetch time limit (${nodeTimeout})`
+        : `request timed out after ${timeoutMs}ms`;
+      // A slow store or bulk delete may have committed (see unconfirmed).
+      const message = once
+        ? unconfirmed(method, detail)
+        : 'AutoMem request timed out. The service may be slow or restarting.';
+      throw fail(message, { kind: 'timeout', retryable: !once, detail, cause: error });
     }
     if (!res) {
       // fetch quotes the whole URL, query included, when it cannot use it.
       const detail = String(error?.message || error).replaceAll(url, logUrl);
-      const maySendAgain = method !== 'POST' || neverSent(error);
-      throw fail(maySendAgain ? `fetch failed: ${detail}` : unconfirmedWrite(detail), {
+      const maySendAgain = !once || neverSent(error);
+      throw fail(maySendAgain ? `fetch failed: ${detail}` : unconfirmed(method, detail), {
         kind: 'network',
         retryable: error instanceof TypeError && maySendAgain,
         detail,
@@ -149,14 +153,14 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
   if (!res.ok) {
     const transient = TRANSIENT_STATUS_CODES.has(res.status);
     const detail = summarizeUpstreamErrorBody(res.status, data);
-    // A gateway can answer 408, 502, 503 or 504 after the API has stored the write.
+    // A gateway can answer 408, 502, 503 or 504 after the API has done the work.
     // Only a 429 says that the API turned the request away.
-    const maySendAgain = method !== 'POST' || res.status === 429;
+    const maySendAgain = !once || res.status === 429;
     let message = detail;
     if (transient) {
       message = maySendAgain
         ? `AutoMem service is temporarily unavailable (${detail}). Please retry.`
-        : unconfirmedWrite(detail);
+        : unconfirmed(method, detail);
     }
     throw fail(message, {
       status: res.status,
@@ -167,10 +171,12 @@ async function fetchOnce(url, { method, headers, body, timeoutMs, requestId, log
   }
   if (!data) {
     // A write that answered 2xx was committed; only a read is safe to repeat.
-    throw fail(`Invalid JSON response (${res.status})`, {
+    const detail = `Invalid JSON response (${res.status})`;
+    throw fail(once ? unconfirmed(method, detail) : detail, {
       status: res.status,
       kind: 'invalid',
       retryable: method === 'GET',
+      detail,
     });
   }
   return { status: res.status, data };
@@ -231,6 +237,7 @@ export class BridgeAutoMemClient extends AutoMemClient {
       timeoutMs,
       requestId: reqId,
       logUrl,
+      once: method === 'POST' || isBulkDelete,
     };
 
     this.#log('info', 'upstream_request', { reqId, method, url: logUrl, timeoutMs, maxRetries });

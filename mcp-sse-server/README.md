@@ -25,7 +25,7 @@ Setup per client and how to revoke a connection: [docs/MCP_SSE.md](../docs/MCP_S
 - `PORT` (optional) – Listener port (default 8080).
 - `JSON_BODY_LIMIT` (optional) – JSON body limit (default `1mb`).
 - `UPSTREAM_TIMEOUT_MS` (optional) – Time limit for one AutoMem API request (default 15000). Raise it if large batch stores time out. Values above 300000 have no effect, because Node ends a request after 300 seconds without an answer.
-- `UPSTREAM_MAX_RETRIES` (optional) – Retries after a 408, 429, 502, 503, 504 or network error (default 2). A `POST` (a store or an association) is sent again only after a 429, or when no connection could be opened: after a timeout or a gateway error it may already have been saved. A bulk delete by tag is never sent again.
+- `UPSTREAM_MAX_RETRIES` (optional) – Retries after a 408, 429, 502, 503, 504 or network error (default 2). A `POST` (a store or an association) is sent again only after a 429, or when no connection could be opened: after a timeout or a gateway error it may already have been saved. A bulk delete by tag is never sent again. When either may have gone through, the error says so and tells the caller to check first.
 - `HEALTH_TIMEOUT_MS` (optional) – Time limit for a health check of the AutoMem API (default 5000). Health checks are not retried.
 - `MAX_SSE_SESSIONS` (optional) – Concurrent legacy SSE sessions (default 100). Extra connections get `503`.
 - `RATE_LIMIT_MAX`, `RATE_LIMIT_READY_MAX`, `RATE_LIMIT_SSE_MAX` (optional) – Per-IP request caps per `RATE_LIMIT_WINDOW_MS` (defaults 300, 30, and 20 per 60s). `/ready` also caches the upstream probe for `READY_CACHE_TTL_MS` (default 8000).

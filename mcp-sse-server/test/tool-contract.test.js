@@ -134,6 +134,22 @@ test('batch associate', async () => {
   assert.equal(result.structuredContent.created_count, 2);
 });
 
+// The old bridge sent such a batch on and the API created the valid items. The
+// package checks every item first, so the caller learns which one to fix and
+// can send the same batch again without making duplicates.
+test('a batch with an item the package refuses sends nothing', async () => {
+  const valid = { memory1_id: UUID_A, memory2_id: UUID_B, type: 'RELATES_TO', strength: 0.8 };
+  const result = await call('associate_memories', {
+    associations: [valid, { ...valid, memory2_id: '' }],
+  });
+  assert.equal(result.isError, true);
+  assert.match(
+    textOf(result),
+    /^Error: associate_memories: associations\[1\] memory2_id is required \(request_id: /
+  );
+  assert.deepEqual(fake.takeRequests(), []);
+});
+
 test('update with t_valid', async () => {
   await call('update_memory', { memory_id: UUID_A, t_valid: '2026-01-01T00:00:00Z' });
   assert.deepEqual(fake.takeWrites(), [

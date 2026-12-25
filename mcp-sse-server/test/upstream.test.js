@@ -56,6 +56,17 @@ const droppedBody = () =>
 const networkError = () => {
   throw new TypeError('fetch failed');
 };
+/** A failed fetch whose cause carries these codes: one per address it tried. */
+const fetchFailed = (...codes) => {
+  const causes = codes.map((code) => Object.assign(new Error(code), { code }));
+  const cause =
+    causes.length > 1 ? Object.assign(new AggregateError(causes), { code: codes[0] }) : causes[0];
+  return () => {
+    throw new TypeError('fetch failed', { cause });
+  };
+};
+const UNCONFIRMED = (detail) =>
+  `AutoMem did not confirm the write (${detail}). It may have been saved: check before you send it again.`;
 
 /** Answers each request with the next responder; the last one repeats. */
 function answer(...responders) {
@@ -168,17 +179,42 @@ test('a timeout is retried for GET, PATCH and DELETE', async () => {
   }
 });
 
+const UNCONFIRMED_DELETE = (detail) =>
+  `AutoMem did not confirm the delete (${detail}). ` +
+  'Memories may already be gone: check what is left before you send it again.';
+
 test('a bulk delete is never repeated, because a second one would count 0', async () => {
   for (const [lost, message] of [
-    [stalledFetch, TIMED_OUT],
-    [networkError, /fetch failed/],
-    [json(504, {}), /temporarily unavailable/],
+    [stalledFetch, UNCONFIRMED_DELETE('request timed out after 20ms')],
+    [networkError, UNCONFIRMED_DELETE('fetch failed')],
+    [json(504, {}), UNCONFIRMED_DELETE('HTTP 504')],
+    [raw(200, '{"deleted_count": '), UNCONFIRMED_DELETE('Invalid JSON response (200)')],
   ]) {
     fetches = 0;
     answer(lost, json(200, { deleted_count: 0 }));
     await assert.rejects(makeClient({ timeoutMs: 20 }).deleteMemory({ tags: ['a'] }), { message });
     assert.equal(fetches, 1);
   }
+});
+
+test('a bulk delete the API turned away may be sent again, and says so', async () => {
+  // A 429 comes before the API deletes anything, and a refused connection never reached it.
+  for (const [turnedAway, message] of [
+    [json(429, {}), 'AutoMem service is temporarily unavailable (HTTP 429). Please retry.'],
+    [fetchFailed('ECONNREFUSED'), 'fetch failed: fetch failed'],
+  ]) {
+    fetches = 0;
+    answer(turnedAway, json(200, { deleted_count: 0 }));
+    await assert.rejects(makeClient().deleteMemory({ tags: ['a'] }), { message });
+    assert.equal(fetches, 1);
+  }
+});
+
+test('a delete by id still reads as a plain failure, because repeating it is harmless', async () => {
+  answer(json(504, {}));
+  await assert.rejects(makeClient({ maxRetries: 0 }).deleteMemory({ memory_id: UUID_A }), {
+    message: 'AutoMem service is temporarily unavailable (HTTP 504). Please retry.',
+  });
 });
 
 test('a 200 that is not JSON is an error, not an empty recall', async () => {
@@ -200,39 +236,38 @@ test('an unreadable success is retried for a read', async () => {
 });
 
 test('a write is never replayed after an unreadable success', async () => {
-  for (const unreadable of [raw(201, '{"memory_id": "'), droppedBody]) {
-    for (const call of [
-      (c) => c.storeMemory({ content: 'x' }),
-      (c) => c.updateMemory({ memory_id: UUID_A, content: 'y' }),
-      (c) => c.deleteMemory({ memory_id: UUID_A }),
+  for (const [unreadable, status] of [
+    [raw(201, '{"memory_id": "'), 201],
+    [droppedBody, 200],
+  ]) {
+    const invalid = `Invalid JSON response (${status})`;
+    for (const [call, message] of [
+      // A second store or batch would add copies, so the caller is told to check first.
+      [(c) => c.storeMemory({ content: 'x' }), UNCONFIRMED(invalid)],
+      [(c) => c.storeMemory({ memories: [{ content: 'x' }] }), UNCONFIRMED(invalid)],
+      [(c) => c.updateMemory({ memory_id: UUID_A, content: 'y' }), invalid],
+      [(c) => c.deleteMemory({ memory_id: UUID_A }), invalid],
     ]) {
       fetches = 0;
       answer(unreadable);
-      await assert.rejects(call(makeClient()), /Invalid JSON response/);
+      await assert.rejects(call(makeClient()), { message, status });
       assert.equal(fetches, 1);
     }
   }
+  assert.equal(logs.at(-1).extra.message, 'Invalid JSON response (200)');
 });
 
-test('a POST is never replayed after a timeout', async () => {
-  answer(stalledFetch);
-  await assert.rejects(
-    makeClient({ timeoutMs: 20 }).storeMemory({ memories: [{ content: 'x' }] }),
-    /timed out/
-  );
-  assert.equal(fetches, 1);
+test('a POST is never replayed after a timeout, and says it may have been saved', async () => {
+  for (const stall of [stalledFetch, stalledBody]) {
+    fetches = 0;
+    answer(stall);
+    await assert.rejects(
+      makeClient({ timeoutMs: 20 }).storeMemory({ memories: [{ content: 'x' }] }),
+      { message: UNCONFIRMED('request timed out after 20ms') }
+    );
+    assert.equal(fetches, 1);
+  }
 });
-
-const UNCONFIRMED = (detail) =>
-  `AutoMem did not confirm the write (${detail}). It may have been saved: check before you send it again.`;
-const fetchFailed = (...codes) => {
-  const causes = codes.map((code) => Object.assign(new Error(code), { code }));
-  const cause =
-    causes.length > 1 ? Object.assign(new AggregateError(causes), { code: codes[0] }) : causes[0];
-  return () => {
-    throw new TypeError('fetch failed', { cause });
-  };
-};
 
 test('a POST is not replayed after 408, 502, 503 or 504, which may follow a saved write', async () => {
   for (const status of [408, 502, 503, 504]) {
@@ -311,11 +346,18 @@ test("Node's own response time limit counts as a timeout", async () => {
       }),
       { status: 201 }
     );
-  for (const limit of [headers, body]) {
+  for (const [limit, code] of [
+    [headers, 'UND_ERR_HEADERS_TIMEOUT'],
+    [body, 'UND_ERR_BODY_TIMEOUT'],
+  ]) {
     fetches = 0;
     answer(limit);
-    await assert.rejects(makeClient().storeMemory({ content: 'x' }), { message: TIMED_OUT });
+    // A store that Node gave up on may have been saved, like any other timeout.
+    await assert.rejects(makeClient().storeMemory({ content: 'x' }), {
+      message: UNCONFIRMED(`request reached Node's own fetch time limit (${code})`),
+    });
     assert.equal(fetches, 1);
+    assert.equal(logs.at(-1).msg, 'upstream_timeout');
     assert.doesNotMatch(logs.at(-1).extra.error, /1000ms/);
 
     fetches = 0;
