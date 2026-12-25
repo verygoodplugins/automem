@@ -242,9 +242,11 @@ Your tokens were auto-generated during deployment. Find them in:
 
 3. **Configure environment variables**:
 
+   First create a shared variable named `FALKOR_PASSWORD` (Project Settings → Shared Variables). Give it a long random value made of letters and digits only. FalkorDB won't start if it is empty, and spaces or quotes break `REDIS_ARGS`.
+
    ```bash
    PORT=6379
-   FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}  # Auto-generated secret
+   FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}  # The shared variable you just created
    FALKOR_USERNAME=default
    FALKOR_HOST=${{RAILWAY_PRIVATE_DOMAIN}}
    FALKOR_PORT=${{PORT}}
@@ -723,8 +725,9 @@ FALKORDB_PASSWORD=<copy-exact-value-from-falkordb-service>
 **Solution**:
 
 ```bash
-# Optimize Redis memory
-REDIS_ARGS=--maxmemory 512mb --maxmemory-policy allkeys-lru
+# Add the two memory flags to the value you already have. Setting REDIS_ARGS to
+# those flags alone drops --requirepass and the persistence flags.
+REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{FALKOR_PASSWORD}} --maxmemory 512mb --maxmemory-policy allkeys-lru
 ```
 
 ---
