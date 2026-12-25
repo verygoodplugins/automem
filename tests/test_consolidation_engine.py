@@ -300,3 +300,19 @@ def test_apply_decay_updates_scores(dummy_graph) -> None:
     assert stats["processed"] == 2
     assert len(graph.updated_scores) == 2
     assert stats["avg_relevance_after"] <= 1
+
+
+def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) -> None:
+    consolidator = MemoryConsolidator(dummy_graph)
+
+    def fail(importance_threshold=None):
+        raise RuntimeError("graph went away")
+
+    monkeypatch.setattr(consolidator, "_apply_decay", fail)
+
+    result = consolidator.consolidate(mode="decay", dry_run=False)
+
+    assert result["success"] is False
+    assert result["error"] == "graph went away"
+    started = datetime.fromisoformat(result["started_at"])
+    assert datetime.fromisoformat(result["completed_at"]) >= started
