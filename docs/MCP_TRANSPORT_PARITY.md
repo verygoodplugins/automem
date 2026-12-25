@@ -5,7 +5,7 @@ AutoMem ships its MCP surface over two transports:
 | Transport  | Implementation                              | Package / path                                |
 | ---------- | ------------------------------------------- | --------------------------------------------- |
 | **stdio**  | `@verygoodplugins/mcp-automem` (TypeScript) | [verygoodplugins/mcp-automem](https://github.com/verygoodplugins/mcp-automem) |
-| **remote** | Streamable HTTP + SSE bridge (ESM JS)       | `mcp-sse-server/server.js` (this repo)        |
+| **remote** | Streamable HTTP + SSE bridge (ESM JS)       | `mcp-sse-server/` (this repo), serving the same package |
 
 `mcp-automem`'s `server.json` publishes stdio, streamable-HTTP, and SSE as **one
 server with one shared 6-tool array**. That is the contract: a client that picks
@@ -31,6 +31,8 @@ since drifted again, which is the case against maintaining two hand-synced
 copies.
 
 ## Audit: where the transports had diverged
+
+> **History.** Every gap in this audit is closed. See [Status](#status-all-six-tools-are-at-parity).
 
 Snapshot taken against `mcp-automem` 0.15.0 and `mcp-sse-server` at
 `4b5eaaf`. Both transports registered the same six tool names in the same order —
@@ -93,69 +95,40 @@ generate server-side UUID to prevent collision/overwrite attacks"). Neither
 transport could honor it. Rather than copy the lie into parity, `id` was dropped
 from the shared schema.
 
-## Status: `recall_memory` is at parity
+## Status: all six tools are at parity
 
-Closed after the audit. On 2026-10-06 AutoHub's agents called the hosted
-bridge with `recall_memory({ memory_id: "<uuid>" })` and got five unrelated
-memories back with `isError: false`: the bridge dropped `memory_id` and ran an
-unfiltered ranked search. Agents asking for one memory by ID got plausible
-wrong answers, and in one trial a model invented a cause to fill the gap.
+The bridge serves all six tools from the published
+[`@verygoodplugins/mcp-automem`](https://www.npmjs.com/package/@verygoodplugins/mcp-automem)
+package, the same code the local MCP server runs. That covers the definitions,
+server instructions, validation, API requests and rendered output, on both `/mcp`
+and `/mcp/sse`.
 
-The bridge's `recall_memory` is now a port of `mcp-automem` 0.17.0:
+This is the standing decision:
 
-- **Definition:** `title`, `description`, `annotations`, `_meta`,
-  `inputSchema` and `outputSchema` are copied from `src/mcp-surface.ts`.
-- **Routing and request mapping:** from `src/automem-client.ts`.
-  - `memory_id` goes to `GET /memory/{id}` and ignores every other argument.
-  - `exhaustive` goes to `GET /memory/by-tag`, using stdio's validation.
-  - Ranked recall forwards `exclude_tags`, `current_only`,
-    `state_mode`, `state_debug`, `recency_bias`, `min_score`,
-    `adaptive_floor` and `expand_respect_tags` with the same type guards.
-- **Rendering:** from `src/recall-memory.ts`. This covers previews, the
-  response budget and `structuredContent`.
-
-Recall error framing remains transport-specific: the bridge returns
-`AutoMem error: <msg> (request_id: …)` while stdio returns `Error: <msg>`.
-Both return `isError` tool results, and both reject invalid UUID path ids before
-contacting the API, using the same Python-compatible validation.
-
-`mcp-sse-server/test/recall-parity.test.js` enforces this without a live stack,
-so CI's `node-test` job runs it on every PR. It drives the published package's
-own MCP server and client next to the bridge, against a canned AutoMem API
-(`mcp-sse-server/parity/fake-automem.js`), and requires the same tool
-definition, the same upstream requests, and the same client-visible result.
-Bumping the `@verygoodplugins/mcp-automem` devDependency re-runs it against the
-new release. If it fails, port the change into `server.js` rather than loosening
-the test.
-
-The 0.17.0 release fixed the shared recall gaps discovered during review
-(mcp-automem#224–232); the bridge now ports those fixes too:
-
-- Ranked `offset` is rejected rather than silently ignored; enumeration rejects
-  all ranked context hints and `per_query_limit`.
-- JSON and ID fetches retain `t_valid`, `t_invalid`, and `archived`.
-- Text marks outside-scope items, and relation stubs retain `from` and `kind`.
-- The budget measures the entire serialized response, including both text and
-  structured diagnostics, and compacts oversized JSON results where possible.
-- Trimmed enumeration pages expose `next_offset` and `has_more: true`; an item
-  that cannot fit produces an actionable error rather than an endless page.
-- Schema examples use UUIDs and describe the actual defaults.
-
-Focused differential tests cover these cases against the published 0.17.0
-package; no deliberate recall contract divergence remains.
+- **The package owns the tools.** Change a tool in the
+  [mcp-automem](https://github.com/verygoodplugins/mcp-automem) repository, release
+  it, then [update the package here](#updating-the-package). Never copy tool code
+  into the bridge.
+- **The bridge owns transport, auth, OAuth and grants.** `server.js` serves HTTP
+  and signs callers in. `upstream.js` is the package's API client with a hosted
+  service's timeouts, retries, error text and logs. `grants.js` decides which
+  tools a sign-in sees and which client methods it can reach.
 
 ## Accepted transport-level differences
 
-These are intentional and are **not** parity violations. The differential harness
-allowlists exactly these and nothing else.
+These are intentional and are **not** parity violations.
 
 | Difference             | remote                                                                                | stdio                        | Why                                                                                                                  |
 | ---------------------- | ------------------------------------------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | `serverInfo.name`      | `automem-mcp-sse`                                                                       | `mcp-automem`                | Clients must be able to tell the transports apart.                                                                    |
 | `serverInfo.version`   | the bridge's `package.json`                                                             | the published package's      | Two packages version independently. Each side must still report its **own** package version — the harness pins that self-consistency, which is how the remote's stale `0.1.0` is caught. |
 | Auth mechanisms        | `Authorization: Bearer`, `X-API-Key` / `X-API-Token`                                            | `Authorization: Bearer` only | Query-string tokens are rejected so they cannot leak via logs or Referer.                                             |
-| Error text suffix      | ` (request_id: <uuid>)`                                                                 | none                         | Observability on a hosted service. Same code path — the bridge supplies a `requestIdProvider`, stdio does not.         |
-| Timeout / retry policy | `UPSTREAM_TIMEOUT_MS` (15 s), `UPSTREAM_MAX_RETRIES` (2)                                | 25 s, 3                      | Tuned per deployment; injected via `AutoMemConfig`.                                                                    |
+| Error text suffix      | ` (request_id: <id>)`, the same id as the `X-Request-Id` response header                | none                         | Observability on a hosted service. Same code path — the bridge supplies a `requestIdProvider`, stdio does not. Both start error text with `Error: `. |
+| Timeouts               | `UPSTREAM_TIMEOUT_MS` (15 s); health checks `HEALTH_TIMEOUT_MS` (5 s)                   | 25 s                         | Tuned per deployment.                                                                                                 |
+| Retries                | `UPSTREAM_MAX_RETRIES` (2) on 408, 429, 502, 503, 504 and network errors. A `POST` that timed out is not sent again. Health checks are not retried. | 3, on network errors and any 5xx | A slow store may still have been saved, and a second one would duplicate it. |
+| API failure wording    | Says that the service is slow or unavailable                                           | Adds setup hints, such as which key to check | The hints name settings of a local process, which a remote caller does not have. |
+| Read-only grants       | A read-only OAuth sign-in sees `recall_memory` and `check_database_health`; the bridge refuses every other tool | none, always full access | Only the bridge has sign-ins.                                        |
+| Log format             | One JSON object per line, with the request id and no query strings                      | Plain text on stderr         | Hosted logs are collected and searched; recall queries must not end up in them.                                        |
 | Transport surface      | `/mcp`, `/mcp/sse`, `/mcp/messages`, `/health`, `/ready`                                 | stdio only                   | Not part of the MCP tool surface.                                                                                      |
 
 Everything else — tool names, order, `title`, `description`, `inputSchema`,
@@ -167,10 +140,16 @@ rendered `tools/call` text — must be identical.
 ### Required PR contract checks
 
 CI's required `node-test` job runs `npm test` in `mcp-sse-server` on every PR.
-This keeps the bridge's normal tests and the deterministic
-`test/recall-parity.test.js` contract guard: tool definition, API request
-mapping, ID fetches, pagination, validation, rendered output and response
-budgets. These tests need no live AutoMem stack and remain required.
+Three files hold the contract. None needs a live AutoMem stack, because they use a
+canned API (`mcp-sse-server/parity/fake-automem.js`):
+
+- `test/package-contract.test.js`: what the bridge relies on in the package,
+  including the exact list of tools, and which files the image needs.
+- `test/tool-contract.test.js`: what a remote client gets on `/mcp` and
+  `/mcp/sse`. The whole tool list, the instructions, the API requests behind each
+  write, and the text of the answers.
+- `test/recall-parity.test.js`: `recall_memory` through the bridge next to the
+  package's own server. Same definition, same API requests, same result.
 
 ### Manual live parity audit
 
@@ -187,7 +166,7 @@ It lives in `mcp-sse-server/parity/` with its entry point at
 1. `tools/list` is deep-equal across transports after key-order normalization.
 2. Server capabilities and `instructions` match; `serverInfo.name` is allowlisted
    to differ.
-3. A 27-scenario `tools/call` matrix renders identical text on both, after
+3. A 29-scenario `tools/call` matrix renders identical text on both, after
    redacting values that legitimately vary per run (UUIDs, timestamps, scores,
    `query_time_ms`, and the per-transport tag namespace).
 4. The `recall_memory` entry in `tools/list` is identical, and every
@@ -200,37 +179,61 @@ It lives in `mcp-sse-server/parity/` with its entry point at
    - `exclude_tags`;
    - the state and score params.
 
-   These checks hold even while checks 1 to 3 are red for the other five tools.
-   Rendering is compared byte for byte in `test/recall-parity.test.js`
-   instead. Against a live service the rendered text also picks up background
+   This check exists because check 3 can fail on recall without a fault in the
+   bridge. Against a live service the rendered text also picks up background
    work that reaches one transport's fixtures before the other's: enrichment
    summaries, JIT enrichment, temporal edges, and the clock-driven recency
-   score.
+   score. `test/recall-parity.test.js` compares the rendering byte for byte
+   without that noise.
 
 The harness is gated on `AUTOMEM_RUN_PARITY_TESTS=1` because it needs a live
 service. Without the gate only the live audit skips; the deterministic contract
-tests still run in CI's `node-test` job. The full audit is intentionally red
-while the other five tools retain known differences, so it does not run on PRs.
+tests still run in CI's `node-test` job. A full pass is expected. It does not run
+on PRs, because recall text can differ for the reasons above.
 
 To run it in GitHub Actions, manually dispatch **MCP Transport Parity Audit**
-(`.github/workflows/mcp-parity.yml`) on the branch to audit. For example, once
-this workflow change is on `develop`:
+(`.github/workflows/mcp-parity.yml`) on the branch to audit:
 
 ```bash
 gh workflow run mcp-parity.yml --ref develop
 ```
 
-The manual workflow starts its own stack and reports test failures as failures;
-it no longer masks them with `continue-on-error`. A red audit currently means
-the full migration is incomplete, so inspect its test output to distinguish
-known gaps from a new regression. It is not a PR readiness gate.
+The manual workflow starts its own stack and reports test failures as failures.
+A difference in recall text alone, with check 4 passing, is most likely timing;
+run it again. A difference in any other tool is a bug. It is not a PR readiness
+gate.
 
 It brings its own stack up on port **8011**, not the usual 8001. The harness
 writes fixtures and bulk-deletes by tag, and a developer running a local
 AutoMem install (`~/.automem/server`) already holds 8001 — pointing the harness
 at that instance would seed test data into a real memory store.
 
-**There is no scheduled drift run.** Restore automatic execution only after the
-full comparison has a useful passing baseline, so a failure can signal new
-drift. Until then, use the manual audit to inspect migration progress and the
-required contract tests to catch regressions in the supported recall surface.
+**There is no scheduled drift run.** The bridge runs the version in its lockfile,
+so its tools change only in a pull request, and the required contract tests run
+there. Run the live audit by hand when you update the package.
+
+## Updating the package
+
+The range `^0.19.3` allows 0.19.x only, and `npm ci` installs exactly what the
+lockfile says. So **every** update is a pull request in this repository. There is no
+Dependabot config here, so someone has to open it.
+
+Run these in `mcp-sse-server/`:
+
+| Update | Command |
+| ------ | ------- |
+| Patch (0.19.x) | `npm update @verygoodplugins/mcp-automem` |
+| Minor (0.20.0, for example) | `npm install --save-prod @verygoodplugins/mcp-automem@^0.20.0` |
+
+Then run `npm test`. A failure in `test/package-contract.test.js` is a decision to
+review, not a number to update:
+
+- **A new or renamed tool.** Decide whether read-only sign-ins may use it. They
+  cannot until its name is added to `READ_ONLY_TOOLS` in `grants.js`.
+- **A changed client call.** The bridge applies its timeouts, retries and logs by
+  overriding `makeRequest`. A request that no longer goes through it gets none of
+  them.
+
+Expect a failure on the next minor version. The unreleased client checks health
+outside `makeRequest`, so the health logs and the expected number of calls need a
+look.
