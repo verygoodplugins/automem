@@ -94,8 +94,9 @@ def _node_view(node_data: Dict[str, Any], node_id: Any = None) -> Dict[str, Any]
         "updated_at": node_data.get("updated_at"),
         "metadata": {} if metadata is None else _json_safe(metadata),
         "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
-        "radius": 0.5 + (importance * 1.5),  # 0.5 to 2.0
-        "opacity": 0.4 + (confidence * 0.6),  # 0.4 to 1.0
+        # Stored scores are not range-checked, so bound them for the visuals.
+        "radius": 0.5 + (min(max(importance, 0.0), 1.0) * 1.5),  # 0.5 to 2.0
+        "opacity": 0.4 + (min(max(confidence, 0.0), 1.0) * 0.6),  # 0.4 to 1.0
     }
 
 

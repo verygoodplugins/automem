@@ -231,3 +231,17 @@ def test_snapshot_rejects_a_bad_min_importance_with_400(value):
     client = _client(_one_edge_graph("RELATES_TO", {"strength": 0.9}))
 
     assert client.get(f"/graph/snapshot?min_importance={value}").status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("importance", "confidence", "radius", "opacity"),
+    [(1.5e308, 1.5e308, 2.0, 1.0), (-4.0, -4.0, 0.5, 0.4)],
+)
+def test_out_of_range_scores_do_not_stretch_the_visuals(importance, confidence, radius, opacity):
+    graph = FakeGraph([_node(CENTER, importance=importance, confidence=confidence)], [])
+
+    center = _strict_json(_client(graph).get(f"/graph/neighbors/{CENTER}"))["center"]
+
+    assert center["radius"] == pytest.approx(radius)
+    assert center["opacity"] == pytest.approx(opacity)
+    assert center["importance"] == importance
