@@ -384,7 +384,7 @@ Run Qdrant inside your Railway project for lower latency (internal networking, n
 
    **Note**: Hardcoded values (Option B) are more stable and easier to debug, while variable references (Option A) update automatically but can be harder to troubleshoot.
 
-   **⚠️ Important**: `PORT=8001` is **required** for the automem. Without it, Flask defaults to port 5000, causing connection failures from other services.
+   **⚠️ Important**: `PORT=8001` is **required** for the automem service. Without it, Railway injects its own `PORT` and the API listens there, so connections from other services to `8001` fail.
 
 3. **Set health check**:
 
@@ -652,7 +652,7 @@ Error: connect ECONNREFUSED fd12:ca03:42be:0:1000:50:1079:5b6c:8001
 1. **Missing PORT variable** (most common):
 
    - Check automem variables: `PORT` must be set to `8001`
-   - Without it, Flask defaults to port 5000
+   - Without it, Railway injects its own `PORT` and the API listens there instead of on `8001`
    - **Fix**: Add `PORT=8001` to automem environment variables and redeploy
 
 2. **IPv6 binding issue** (fixed in latest code):

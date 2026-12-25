@@ -221,7 +221,7 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 |----------|-------------|---------|----------|
 | `PORT` | Flask server port | `8001` | ✅ **Yes** (Railway) |
 
-**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. Without it, Flask defaults to port 5000, causing service connection failures. This is **required** for Railway deployments, even though it has a default in local development.
+**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. The server falls back to `8001` only when `PORT` is unset, and Railway injects its own `PORT` when you don't set one. The server then listens on that port while other services still call `8001`, so their connections fail.
 
 ### Viewer Compatibility
 
