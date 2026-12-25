@@ -339,13 +339,17 @@ def test_health_endpoint_falkordb_down(client, mock_state):
 
 
 @pytest.mark.parametrize(
-    "value",
-    ["https://Bridge.Example.com:8443/mcp", "https://bridge.example.com/automem-1/mcp"],
+    "value, reported",
+    [
+        ("https://Bridge.Example.com:8443/mcp", "https://bridge.example.com:8443/mcp"),
+        ("https://bridge.example.com/AutoMem-1/mcp", "https://bridge.example.com/AutoMem-1/mcp"),
+        ("https://203.0.113.7/mcp", "https://203.0.113.7/mcp"),
+    ],
 )
-def test_health_keeps_a_port_and_a_path_prefix(client, mock_state, monkeypatch, value):
-    """A port and a plain path prefix are part of a usable bridge address."""
+def test_health_keeps_a_port_and_a_path_prefix(client, mock_state, monkeypatch, value, reported):
+    """A port and a plain path prefix are kept; the host is reported in lower case."""
     monkeypatch.setenv("AUTOMEM_MCP_URL", value)
-    assert client.get("/health").get_json()["mcp_url"] == value
+    assert client.get("/health").get_json()["mcp_url"] == reported
 
 
 def test_health_reports_configured_mcp_url(client, mock_state, monkeypatch):
@@ -383,6 +387,13 @@ UNUSABLE_MCP_URLS = [
     "https://u%3Ap%40bridge.example.com/mcp",
     f"https://{BRIDGE_HOST}/x;api_key=abc/mcp",
     f"https://{BRIDGE_HOST}/%2e%2e/mcp",
+    # Hosts a URL parser refuses: brackets, a bad IPv4 literal, empty or odd labels.
+    "https://[v1.bridge.example]/mcp",
+    "https://[::1]/mcp",
+    "https://999.999.999.999/mcp",
+    "https://bridge..example.com/mcp",
+    "https://bridge.-example.com/mcp",
+    "https://bridge.example.com./mcp",
 ]
 
 

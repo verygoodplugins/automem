@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from typing import Any, Callable, Optional
@@ -9,7 +10,8 @@ from flask import Blueprint, jsonify
 
 from automem.sync.accounting import count_falkor_memories, count_qdrant_points
 
-_MCP_HOST = re.compile(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?")
+_MCP_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_MCP_HOST = re.compile(rf"{_MCP_LABEL}(?:\.{_MCP_LABEL})*")
 _MCP_PATH = re.compile(r"(?:/[A-Za-z0-9._~-]+)*/mcp")
 
 
@@ -34,13 +36,21 @@ def configured_mcp_url() -> Optional[str]:
         return None
     # A plain host name and plain path segments only, so an unfilled placeholder
     # such as `<your-mcp-domain>` or an encoded credential is never published.
-    if not _MCP_HOST.fullmatch(parts.hostname) or not _MCP_PATH.fullmatch(path):
+    host = parts.hostname
+    if "[" in parts.netloc or not _MCP_HOST.fullmatch(host) or not _MCP_PATH.fullmatch(path):
         return None
+    # A URL parser reads a host whose last label is a number as an IPv4 address.
+    if host.rsplit(".", 1)[-1].isdigit():
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
     if parts.netloc.endswith(":"):  # An empty port parses as None.
         return None
     if not path.endswith("/mcp"):
         return None
-    return f"https://{parts.netloc}{path}"
+    port = f":{parts.port}" if parts.port is not None else ""
+    return f"https://{host}{port}{path}"
 
 
 def create_health_blueprint(
