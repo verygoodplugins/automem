@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from typing import Any, Dict, List, Tuple
 from unittest.mock import Mock
@@ -67,11 +68,13 @@ class FakeGraph:
 class FakeQdrant:
     def __init__(self, hits: List[SimpleNamespace]) -> None:
         self.hits = hits
+        self.search_limits: List[int] = []
 
     def retrieve(self, **_kwargs: Any) -> List[SimpleNamespace]:
         return [SimpleNamespace(vector=[0.1, 0.2])]
 
-    def search(self, **_kwargs: Any) -> List[SimpleNamespace]:
+    def search(self, **kwargs: Any) -> List[SimpleNamespace]:
+        self.search_limits.append(kwargs["limit"])
         return self.hits
 
 
@@ -183,12 +186,44 @@ def test_neighbors_reject_bad_numbers_with_400(query):
 
 
 def test_neighbors_still_cap_depth_and_semantic_limit():
-    client = _client(_one_edge_graph("RELATES_TO", {"strength": 0.9}))
+    qdrant = FakeQdrant([])
+    client = _client(_one_edge_graph("RELATES_TO", {"strength": 0.9}), qdrant)
 
     response = client.get(f"/graph/neighbors/{CENTER}?depth=9&semantic_limit=500")
 
     assert response.status_code == 200
     assert response.get_json()["meta"]["depth"] == 3
+    # 20 neighbours plus one slot for the center node itself.
+    assert qdrant.search_limits == [21]
+
+
+def _strict_json(response) -> Any:
+    """Parse the way a browser does: NaN and Infinity are not JSON."""
+
+    def reject(token: str) -> None:
+        raise AssertionError(f"response contains {token}")
+
+    return json.loads(response.data, parse_constant=reject)
+
+
+def test_non_finite_numbers_in_metadata_and_edge_properties_stay_valid_json():
+    metadata = {"metric": float("inf"), "nested": {"ratio": float("nan")}, "runs": [1.5, -1e400]}
+    graph = FakeGraph(
+        [_node(CENTER, metadata=metadata, drift=float("inf")), _node("other", metadata=metadata)],
+        [(CENTER, "other", "SIMILAR_TO", {"score": 0.9, "weight": float("inf")})],
+    )
+    client = _client(graph)
+    cleaned = {"metric": None, "nested": {"ratio": None}, "runs": [1.5, None]}
+
+    snapshot = _strict_json(client.get("/graph/snapshot"))
+    neighbors = _strict_json(client.get(f"/graph/neighbors/{CENTER}"))
+
+    assert neighbors["graph_neighbors"][0]["metadata"] == cleaned
+    assert neighbors["center"]["metadata"] == cleaned
+    assert neighbors["center"]["drift"] is None
+    assert neighbors["edges"][0]["properties"] == {"score": 0.9, "weight": None}
+    assert {node["id"]: node["metadata"] for node in snapshot["nodes"]}["other"] == cleaned
+    assert snapshot["edges"][0]["properties"] == {"score": 0.9, "weight": None}
 
 
 @pytest.mark.parametrize("value", ["abc", "nan"])

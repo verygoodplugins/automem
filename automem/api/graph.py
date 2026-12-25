@@ -48,6 +48,17 @@ def _number(value: Any, default: float) -> float:
     return number if math.isfinite(number) else default
 
 
+def _json_safe(value: Any) -> Any:
+    """Replace NaN and infinities with None: browsers reject them in JSON."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
+
+
 def _edge_strength(rel_props: Dict[str, Any]) -> float:
     """Edge weight in [0, 1], read from whichever property its writer set.
 
@@ -81,7 +92,7 @@ def _node_view(node_data: Dict[str, Any], node_id: Any = None) -> Dict[str, Any]
         "tags": node_data.get("tags", []),
         "timestamp": node_data.get("timestamp"),
         "updated_at": node_data.get("updated_at"),
-        "metadata": {} if metadata is None else metadata,
+        "metadata": {} if metadata is None else _json_safe(metadata),
         "color": TYPE_COLORS.get(mem_type, TYPE_COLORS["Memory"]),
         "radius": 0.5 + (importance * 1.5),  # 0.5 to 2.0
         "opacity": 0.4 + (confidence * 0.6),  # 0.4 to 1.0
@@ -99,7 +110,7 @@ def _edge_view(
         "type": rel_type,
         "strength": _edge_strength(rel_props),
         "color": RELATION_COLORS.get(rel_type, "#94A3B8"),
-        "properties": rel_props,
+        "properties": _json_safe(rel_props),
     }
 
 
@@ -355,7 +366,7 @@ def create_graph_blueprint(
         return jsonify(
             {
                 # Raw properties stay for existing clients; the shared shape wins on overlap.
-                "center": {**center_node, **_node_view(center_node)},
+                "center": {**_json_safe(center_node), **_node_view(center_node)},
                 "graph_neighbors": graph_neighbors,
                 "semantic_neighbors": semantic_neighbors,
                 "edges": edges,
