@@ -162,7 +162,11 @@ export class BridgeAutoMemClient extends AutoMemClient {
     const logUrl = sanitizeUrlForLog(url);
     const reqId = this.#requestId?.() ?? randomUUID();
     const timeoutMs = overrides?.timeoutMs ?? this.config.timeoutMs;
-    const maxRetries = Math.max(0, overrides?.maxRetries ?? this.config.maxRetries);
+    // If the first bulk delete did commit, a second one answers "deleted 0".
+    const isBulkDelete = method === 'DELETE' && /^\/?memory\/by-tag\b/.test(path);
+    const maxRetries = isBulkDelete
+      ? 0
+      : Math.max(0, overrides?.maxRetries ?? this.config.maxRetries);
     const request = {
       method,
       headers: {

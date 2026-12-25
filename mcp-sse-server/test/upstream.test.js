@@ -168,6 +168,19 @@ test('a timeout is retried for GET, PATCH and DELETE', async () => {
   }
 });
 
+test('a bulk delete is never repeated, because a second one would count 0', async () => {
+  for (const [lost, message] of [
+    [stalledFetch, TIMED_OUT],
+    [networkError, /fetch failed/],
+    [json(504, {}), /temporarily unavailable/],
+  ]) {
+    fetches = 0;
+    answer(lost, json(200, { deleted_count: 0 }));
+    await assert.rejects(makeClient({ timeoutMs: 20 }).deleteMemory({ tags: ['a'] }), { message });
+    assert.equal(fetches, 1);
+  }
+});
+
 test('a 200 that is not JSON is an error, not an empty recall', async () => {
   // JSON that is not an object has no `results` either.
   for (const text of ['<html></html>', '{"results": [', '', '[]', '"ok"', 'null']) {
