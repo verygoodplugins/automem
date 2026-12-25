@@ -194,7 +194,7 @@ Stream
   - Authenticated SSE feed of in-process memory operations. Each event is `data: {json}` with `{ "type", "timestamp", "data" }`. Keepalive comments (`: keepalive`) are sent every 30 seconds.
   - Event types:
     - `memory.store` — single store (`id`, `content_preview`, `type`, `importance`, `tags`, `size_bytes`, `elapsed_ms`, `count: 1`) or batch store (`count`, `ids`, `content_preview`, `elapsed_ms`)
-    - `memory.recall` — ranked recall (`query`, `limit`, `result_count`, `elapsed_ms`, `tags`)
+    - `memory.recall` — ranked recall (`query`, `limit`, `result_count`, `result_ids`, `elapsed_ms`, `tags`). `result_ids` lists the returned memories in rank order, up to 25; `result_count` is always the full total
     - `memory.update` — patch (`id`, `content_preview`, `type`, `importance`, `tags`, `fields`)
     - `memory.delete` — single delete (`id`, `count: 1`) or bulk-by-tag (`count`, `tags`)
     - `memory.associate` — single edge (`memory1_id`, `memory2_id`, `relation_type`, `strength`, `count: 1`) or batch (`count`, `failed_count`, `relation_types`)
