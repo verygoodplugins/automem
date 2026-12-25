@@ -1033,6 +1033,8 @@ class MemoryConsolidator:
             logger.error(f"Consolidation error: {e}")
             results["error"] = str(e)
             results["success"] = False
+            # A failed run still ended at a known time; its duration is read from this.
+            results["completed_at"] = datetime.now(timezone.utc).isoformat()
 
         return results
 
