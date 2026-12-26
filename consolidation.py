@@ -861,7 +861,7 @@ class MemoryConsolidator:
             if mode in ["full", "decay"]:
                 logger.info("Applying exponential decay to memories...")
                 threshold = decay_threshold if mode == "decay" else None
-                decay_stats = self._apply_decay(importance_threshold=threshold)
+                decay_stats = self._apply_decay(importance_threshold=threshold, dry_run=dry_run)
                 results["steps"]["decay"] = decay_stats
 
             # Step 2: Discover creative associations
@@ -1038,8 +1038,13 @@ class MemoryConsolidator:
 
         return results
 
-    def _apply_decay(self, importance_threshold: Optional[float] = None) -> Dict[str, Any]:
-        """Apply decay to all memories and return statistics."""
+    def _apply_decay(
+        self, importance_threshold: Optional[float] = None, dry_run: bool = False
+    ) -> Dict[str, Any]:
+        """Apply decay to all memories and return statistics.
+
+        With ``dry_run`` the statistics are computed but no score is written.
+        """
         stats = {
             "processed": 0,
             "avg_relevance_before": 0,
@@ -1107,6 +1112,9 @@ class MemoryConsolidator:
                 stats["distribution"]["low"] += 1
             else:
                 stats["distribution"]["archive"] += 1
+
+            if dry_run:
+                continue
 
             # Update in graph
             update_query = """
