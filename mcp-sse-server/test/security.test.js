@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { AutoMemClient, createApp } from "../server.js";
+import { UUID_A } from "../parity/fake-automem.js";
+import { startFakeBridge } from "../parity/fake-bridge.js";
+import { createApp } from "../server.js";
 
 async function withServer(app, fn) {
   const server = await new Promise((resolve) => {
@@ -311,28 +313,29 @@ test("JSON bodies over the configured limit are rejected", async () => {
 });
 
 test("update_memory and delete_memory reject non-UUID ids before calling AutoMem", async () => {
-  const client = new AutoMemClient({ endpoint: "http://example.test", apiKey: "k" });
-  const requested = [];
-  client._request = async (_method, path) => {
-    requested.push(path);
-    return { memory_id: "ignored" };
-  };
+  const bridge = await startFakeBridge();
+  try {
+    const { client } = await bridge.connect("/mcp");
+    const update = (memoryId) =>
+      client.callTool({ name: "update_memory", arguments: { memory_id: memoryId, content: "x" } });
+    const remove = (memoryId) =>
+      client.callTool({ name: "delete_memory", arguments: { memory_id: memoryId } });
 
-  const badIds = ["../", "by-tag", "..", "67c0f41f", `${"a".repeat(30)}..`];
-  for (const memoryId of badIds) {
-    await assert.rejects(() => client.updateMemory({ memory_id: memoryId, content: "x" }), {
-      message: "memory_id must be a valid UUID",
-    });
-    await assert.rejects(() => client.deleteMemory({ memory_id: memoryId }), {
-      message: "memory_id must be a valid UUID",
-    });
+    for (const memoryId of ["../", "by-tag", "..", "67c0f41f", `${"a".repeat(30)}..`]) {
+      for (const call of [update, remove]) {
+        const result = await call(memoryId);
+        assert.equal(result.isError, true, memoryId);
+        assert.match(result.content[0].text, /^Error: memory_id must be a valid UUID/);
+      }
+    }
+    assert.deepEqual(bridge.fake.takeRequests(), []);
+
+    await update(UUID_A);
+    await remove(UUID_A);
+    assert.deepEqual(bridge.fake.takeRequests(), [`PATCH /memory/${UUID_A}`, `DELETE /memory/${UUID_A}`]);
+  } finally {
+    await bridge.close();
   }
-  assert.deepEqual(requested, []);
-
-  const id = "67c0f41f-3818-48fd-8dac-af659cbb2a4f";
-  await client.updateMemory({ memory_id: id, content: "x" });
-  await client.deleteMemory({ memory_id: id });
-  assert.deepEqual(requested, [`memory/${id}`, `memory/${id}`]);
 });
 
 test("X-Request-Id is reflected only when it matches a short safe token", async () => {

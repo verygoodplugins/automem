@@ -230,7 +230,7 @@ Reference these in AutoMem config via `${{service.<name>.internalHost}}`
    - Image: `ghcr.io/verygoodplugins/mcp-automem:stable`
    - Set `AUTOMEM_API_URL` to the internal URL of `automem` (e.g. `http://automem.railway.internal:8001`)
    - Do not set `AUTOMEM_API_TOKEN` on the bridge. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`)
-   - To let ChatGPT and Grok connect, set `MCP_OAUTH_SECRET` to 32 or more random characters. They sign in over OAuth because they cannot send a header. See [docs/MCP_SSE.md](docs/MCP_SSE.md#authentication)
+   - To let ChatGPT and grok.com connect, set `MCP_OAUTH_SECRET` to 32 or more random characters. They have no documented field for a request header, so they need OAuth. Grok Bot's own documentation describes both OAuth and request headers; neither has been verified with AutoMem. See [docs/MCP_SSE.md](docs/MCP_SSE.md#authentication)
    - Generate a public domain so cloud AI clients (ChatGPT, Claude.ai, ElevenLabs) can reach it
 
 #### Step 4: Add the Graph Viewer companion service

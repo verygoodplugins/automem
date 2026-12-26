@@ -135,7 +135,7 @@ If you deployed before the MCP bridge was included, add it manually:
 
    The bridge does not use `AUTOMEM_API_TOKEN`. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`), or sign in with it once over OAuth. Upstream `/health` is unauthenticated, so the readiness probe does not need a service token.
 
-   To let ChatGPT and Grok connect, also set `MCP_OAUTH_SECRET` to 32 or more random characters. See [Authentication](#authentication).
+   To let ChatGPT and grok.com connect, also set `MCP_OAUTH_SECRET` to 32 or more random characters. See [Authentication](#authentication).
 
    > **Important**: Replace `automem` with your actual AutoMem API service name if different. Check with: `railway variables --service <your-api-service> | grep RAILWAY_PRIVATE_DOMAIN`
 
@@ -153,16 +153,24 @@ If you deployed before the MCP bridge was included, add it manually:
 
 ## Supported Tools
 
-The MCP bridge exposes these MCP tools:
+The MCP bridge serves the same six tools as the local MCP server, from the same npm package (`@verygoodplugins/mcp-automem`):
 
 | Tool                    | Description                                 |
 | ----------------------- | ------------------------------------------- |
-| `store_memory`          | Store a new memory with tags and importance |
-| `recall_memory`         | Semantic search across memories             |
-| `associate_memories`    | Create relationships between memories       |
-| `update_memory`         | Modify existing memory content or metadata  |
-| `delete_memory`         | Remove a memory                             |
+| `store_memory`          | Store one memory, store a batch (`memories`), or replace an outdated memory (`supersedes_memory_id`) |
+| `recall_memory`         | Search memories, fetch one by id, or list everything under a tag. See [Recall Modes](#recall-modes) |
+| `associate_memories`    | Create one relationship or a batch, with properties that explain it, such as `reason` or `context` |
+| `update_memory`         | Change a memory's content, tags, metadata, importance or validity dates (`t_valid`, `t_invalid`) |
+| `delete_memory`         | Delete one memory by `memory_id`, or every memory with any of the given `tags` |
 | `check_database_health` | Verify FalkorDB/Qdrant connectivity         |
+
+A [read-only sign-in](#oauth-sign-in) gets only `recall_memory` and `check_database_health`.
+
+> **Warning:** `delete_memory` with `tags` deletes every memory that has **any** of those tags. There is no preview and no undo. List them first with `recall_memory` and `{ "tags": ["old-project"], "exhaustive": true }`.
+
+**Batch store** takes up to 500 items in `memories`. The whole request must also fit `JSON_BODY_LIMIT` (1 MB by default); a larger one gets `413`. A store that times out, or that a gateway answers with an error, is not sent again, so raise `UPSTREAM_TIMEOUT_MS` (up to 300000, five minutes) if large batches are slow.
+
+**A single store** takes up to 2,000 characters. The bridge refuses a longer one, even if `MEMORY_CONTENT_HARD_LIMIT` is higher on the API.
 
 ## Recall Ordering
 
@@ -192,7 +200,7 @@ or a batch of up to 500 associations:
 }
 ```
 
-Batch calls return a concise summary and item-indexed failures when only some associations succeed. `associate_memories` accepts only the 11 authorable semantic relationship types. Auto-generated labels such as `SIMILAR_TO`, `PRECEDED_BY`, and `DISCOVERED` remain readable on recall surfaces but are not exposed as authoring choices in the MCP schema.
+A batch can succeed in part. The text gives the number created and the number failed; the reason for each failure is in `structuredContent.failed`. That covers what the API refuses, such as an ID it does not have. An item with no `memory1_id`, `memory2_id`, `type` or `strength`, or with a `strength` outside 0 to 1, is caught before anything is sent: the call fails with `Error: associate_memories: associations[1] memory2_id is required` (the number is the item's position, counted from 0) and creates nothing, so the corrected batch can be sent whole. `associate_memories` accepts only the 11 authorable semantic relationship types. Auto-generated labels such as `SIMILAR_TO`, `PRECEDED_BY`, and `DISCOVERED` remain readable on recall surfaces but are not exposed as authoring choices in the MCP schema.
 
 `recall_memory` defaults to relevance ranking (`sort: "score"`). For chronological recaps (e.g. “what happened since X”), set:
 
@@ -207,9 +215,8 @@ Example:
 
 ## Recall Modes
 
-The bridge's `recall_memory` matches the stdio package
-(`@verygoodplugins/mcp-automem`) argument for argument. Which arguments you
-pass decides the mode:
+`recall_memory` takes the same arguments as in the local MCP server. Which
+arguments you pass decides the mode:
 
 - **ID fetch:** `{ "memory_id": "<uuid>" }` returns that one memory in full
   and ignores every other argument. An unknown id is an empty result. An id
@@ -220,7 +227,7 @@ pass decides the mode:
   a response is budget-trimmed. Query, time, exclusion, expansion, state,
   score and sort arguments are rejected in this mode. The context hints
   (`context`, `language`, `active_path`, `context_tags`, `context_types`,
-  `priority_ids`) and `per_query_limit` are also rejected, as in stdio 0.17.0.
+  `priority_ids`) and `per_query_limit` are also rejected.
 - **Ranked recall (default):** hybrid search. These arguments pass through to
   `GET /recall`:
   - `exclude_tags`
@@ -292,7 +299,7 @@ The bridge accepts two kinds of credential on `/mcp`. A token in the URL is neve
 | **OAuth sign-in** | ChatGPT, Grok, Claude, any MCP client that follows the 401 challenge | Tokens issued by the bridge. The AutoMem API token never reaches the client. |
 | **Static header** | Claude, Claude Code, Cursor, ElevenLabs, the xAI API, `mcp-remote` | The AutoMem API token itself |
 
-ChatGPT and Grok Bot have no field for a static header, so they need OAuth. Everything else can use either.
+ChatGPT and grok.com have no documented field for a request header, so they need OAuth. Grok Bot's own documentation describes both OAuth and request headers for a custom connector; neither has been verified with AutoMem. Everything else can use either.
 
 #### Static header
 
@@ -392,7 +399,7 @@ Custom MCP servers are added on the web, and which plans can add one is OpenAI's
 
 ### Grok Setup
 
-Both need `MCP_OAUTH_SECRET` on the bridge.
+Signing in needs `MCP_OAUTH_SECRET` on the bridge.
 
 - **grok.com**: Connectors → **New Connector** → **Custom**, enter `https://your-mcp-bridge.up.railway.app/mcp`, then sign in on the page that opens.
 - **Grok Bot**: ask the bot to add a custom MCP server with that URL. It shows a connect card. Open it and sign in.
@@ -429,6 +436,8 @@ retrieve relevant context before answering questions.
 
 ## Troubleshooting
 
+Most tool errors start with `Error:` and end with a request id, for example `Error: fetch failed: ... (request_id: 7c1e...)`. The same id is in the `X-Request-Id` response header and in the bridge's log lines, as `reqId`.
+
 ### "fetch failed" or Connection Refused
 
 1. **Check the AutoMem API service has `PORT=8001`**
@@ -455,6 +464,19 @@ retrieve relevant context before answering questions.
      ```bash
      AUTOMEM_API_URL=https://your-automem.up.railway.app
      ```
+
+### Other Tool Errors
+
+- **"AutoMem request timed out. The service may be slow or restarting."**: a read, an update or a delete by ID got no answer within `UPSTREAM_TIMEOUT_MS` (15 seconds by default), and the bridge's own retries did not help. The call is safe to repeat. A store, an association or a bulk delete that times out gets one of the two "did not confirm" messages below instead.
+- **"the replacement was kept, because the update of the old memory may have been saved"**: replacing a memory (`supersedes_memory_id`) failed after the new memory was stored, and the bridge cannot tell whether the old one was marked as replaced. Do not repeat the store, because that adds another copy. Read the old memory by `memory_id`. Keep the new memory in both cases. If the old memory's metadata has `superseded_by` with the new ID, the update was saved: link the two with `associate_memories`, old memory first, with the relation you asked for (`INVALIDATED_BY` unless you set `supersede_relation` to `EVOLVED_INTO`). If it does not, the update may still be on its way, so do not delete the new memory: a late update would leave the old one pointing at nothing. Finish the replacement yourself instead. With `update_memory`, set `t_invalid` on the old memory and send its metadata again with `superseded_by` (the new ID), `supersede_relation` and, if you gave one, `supersede_reason` added. Send every key the old metadata already has, because an update replaces the metadata as a whole. Then add the same link. Doing this twice is harmless.
+- **"AutoMem service is temporarily unavailable (...). Please retry."**: the API answered 408, 429, 502, 503 or 504, and the bridge's own retries did not help. Nothing was changed, or the call is safe to repeat.
+- **"AutoMem did not confirm the write (...). It may have been saved: check before you send it again."**: a store or an association timed out, got 408, 502, 503 or 504, lost its connection after the request was sent, or got a success answer that could not be read (`Invalid JSON response (201)` in the brackets). Each of these can happen after the API has saved the write, so the bridge does not send it again. Check with `recall_memory` first. A second store would add a copy, and a second batch would add a copy of every item.
+- **"AutoMem did not confirm the delete (...). Memories may already be gone: check what is left before you send it again."**: the same, for a bulk delete by tag. List what still has the tags with `recall_memory` (`tags` and `exhaustive: true`) before you delete again: a second delete also removes memories that were given those tags in the meantime.
+- **"Invalid JSON response (200)"**: a read, an update or a delete by ID got an answer that is not the API's JSON. Most often something other than the AutoMem API answered: check that `AUTOMEM_API_URL` is the API's address. The call is safe to repeat.
+- **"Memory rejected: Content length (...) exceeds hard limit"**: a single store is over 2,000 characters. Split it up or shorten it. This message has no request id, because nothing was sent to the API.
+- **"This connection is read-only."**: the app was connected with read-only access. Remove the connector and sign in again with **Read and write**.
+- **`413 Payload too large`**: the request is over `JSON_BODY_LIMIT`. Send a smaller batch.
+- **The app does not show a new tool option**: some clients, such as ChatGPT, keep a copy of the tool list. Refresh the connector in the app.
 
 ### Connection Drops
 
