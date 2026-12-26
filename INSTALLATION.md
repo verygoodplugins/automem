@@ -113,7 +113,7 @@ _Screenshot pending: Railway services dashboard image will be added at `docs/img
   - `automem` ← `ghcr.io/verygoodplugins/automem:stable`
   - `mcp-automem` ← `ghcr.io/verygoodplugins/mcp-automem:stable`
   - `qdrant` ← `qdrant/qdrant:latest`
-  - `falkordb` ← `falkordb/falkordb:latest`
+  - `falkordb` ← `falkordb/falkordb:v4.20.7`
 - The standalone graph viewer is a companion service to add after the core deploy:
   - `automem-graph-viewer` ← `ghcr.io/verygoodplugins/automem-graph-viewer:stable`
 - Sets up persistent storage and volumes
@@ -143,7 +143,7 @@ Once deployed, your Railway services pull updates automatically — no `git push
 | `automem-graph-viewer` | `ghcr.io/verygoodplugins/automem-graph-viewer:stable` | Auto-redeploy nightly |
 | `mcp-automem` | `ghcr.io/verygoodplugins/mcp-automem:stable` | Auto-redeploy nightly |
 | `qdrant` | `qdrant/qdrant:latest` | Auto-redeploy nightly |
-| `falkordb` | `falkordb/falkordb:latest` | Auto-redeploy nightly |
+| `falkordb` | `falkordb/falkordb:v4.20.7` | Pinned; upgrade deliberately |
 
 The `:stable` tag always points at the most recent `vX.Y.Z` release tag. New releases ship through [release-please](https://github.com/googleapis/release-please) — when a release PR is merged to `main`, GitHub Actions builds the image, publishes the new version (`v0.16.0`, `v0.16`, `v0`), and re-points `:stable`. See [`CHANGELOG.md`](CHANGELOG.md) for the release history.
 

@@ -31,6 +31,7 @@ from automem.config import (
 )
 from automem.search.runtime_recall_helpers import _hydrate_vector_relations
 from automem.utils.graph import _serialize_node
+from automem.utils.scoring import active_score_weights
 from automem.utils.time import _parse_iso_datetime, query_has_temporal_intent, utc_now
 
 DEFAULT_STYLE_PRIORITY_TAGS: Set[str] = {
@@ -40,6 +41,8 @@ DEFAULT_STYLE_PRIORITY_TAGS: Set[str] = {
     "preferences",
     "preference:coding",
 }
+
+RECALL_EVENT_ID_CAP = 25
 
 CONTEXT_STYLE_KEYWORDS: Set[str] = {
     "style",
@@ -2734,6 +2737,7 @@ def handle_recall(
         "status": "success",
         "query": query_text,
         "results": results,
+        "score_weights": {**active_score_weights(), "temporal": SEARCH_WEIGHT_TEMPORAL},
         "count": len(results),
         "dedup_removed": dedup_removed,
         "sort": sort_param,
@@ -2857,6 +2861,7 @@ def handle_recall(
             "query": preview_text(recall_preview, 50) if recall_preview else "(no query)",
             "limit": limit,
             "result_count": len(results),
+            "result_ids": [i for i in map(_result_memory_id, results) if i][:RECALL_EVENT_ID_CAP],
             "elapsed_ms": int(response["query_time_ms"]),
             "tags": tag_filters[:3] if tag_filters else [],
         },

@@ -94,11 +94,13 @@ Once your services are running, Railway pulls new images automatically — no `g
 | `automem` | `ghcr.io/verygoodplugins/automem:stable` | Auto-redeploy nightly |
 | `mcp-automem` | `ghcr.io/verygoodplugins/mcp-automem:stable` | Auto-redeploy nightly |
 | `qdrant` | `qdrant/qdrant:v1.11.3` | Pinned; upgrade deliberately |
-| `falkordb` | `falkordb/falkordb:latest` | Template default; pin in production |
+| `falkordb` | `falkordb/falkordb:v4.20.7` | Pinned; upgrade deliberately |
 
 > **Production recommendation:** For stateful services such as Qdrant and FalkorDB, prefer pinned image versions over mutable tags like `:latest` so Railway redeploys do not unexpectedly roll your database to a new release.
 >
 > **FalkorDB 6.0:** the `latest` tag moved to the 6.0 Rust engine on 2026-09-29, and a volume written by 4.x does not load on it. Stay on a `v4.x` tag until you have a backup and have tested the move on a copy of your data.
+>
+> The template has pinned FalkorDB to `v4.20.7` since 2026-12-25. Projects deployed before that still run `falkordb/falkordb:latest`. On FalkorDB 6, AutoMem 0.17.0 can't create its original-text index and `/health` reports `degraded`. Later releases create it on 4.x and 6.x.
 ### How `:stable` is built
 
 Two GitHub Actions workflows publish to GHCR:
@@ -189,6 +191,8 @@ The template includes **mcp-automem**, which exposes AutoMem as an MCP server ov
 
 OAuth sign-in is off until you set `MCP_OAUTH_SECRET` on the `mcp-automem` service to 32 or more random characters (`openssl rand -base64 48`). A token in the URL is never accepted.
 
+Once the bridge has a public domain, you can set `AUTOMEM_MCP_URL=https://<your-mcp-domain>/mcp` on the AutoMem API service. `GET /health` then reports the address as `mcp_url`, so clients can find the bridge. `/health` needs no authentication, so anyone who can reach the API can read the address. Leave the variable unset if you don't want that.
+
 👉 **See [MCP_SSE.md](MCP_SSE.md)** for detailed setup per platform.
 
 **Don't need the MCP bridge?** If you only use Cursor, Claude Code, or direct API access:
@@ -240,18 +244,20 @@ Your tokens were auto-generated during deployment. Find them in:
 
 3. **Configure environment variables**:
 
+   First create a shared variable named `FALKOR_PASSWORD` (Project Settings → Shared Variables). Give it a long random value made of letters and digits only. FalkorDB won't start if it is empty, and spaces or quotes break `REDIS_ARGS`.
+
    ```bash
    PORT=6379
-   FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}  # Auto-generated secret
+   FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}  # The shared variable you just created
    FALKOR_USERNAME=default
    FALKOR_HOST=${{RAILWAY_PRIVATE_DOMAIN}}
    FALKOR_PORT=${{PORT}}
    FALKOR_PUBLIC_HOST=${{RAILWAY_TCP_PROXY_DOMAIN}}
    FALKOR_PUBLIC_PORT=${{RAILWAY_TCP_PROXY_PORT}}
-   REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec
+   REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{FALKOR_PASSWORD}}
    ```
 
-   **Note**: FalkorDB handles authentication via `FALKOR_PASSWORD` - don't add `--requirepass` to `REDIS_ARGS`.
+   **Note**: Keep `--requirepass` in `REDIS_ARGS`. The FalkorDB image passes `REDIS_ARGS` to `redis-server` and never reads `FALKOR_PASSWORD`, so that variable on its own doesn't protect the database. Without `--requirepass`, FalkorDB accepts any connection that can reach it.
 
 4. **Health check**: Leave blank/disabled (FalkorDB doesn't have HTTP endpoints). Railway monitors container status automatically.
 
@@ -382,7 +388,7 @@ Run Qdrant inside your Railway project for lower latency (internal networking, n
 
    **Note**: Hardcoded values (Option B) are more stable and easier to debug, while variable references (Option A) update automatically but can be harder to troubleshoot.
 
-   **⚠️ Important**: `PORT=8001` is **required** for the automem. Without it, Flask defaults to port 5000, causing connection failures from other services.
+   **⚠️ Important**: `PORT=8001` is **required** for the automem service. Without it, Railway injects its own `PORT` and the API listens there, so connections from other services to `8001` fail.
 
 3. **Set health check**:
 
@@ -434,7 +440,7 @@ curl "https://your-automem.up.railway.app/analyze?api_key=YOUR_API_TOKEN"
 If you get `503`:
 
 - Check FalkorDB is running and healthy
-- Verify `FALKORDB_HOST` is set to private domain (use `falkordb.railway.internal`, not `${{...}}` syntax)
+- Verify `FALKORDB_HOST` is the private domain (`falkordb.railway.internal`, or a reference that resolves to it)
 - Confirm `FALKORDB_PASSWORD` matches between services
 - Test connection: `railway logs --service automem | grep -i falkordb`
 
@@ -650,7 +656,7 @@ Error: connect ECONNREFUSED fd12:ca03:42be:0:1000:50:1079:5b6c:8001
 1. **Missing PORT variable** (most common):
 
    - Check automem variables: `PORT` must be set to `8001`
-   - Without it, Flask defaults to port 5000
+   - Without it, Railway injects its own `PORT` and the API listens there instead of on `8001`
    - **Fix**: Add `PORT=8001` to automem environment variables and redeploy
 
 2. **IPv6 binding issue** (fixed in latest code):
@@ -687,20 +693,23 @@ QDRANT__SERVICE__HOST=::
 
 **Problem**: Variables using `${{...}}` syntax not resolving (showing literal `${{...}}` in logs)
 
-**Cause**: Railway variable references only work in templates, not manual service configuration
+**Cause**: The reference doesn't match a service or variable in your project. References work in any service, whether it came from the template or you set it up by hand.
 
-**Solution**: Use hardcoded values instead
+**Solution**: Check each reference against the real names. Write the service name the way it appears in your project. The template's service is `falkordb`.
 
 ```bash
-# ❌ Don't use in manual setup:
-FALKORDB_HOST=${{FalkorDB.RAILWAY_PRIVATE_DOMAIN}}
+# Another service's variable: <service name>.<variable>
+FALKORDB_HOST=${{falkordb.RAILWAY_PRIVATE_DOMAIN}}
+FALKORDB_PASSWORD=${{falkordb.FALKOR_PASSWORD}}
 
-# ✅ Do use in manual setup:
-FALKORDB_HOST=falkordb.railway.internal
-FALKORDB_PASSWORD=<copy-exact-value-from-falkordb-service>
+# A shared variable
+FALKOR_PASSWORD=${{shared.FALKOR_PASSWORD}}
+
+# A variable on the same service
+FALKOR_PORT=${{PORT}}
 ```
 
-**Benefit**: Hardcoded values are more stable, easier to debug, and work consistently across redeployments.
+A hardcoded value (`FALKORDB_HOST=falkordb.railway.internal`) works too, but you then have to change it by hand in every service that holds a copy. That matters most for `FALKORDB_PASSWORD`: a stale copy locks AutoMem out of FalkorDB.
 
 ### Data Loss
 
@@ -718,22 +727,36 @@ FALKORDB_PASSWORD=<copy-exact-value-from-falkordb-service>
 
 **Problem**: FalkorDB using too much RAM
 
-**Solution**:
+**Solution**: Give the `falkordb` service more memory. FalkorDB holds the whole graph in memory, under a single key.
+
+**Don't add an eviction policy.** With `--maxmemory` and `--maxmemory-policy allkeys-lru`, Redis evicts that one key at the limit and the whole graph is gone. Writes keep succeeding, so nothing tells you.
+
+If you need a ceiling, set `--maxmemory` alone and keep the default `noeviction` policy. It is a threshold, not a hard cap: a write that is already running can take memory past it. After that FalkorDB refuses `GRAPH.QUERY` calls with an out-of-memory error, which fails AutoMem's graph reads and writes until you raise it, and the data stays. Leave headroom below the service's own memory limit.
 
 ```bash
-# Optimize Redis memory
-REDIS_ARGS=--maxmemory 512mb --maxmemory-policy allkeys-lru
+# Add --maxmemory to the value you already have. Setting REDIS_ARGS to that
+# flag alone drops --requirepass and the persistence flags.
+REDIS_ARGS=--save 60 1 --appendonly yes --appendfsync everysec --requirepass ${{FALKOR_PASSWORD}} --maxmemory 512mb
 ```
 
 ---
 
 ## Security Best Practices
 
-1. **Always set FALKOR_PASSWORD** (Railway auto-generates)
+1. **Make FalkorDB require its password.** Set `FALKOR_PASSWORD` (Railway auto-generates) and pass it with `--requirepass ${{FALKOR_PASSWORD}}` in `REDIS_ARGS`.
 2. **Use Railway's private networking** for service-to-service
 3. **Don't expose FalkorDB publicly** (use private domain only)
 4. **Rotate API tokens** periodically via Railway dashboard
 5. **Enable Railway's Audit Logs** (Enterprise plan)
+
+**Deployed from the template before 2026-12-25?** That template generated `FALKOR_PASSWORD` and never passed it to FalkorDB, so the database accepts connections without a password. It also gave the `falkordb` service a public domain. To fix an existing project:
+
+1. Check that the `automem` service's `FALKORDB_PASSWORD` has the same value as the `falkordb` service's `FALKOR_PASSWORD`. The template sets it to `${{falkordb.FALKOR_PASSWORD}}`. A missing or different value only works today because FalkorDB isn't checking it. The same goes for anything else that connects to FalkorDB, such as the graph viewer or a backup job.
+2. On the `falkordb` service, add ` --requirepass ${{FALKOR_PASSWORD}}` to the end of `REDIS_ARGS`.
+3. Under Settings → Networking, remove the `falkordb` service's public domain and any TCP proxy.
+4. Redeploy `falkordb`.
+
+Then check both sides. `/health` on the API should still report `"falkordb": "connected"`. In a shell on the `falkordb` service, `redis-cli ping` should answer `NOAUTH Authentication required.` instead of `PONG`.
 
 **Note on Service Naming**: Railway's internal DNS is based on the service name (e.g., `automem.railway.internal`). If you rename a service, its `RAILWAY_PRIVATE_DOMAIN` updates automatically, but you'll need to update any hardcoded hostnames in other services' environment variables.
 

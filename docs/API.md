@@ -15,6 +15,7 @@ Health
 
 - GET `/health`
   - Returns overall status and service connectivity.
+  - Includes `mcp_url`, the public address of the MCP bridge, only when `AUTOMEM_MCP_URL` is set to a usable value. Like the rest of `/health`, it is readable without authentication. See [Environment Variables](ENVIRONMENT_VARIABLES.md#mcp-bridge-address).
 
 Memory
 
@@ -90,6 +91,7 @@ Recall
     - `expand_min_strength` - Minimum relation strength (0-1) to traverse during graph expansion. Only edges above this threshold are followed. Recommended: 0.3 for exploratory, 0.6+ for high-confidence connections.
   - Response: `{ "status": "success", "results": [...], "count": M, "state_mode": "current", "context_priority": {...} }`
   - Echoed filters (for debugging): `tags`, `exclude_tags`, `tag_mode`, `tag_match`
+  - `score_weights` lists the weights in effect on this server (the `SEARCH_WEIGHT_*` settings), under the same keys as `score_components`. A result's `final_score` is the sum of `weight × component` over these keys, plus the `context` and `entity_expansion` components, which are already in score units. `temporal` is only present in a result's components when recency bias adjusted its score. Other components, such as `evidence` and `relevance_gated`, are not part of the sum.
   - When `tags` were passed, the response includes scope diagnostics: `tag_scope: { "filtered": true, "pool_size_hint": <int|null>, "gated_low_evidence": <int> }` — `pool_size_hint` is the post-tag-filter, pre-limit vector candidate count (null when no semantic query ran, e.g. tag-only recall), and `gated_low_evidence` counts returned results whose score components were ramped down by `RECALL_RELEVANCE_GATE`. Note the hint is capped by the vector fetch limit and sums per-query counts when the request decomposes into multiple queries (`queries[]`/`auto_decompose`), so the same memory can be counted more than once — treat it as a rough pool-size signal, not an exact count. `scope_fallback: true` is echoed when the fallback ran.
   - Echoed state: `state_mode` always reflects the resolved mode after `current_only` precedence. When current-state filtering runs, `state_filter` may include suppressed and replacement IDs, including `INVALIDATED_BY`, `EVOLVED_INTO`, and `CONTRADICTS` handling details when `state_debug=true`.
   - When `expand_entities=true`: includes `entity_expansion: { enabled, expanded_count, candidate_count, entities_found }`
@@ -194,7 +196,7 @@ Stream
   - Authenticated SSE feed of in-process memory operations. Each event is `data: {json}` with `{ "type", "timestamp", "data" }`. Keepalive comments (`: keepalive`) are sent every 30 seconds.
   - Event types:
     - `memory.store` — single store (`id`, `content_preview`, `type`, `importance`, `tags`, `size_bytes`, `elapsed_ms`, `count: 1`) or batch store (`count`, `ids`, `content_preview`, `elapsed_ms`)
-    - `memory.recall` — ranked recall (`query`, `limit`, `result_count`, `elapsed_ms`, `tags`)
+    - `memory.recall` — ranked recall (`query`, `limit`, `result_count`, `result_ids`, `elapsed_ms`, `tags`). `result_ids` lists the returned memories in rank order, up to 25; `result_count` is always the full total
     - `memory.update` — patch (`id`, `content_preview`, `type`, `importance`, `tags`, `fields`)
     - `memory.delete` — single delete (`id`, `count: 1`) or bulk-by-tag (`count`, `tags`)
     - `memory.associate` — single edge (`memory1_id`, `memory2_id`, `relation_type`, `strength`, `count: 1`) or batch (`count`, `failed_count`, `relation_types`)

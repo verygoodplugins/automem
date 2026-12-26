@@ -441,6 +441,9 @@ python scripts/reembed_embeddings.py --batch-size 32
    # FalkorDB
    docker exec automem-falkordb-1 redis-cli --rdb /data/dump.rdb
 
+   # FalkorDB, when FALKORDB_PASSWORD is set (the container holds it as REDIS_PASSWORD)
+   docker exec automem-falkordb-1 sh -c 'REDISCLI_AUTH="$REDIS_PASSWORD" redis-cli --rdb /data/dump.rdb'
+
    # Qdrant
    curl -X POST http://localhost:6333/collections/memories/snapshots
    ```
