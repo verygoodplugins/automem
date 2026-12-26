@@ -34,7 +34,11 @@ def _summarize_relation_node(data: Dict[str, Any]) -> Dict[str, Any]:
     if "summary" not in summary and isinstance(content, str):
         snippet = content.strip()
         if len(snippet) > 160:
-            snippet = snippet[:157].rsplit(" ", 1)[0] + "…"
+            snippet = snippet[:157]
+            last_space = snippet.rfind(" ")
+            if last_space >= 80:  # text without spaces has no word to cut at
+                snippet = snippet[:last_space]
+            snippet += "…"
         summary["content"] = snippet
 
     tags = data.get("tags")
