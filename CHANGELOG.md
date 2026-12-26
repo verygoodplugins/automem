@@ -2,6 +2,35 @@
 
 All notable changes to AutoMem will be documented in this file.
 
+## [0.18.0](https://github.com/verygoodplugins/automem/compare/v0.17.0...v0.18.0) (2026-12-26)
+
+
+### Features
+
+* **api:** include capped result_ids in memory.recall stream events ([#339](https://github.com/verygoodplugins/automem/issues/339)) ([9212fe8](https://github.com/verygoodplugins/automem/commit/9212fe840748e246ed738de4915438f920802410)), refs [#336](https://github.com/verygoodplugins/automem/issues/336)
+* **api:** return score_weights in /recall responses ([#342](https://github.com/verygoodplugins/automem/issues/342)) ([85c0657](https://github.com/verygoodplugins/automem/commit/85c06575a520c75ec0327800265d62f7c843ec1c))
+* **health:** report the MCP bridge URL when configured ([#337](https://github.com/verygoodplugins/automem/issues/337)) ([db9150a](https://github.com/verygoodplugins/automem/commit/db9150a52d4ff1bb4bc2d9b9e1d3d7b1cd0eb9fb))
+* **mcp-sse:** serve all six tools from the mcp-automem package ([#338](https://github.com/verygoodplugins/automem/issues/338)) ([e0ad5a7](https://github.com/verygoodplugins/automem/commit/e0ad5a721174a226a10d0160ab9158bd8c5a7481))
+
+
+### Bug Fixes
+
+* **compose:** make FalkorDB require FALKORDB_PASSWORD when it is set ([#333](https://github.com/verygoodplugins/automem/issues/333)) ([7ba9aa2](https://github.com/verygoodplugins/automem/commit/7ba9aa2f9db533cee898b25f93d987650f57bfae))
+* **consolidation:** count forget results in scheduler tick ([#323](https://github.com/verygoodplugins/automem/issues/323)) ([d3ee754](https://github.com/verygoodplugins/automem/commit/d3ee754e96b2bc041ca04ee79ecd4672b3efe70e))
+* **consolidation:** report each scheduled run's real duration ([#329](https://github.com/verygoodplugins/automem/issues/329)) ([202a959](https://github.com/verygoodplugins/automem/commit/202a959c9d301751f31e0f95ae267dda9b0f92ed))
+* **consolidation:** stop dry runs from writing decayed scores ([#341](https://github.com/verygoodplugins/automem/issues/341)) ([63ce7c3](https://github.com/verygoodplugins/automem/commit/63ce7c30b484387b407849d2bf2fc90ea19e06d9))
+* **enrichment:** keep Qdrant in step with the graph across a content PATCH ([#322](https://github.com/verygoodplugins/automem/issues/322)) ([1c7682b](https://github.com/verygoodplugins/automem/commit/1c7682bd475a21bc076c8a9f0ab5d743602c4602))
+* **falkordb:** create the original-text index with a statement FalkorDB 6 accepts ([#324](https://github.com/verygoodplugins/automem/issues/324)) ([a580d0f](https://github.com/verygoodplugins/automem/commit/a580d0fb552ac9a5f8876c29dd676092ed8874b8))
+* **graph:** report real edge weights and one node shape from the graph endpoints ([#334](https://github.com/verygoodplugins/automem/issues/334)) ([4f1a8e3](https://github.com/verygoodplugins/automem/commit/4f1a8e325eb507b3f44e78b5222639c79240130b))
+* ignore out-of-range 'last N days' time_query ([#303](https://github.com/verygoodplugins/automem/issues/303)) ([1ca54c6](https://github.com/verygoodplugins/automem/commit/1ca54c685463543ce8630455d0f3aabd79d3c4dc))
+* **stream:** flush SSE response headers immediately on /stream connect ([#332](https://github.com/verygoodplugins/automem/issues/332)) ([54caca7](https://github.com/verygoodplugins/automem/commit/54caca73ef114cbaf2c45f5899b2590550812cf0))
+
+
+### Documentation
+
+* correct the PORT fallback and the template's bridge service name ([#325](https://github.com/verygoodplugins/automem/issues/325)) ([e032fe4](https://github.com/verygoodplugins/automem/commit/e032fe4c59472d53ab780812b2e12b5f0953d7a8))
+* **railway:** pass the FalkorDB password with --requirepass ([#331](https://github.com/verygoodplugins/automem/issues/331)) ([c2c502b](https://github.com/verygoodplugins/automem/commit/c2c502bd95b443b811a10efdcaea553bb41f7684))
+
 ## [0.17.0](https://github.com/verygoodplugins/automem/compare/v0.16.3...v0.17.0) (2026-12-24)
 
 
