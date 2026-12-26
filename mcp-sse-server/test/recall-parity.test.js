@@ -1,17 +1,18 @@
 /**
- * recall_memory parity guard. Runs in CI's node-test job, so no live stack.
+ * recall_memory through the bridge. Runs in CI's node-test job, so no live stack.
  *
- * The remote bridge's recall_memory is a port of the stdio package's
- * (@verygoodplugins/mcp-automem). This drives the bridge over streamable HTTP
- * and the package's real MCP server over an in-memory transport, both against
- * one canned AutoMem API, and requires the same tool definition, the same
- * upstream requests, and the same client-visible result for every case.
+ * The bridge serves recall_memory from @verygoodplugins/mcp-automem, so this
+ * guards the bridge's wiring: HTTP, auth, BridgeAutoMemClient and the JSON round
+ * trip must change nothing. It drives the bridge over streamable HTTP and the
+ * package's own MCP server over an in-memory transport, both against one canned
+ * AutoMem API, and requires the same tool definition, the same upstream
+ * requests, and the same client-visible result for every case.
  *
  * Both sides run through an SDK Client that has listed tools first, so
  * structuredContent is also validated against each side's outputSchema.
  *
- * When this fails after bumping the devDependency, the package changed
- * recall_memory: port the change into server.js rather than loosening this.
+ * When this fails after a package update, fix the bridge or the expectation.
+ * Never copy tool code into the bridge.
  */
 import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
@@ -102,15 +103,15 @@ after(async () => {
   }
 });
 
-// The message an error carries, without its transport framing: the remote's
-// "AutoMem error: " prefix and request id suffix (allowlisted in
-// docs/MCP_TRANSPORT_PARITY.md), or the SDK's "MCP error <code>: " prefix.
+// The message an error carries, without its framing: the "Error: " prefix, the
+// bridge's request id suffix (allowlisted in docs/MCP_TRANSPORT_PARITY.md), or
+// the SDK's "MCP error <code>: " prefix.
 function errorCore(result) {
   if (result.thrown) return result.thrown.replace(/^MCP error -?\d+: /, '');
   const text = (result.content || []).map((c) => c.text ?? '').join('\n');
   return text
     .replace(/\s*\(request_id: [^)]*\)\s*$/, '')
-    .replace(/^(AutoMem error|Error): /, '');
+    .replace(/^Error: /, '');
 }
 
 // The in-memory transport hands objects over by reference, so undefined fields

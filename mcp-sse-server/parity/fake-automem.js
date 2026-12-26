@@ -1,7 +1,7 @@
 /**
- * A canned AutoMem API for the recall parity guard (test/recall-parity.test.js).
+ * A canned AutoMem API for tests that need no live stack.
  *
- * It answers the three routes recall_memory uses with the shapes automem/api
+ * It answers the routes the six tools use with the shapes automem/api
  * returns, so the remote bridge and the published stdio package can be driven
  * through identical upstream responses without a live stack. Every request is
  * recorded, so the guard can check that both clients ask the API for the same
@@ -17,6 +17,8 @@ export const UUID_B = '22222222-2222-4222-8222-222222222222';
 export const UUID_C = '33333333-3333-4333-8333-333333333333';
 export const UUID_D = '44444444-4444-4444-8444-444444444444';
 export const UUID_MISSING = '00000000-0000-4000-8000-000000000000';
+// The id every store returns.
+export const NEW_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee';
 
 // Stored node shapes, as GET /memory/<id> and GET /memory/by-tag return them.
 export const MEMORIES = [
@@ -185,8 +187,31 @@ export function richRecallResponse(params) {
   };
 }
 
+function associateResponse(body) {
+  if (!Array.isArray(body?.associations)) {
+    return { status: 'success', message: 'Association created successfully' };
+  }
+  const succeeded = body.associations.map((item, index) => ({
+    index,
+    memory1_id: item.memory1_id,
+    memory2_id: item.memory2_id,
+    relation_type: item.type,
+    strength: item.strength,
+  }));
+  return {
+    status: 'success',
+    summary: `${succeeded.length}/${succeeded.length} associations created successfully`,
+    created_count: succeeded.length,
+    failed_count: 0,
+    succeeded,
+    failed: [],
+  };
+}
+
 export function createFakeAutoMem() {
   let requests = [];
+  let writes = [];
+  let failures = [];
   let recallResponder = richRecallResponse;
 
   function respond(status, body) {
@@ -210,8 +235,41 @@ export function createFakeAutoMem() {
       .sort(([x], [y]) => (x < y ? -1 : x > y ? 1 : 0))
       .map(([k, v]) => `${k}=${v}`)
       .join('&');
-    requests.push(`${method} ${pathname}${query ? `?${query}` : ''}`);
+    const request = `${method} ${pathname}${query ? `?${query}` : ''}`;
+    requests.push(request);
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    if (method !== 'GET') writes.push({ method, path: pathname, body });
 
+    const failure = failures.find((f) => request.startsWith(f.prefix));
+    if (failure) {
+      failures = failures.filter((f) => f !== failure);
+      return respond(failure.status, failure.body);
+    }
+
+    if (method === 'POST' && pathname === '/memory') {
+      return respond(201, {
+        status: 'success',
+        memory_id: NEW_ID,
+        message: 'Memory stored successfully',
+      });
+    }
+    if (method === 'POST' && pathname === '/memory/batch') {
+      const memoryIds = body.memories.map((_, index) => [NEW_ID, UUID_D][index % 2]);
+      return respond(201, { status: 'success', stored: memoryIds.length, memory_ids: memoryIds });
+    }
+    if (method === 'POST' && pathname === '/associate') {
+      return respond(201, associateResponse(body));
+    }
+    // Before the {id} routes, as in the API.
+    if (method === 'DELETE' && pathname === '/memory/by-tag') {
+      return respond(200, { status: 'success', tags: searchParams.getAll('tags'), deleted_count: 2 });
+    }
+    if ((method === 'PATCH' || method === 'DELETE') && pathname.startsWith('/memory/')) {
+      const id = decodeURIComponent(pathname.slice('/memory/'.length));
+      return isPythonUuid(id)
+        ? respond(200, { status: 'success', memory_id: id })
+        : respond(400, { status: 'error', code: 400, message: 'memory_id must be a valid UUID' });
+    }
     if (method === 'GET' && pathname === '/recall') {
       return respond(200, recallResponder(searchParams));
     }
@@ -238,6 +296,16 @@ export function createFakeAutoMem() {
       const taken = requests;
       requests = [];
       return taken;
+    },
+    /** Returns the writes recorded since the last call with their JSON bodies, then clears them. */
+    takeWrites() {
+      const taken = writes;
+      writes = [];
+      return taken;
+    },
+    /** Answer the next recorded request starting with `prefix` (e.g. 'PATCH ') this way, once. */
+    failNext(prefix, status, body = { status: 'error', code: status, message: `HTTP ${status}` }) {
+      failures.push({ prefix, status, body });
     },
     /** Replace the /recall answer; omit to restore the default. */
     setRecallResponder(fn) {

@@ -1,6 +1,24 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AutoMemClient, createApp } from "../server.js";
+import { createApp } from "../server.js";
+
+// Collects the bridge's JSON log lines until restore() is called.
+function captureLogs() {
+  const original = { log: console.log, warn: console.warn };
+  const lines = [];
+  console.log = console.warn = (line) => lines.push(JSON.parse(line));
+  return { lines, restore: () => Object.assign(console, original) };
+}
+
+// /health answers without waiting for the probe, so the log line can follow it.
+async function assertProbeFailureLogged(lines) {
+  const deadline = Date.now() + 2000;
+  while (!lines.some((l) => l.msg === "health_probe_failed") && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  assert.ok(lines.some((l) => l.msg === "health_probe_failed"));
+  assert.ok(!lines.some((l) => l.msg === "health_probe_ok"));
+}
 
 async function withServer(app, fn) {
   const server = await new Promise((resolve) => {
@@ -17,7 +35,7 @@ async function withServer(app, fn) {
 }
 
 // Boots the bridge against a stubbed AutoMem. `upstream(path)` returns a JSON
-// body for that path, or undefined for a 404. Hands `fn` a tools/call helper
+// body for that path, or undefined for the 404 of an unknown memory. Hands `fn` a tools/call helper
 // and the list of upstream paths requested (health probes excluded).
 async function withStubbedUpstream(upstream, fn) {
   const prevToken = process.env.AUTOMEM_API_TOKEN;
@@ -35,7 +53,7 @@ async function withStubbedUpstream(upstream, fn) {
     const path = target.slice("http://upstream.test".length);
     if (path !== "/health") requested.push(path);
     const body = path === "/health" ? { status: "healthy" } : upstream(path);
-    return new Response(JSON.stringify(body ?? { status: "error", code: 404, message: "Not Found" }), {
+    return new Response(JSON.stringify(body ?? { status: "error", code: 404, message: "Memory not found" }), {
       status: body ? 200 : 404,
       headers: { "content-type": "application/json" },
     });
@@ -74,91 +92,6 @@ async function withStubbedUpstream(upstream, fn) {
   }
 }
 
-test("AutoMemClient.recallMemory passes through advanced /recall params", async () => {
-  const client = new AutoMemClient({
-    endpoint: "http://example.test",
-    apiKey: "k",
-  });
-
-  let capturedPath = "";
-  client._request = async (_method, path) => {
-    capturedPath = path;
-    return { status: "success", results: [] };
-  };
-
-  await client.recallMemory({
-    query: "hello",
-    limit: 7,
-    sort: "time_desc",
-    tags: ["automem", "cursor"],
-    tag_mode: "all",
-    tag_match: "prefix",
-    scope_fallback: true,
-    expand_entities: true,
-    expand_relations: true,
-    auto_decompose: true,
-    expansion_limit: 123,
-    relation_limit: 9,
-    expand_min_importance: 0.6,
-    expand_min_strength: 0.7,
-    context: "coding-style",
-    language: "python",
-    active_path: "automem/api/recall.py",
-    context_tags: ["style", "preferences"],
-    context_types: ["Style", "Preference"],
-    priority_ids: ["abc", "def"],
-    exclude_tags: ["deprecated", "archived"],
-    expand_respect_tags: false,
-    current_only: false,
-    state_mode: "history",
-    state_debug: true,
-    recency_bias: "auto",
-    min_score: 0.3,
-    adaptive_floor: false,
-  });
-
-  assert.ok(capturedPath.startsWith("recall?"));
-  assert.ok(capturedPath.includes("query=hello"));
-  assert.ok(capturedPath.includes("limit=7"));
-  assert.ok(capturedPath.includes("sort=time_desc"));
-  assert.ok(capturedPath.includes("tag_mode=all"));
-  assert.ok(capturedPath.includes("tag_match=prefix"));
-  assert.ok(capturedPath.includes("scope_fallback=true"));
-
-  assert.ok(capturedPath.includes("expand_entities=true"));
-  assert.ok(capturedPath.includes("expand_relations=true"));
-  assert.ok(capturedPath.includes("auto_decompose=true"));
-  assert.ok(capturedPath.includes("expansion_limit=123"));
-  assert.ok(capturedPath.includes("relation_limit=9"));
-  assert.ok(capturedPath.includes("expand_min_importance=0.6"));
-  assert.ok(capturedPath.includes("expand_min_strength=0.7"));
-
-  assert.ok(capturedPath.includes("context=coding-style"));
-  assert.ok(capturedPath.includes("language=python"));
-  assert.ok(capturedPath.includes("active_path=automem%2Fapi%2Frecall.py"));
-
-  // Arrays: repeated query params
-  assert.ok(capturedPath.includes("tags=automem"));
-  assert.ok(capturedPath.includes("tags=cursor"));
-  assert.ok(capturedPath.includes("context_tags=style"));
-  assert.ok(capturedPath.includes("context_tags=preferences"));
-  assert.ok(capturedPath.includes("context_types=Style"));
-  assert.ok(capturedPath.includes("context_types=Preference"));
-  assert.ok(capturedPath.includes("priority_ids=abc"));
-  assert.ok(capturedPath.includes("priority_ids=def"));
-
-  // Exclusion, current-state filtering, recency and score floors
-  assert.ok(capturedPath.includes("exclude_tags=deprecated"));
-  assert.ok(capturedPath.includes("exclude_tags=archived"));
-  assert.ok(capturedPath.includes("expand_respect_tags=false"));
-  assert.ok(capturedPath.includes("current_only=false"));
-  assert.ok(capturedPath.includes("state_mode=history"));
-  assert.ok(capturedPath.includes("state_debug=true"));
-  assert.ok(capturedPath.includes("recency_bias=auto"));
-  assert.ok(capturedPath.includes("min_score=0.3"));
-  assert.ok(capturedPath.includes("adaptive_floor=false"));
-});
-
 // Regression (2026-10-06): the bridge dropped arguments it did not declare, so
 // recall_memory({ memory_id }) ran an unfiltered ranked search and returned five
 // unrelated memories with isError false. Full parity with the stdio package is
@@ -194,7 +127,7 @@ test("recall_memory rejects a memory_id that is not a UUID before calling AutoMe
       for (const memoryId of ["67c0f41f", "by-tag", "..", ...routeShaped]) {
         const result = await callTool("recall_memory", { memory_id: memoryId });
         assert.equal(result.isError, true, memoryId);
-        assert.match(result.content[0].text, /^AutoMem error: memory_id must be a valid UUID \(request_id: /);
+        assert.match(result.content[0].text, /^Error: memory_id must be a valid UUID \(request_id: /);
       }
       assert.deepEqual(requested, []);
     },
@@ -296,128 +229,6 @@ test("recall_memory json format carries full metadata in the structured envelope
   );
 });
 
-test("AutoMemClient._request retries transient upstream errors", async () => {
-  const originalFetch = globalThis.fetch;
-  const attempts = [];
-
-  globalThis.fetch = async (_url, options) => {
-    attempts.push(options?.method || "GET");
-    if (attempts.length === 1) {
-      return new Response(JSON.stringify({ message: "temporarily unavailable" }), {
-        status: 503,
-        headers: { "content-type": "application/json" },
-      });
-    }
-
-    return new Response(JSON.stringify({ status: "healthy" }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-
-  try {
-    const client = new AutoMemClient({
-      endpoint: "http://example.test",
-      apiKey: "k",
-    });
-
-    const result = await client._request("GET", "health", undefined, {
-      requestId: "req-test",
-      timeoutMs: 50,
-      maxRetries: 1,
-    });
-
-    assert.equal(result.status, "healthy");
-    assert.equal(attempts.length, 2);
-  } finally {
-    globalThis.fetch = originalFetch;
-  }
-});
-
-test("AutoMemClient.associateMemories forwards batch associations", async () => {
-  const client = new AutoMemClient({
-    endpoint: "http://example.test",
-    apiKey: "k",
-  });
-
-  let capturedMethod = "";
-  let capturedPath = "";
-  let capturedBody = null;
-  client._request = async (method, path, body) => {
-    capturedMethod = method;
-    capturedPath = path;
-    capturedBody = body;
-    return {
-      summary: "1/2 associations created successfully",
-      created_count: 1,
-      failed_count: 1,
-      succeeded: [{ index: 0 }],
-      failed: [{ index: 1, reason: "One or both memories do not exist" }],
-    };
-  };
-
-  const result = await client.associateMemories({
-    associations: [
-      {
-        memory1_id: "11111111-1111-1111-1111-111111111111",
-        memory2_id: "22222222-2222-2222-2222-222222222222",
-        type: "RELATES_TO",
-        strength: 0.8,
-      },
-      {
-        memory1_id: "11111111-1111-1111-1111-111111111111",
-        memory2_id: "33333333-3333-3333-3333-333333333333",
-        type: "RELATES_TO",
-        strength: 0.8,
-      },
-    ],
-  });
-
-  assert.equal(capturedMethod, "POST");
-  assert.equal(capturedPath, "associate");
-  assert.deepEqual(capturedBody.associations, [
-    {
-      memory1_id: "11111111-1111-1111-1111-111111111111",
-      memory2_id: "22222222-2222-2222-2222-222222222222",
-      type: "RELATES_TO",
-      strength: 0.8,
-    },
-    {
-      memory1_id: "11111111-1111-1111-1111-111111111111",
-      memory2_id: "33333333-3333-3333-3333-333333333333",
-      type: "RELATES_TO",
-      strength: 0.8,
-    },
-  ]);
-  assert.equal(result.message, "1/2 associations created successfully; failed index 1: One or both memories do not exist");
-});
-
-test("AutoMemClient.associateMemories caps partial failure text", async () => {
-  const client = new AutoMemClient({
-    endpoint: "http://example.test",
-    apiKey: "k",
-  });
-
-  client._request = async () => ({
-    summary: "0/12 associations created successfully",
-    created_count: 0,
-    failed_count: 12,
-    succeeded: [],
-    failed: Array.from({ length: 12 }, (_, index) => ({
-      index,
-      reason: `failure ${index}`,
-    })),
-  });
-
-  const result = await client.associateMemories({ associations: [] });
-
-  assert.equal(
-    result.message,
-    "0/12 associations created successfully; failed index 0: failure 0; failed index 1: failure 1; failed index 2: failure 2; failed index 3: failure 3; failed index 4: failure 4; 7 more failures omitted",
-  );
-  assert.ok(!result.message.includes("failed index 5"));
-});
-
 test("associate_memories tool returns partial success text without throwing", async () => {
   const prevToken = process.env.AUTOMEM_API_TOKEN;
   const prevEndpoint = process.env.AUTOMEM_API_URL;
@@ -490,8 +301,9 @@ test("associate_memories tool returns partial success text without throwing", as
       const body = await res.json();
       assert.equal(
         body.result.content[0].text,
-        "1/2 associations created successfully; failed index 1: One or both memories do not exist",
+        "Association completed with failures.\n\nMessage: 1/2 associations created successfully\n\nCreated: 1\nFailed: 1",
       );
+      assert.equal(body.result.structuredContent.failed[0].reason, "One or both memories do not exist");
     });
   } finally {
     globalThis.fetch = originalFetch;
@@ -760,6 +572,7 @@ test("GET /health returns 200 with degraded body when upstream is unreachable", 
     throw new TypeError("fetch failed");
   };
 
+  const { lines, restore } = captureLogs();
   try {
     await withServer(createApp(), async (port) => {
       const res = await originalFetch(`http://127.0.0.1:${port}/health`);
@@ -769,8 +582,10 @@ test("GET /health returns 200 with degraded body when upstream is unreachable", 
 
       const body = await res.json();
       assert.deepEqual(body, { status: "degraded" });
+      await assertProbeFailureLogged(lines);
     });
   } finally {
+    restore();
     globalThis.fetch = originalFetch;
     process.env.AUTOMEM_API_TOKEN = prevToken;
     process.env.AUTOMEM_API_URL = prevEndpoint;
@@ -792,6 +607,7 @@ test("GET /ready returns 503 when upstream is unreachable", async () => {
     throw new TypeError("fetch failed");
   };
 
+  const { lines, restore } = captureLogs();
   try {
     await withServer(createApp(), async (port) => {
       const res = await originalFetch(`http://127.0.0.1:${port}/ready`);
@@ -799,8 +615,10 @@ test("GET /ready returns 503 when upstream is unreachable", async () => {
 
       const body = await res.json();
       assert.deepEqual(body, { status: "degraded" });
+      await assertProbeFailureLogged(lines);
     });
   } finally {
+    restore();
     globalThis.fetch = originalFetch;
     process.env.AUTOMEM_API_TOKEN = prevToken;
     process.env.AUTOMEM_API_URL = prevEndpoint;

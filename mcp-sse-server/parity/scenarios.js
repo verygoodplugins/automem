@@ -8,13 +8,12 @@
  *
  * Every scenario also owns a private `<tag>-sN` namespace and seeds its own
  * fixtures. Sharing one namespace across scenarios looks tidier but is
- * actively misleading: when a write capability differs — the remote rejects
- * `store batch` while stdio inserts three records — every later recall in the
- * shared tag compares two different datasets, so it reports a mismatch even
- * when recall rendering is already in parity. That hides which fixes actually
- * worked, exactly when you are landing them one at a time.
+ * actively misleading: if one write behaves differently on one transport, every
+ * later recall in the shared tag compares two different datasets and reports a
+ * mismatch of its own. That hides which call actually differs.
  *
- * Seeding therefore uses single-store only, never a mode one transport lacks.
+ * Seeding uses single-store only, so a fault in another write mode fails that
+ * mode's own scenario and nothing else.
  * Every memory also carries the root `tag`, so cleanup stays a single
  * bulk-delete per transport namespace.
  */
@@ -323,6 +322,37 @@ const SCENARIOS = [
           adaptive_floor: false,
           expand_respect_tags: true,
         },
+      },
+    ],
+  }),
+
+  // Appended, like the group above, to keep the existing namespaces' indices.
+
+  (s, t) => ({
+    name: 'associate with a relation property',
+    calls: [
+      { tool: 'store_memory', args: { content: 'Parity relation chosen.', tags: [t, s], importance: 0.7 } },
+      { tool: 'store_memory', args: { content: 'Parity relation rejected.', tags: [t, s], importance: 0.7 } },
+      {
+        tool: 'associate_memories',
+        args: {
+          memory1_id: '$PREV.0.memory_id',
+          memory2_id: '$PREV.1.memory_id',
+          type: 'PREFERS_OVER',
+          strength: 0.8,
+          reason: 'parity harness',
+        },
+      },
+    ],
+  }),
+
+  (s, t) => ({
+    name: 'update t_valid',
+    calls: [
+      { tool: 'store_memory', args: { content: 'Parity validity target.', tags: [t, s], importance: 0.7 } },
+      {
+        tool: 'update_memory',
+        args: { memory_id: '$PREV.0.memory_id', t_valid: '2026-01-01T00:00:00Z' },
       },
     ],
   }),
