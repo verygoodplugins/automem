@@ -69,14 +69,16 @@ curl -X POST \
 
 ### Embedding Providers
 
-AutoMem supports five embedding backends with automatic fallback.
+AutoMem supports six embedding backends with automatic fallback.
 
 | Variable | Description | Default | Options |
 |----------|-------------|---------|---------|
-| `EMBEDDING_PROVIDER` | Embedding backend selection | `auto` | `auto`, `voyage`, `openai`, `local`, `ollama`, `placeholder` |
+| `EMBEDDING_PROVIDER` | Embedding backend selection | `auto` | `auto`, `voyage`, `assetfeed`, `openai`, `local`, `ollama`, `placeholder` |
 | `VOYAGE_API_KEY` | Voyage API key (for Voyage provider) | - | `pa-...` |
 | `VOYAGE_MODEL` | Voyage embedding model | `voyage-4` | `voyage-4`, `voyage-4-large`, `voyage-4-lite` |
 | `VOYAGE_INPUT_TYPES` | Voyage `input_type` roles. `query` (default) sends `input_type=query` on recall only and works on existing stores with no re-embed. `off` sends no `input_type`. `both` also embeds stored memories as `document`; switching an existing store to or from `both` requires a full re-embed (`scripts/reembed_embeddings.py`) | `query` | `query`, `off`, `both` |
+| `ASSETFEED_API_KEY` | AssetFeed API key (for the AssetFeed provider) | - | `af_...` |
+| `ASSETFEED_MODEL` | AssetFeed embedding model | `assetfeed/assetfeed-embed-v1` | `assetfeed/assetfeed-embed-v1` |
 | `OPENAI_API_KEY` | API key (OpenAI or compatible provider) | - | `sk-proj-...` |
 | `OPENAI_BASE_URL` | Custom base URL for OpenAI-compatible APIs (embeddings and classification/enrichment LLM calls) | - | `https://openrouter.ai/api/v1` |
 | `OLLAMA_BASE_URL` | Ollama API base URL | `http://localhost:11434` | `http://localhost:11434` |
@@ -87,6 +89,7 @@ AutoMem supports five embedding backends with automatic fallback.
 **Provider Options:**
 - `auto` (default): Try Voyage → OpenAI → Ollama (if configured) → FastEmbed local model → Placeholder
 - `voyage`: Use Voyage API only (requires `VOYAGE_API_KEY`)
+- `assetfeed`: Use the AssetFeed embeddings API only (requires `ASSETFEED_API_KEY`; not part of `auto`)
 - `openai`: Use OpenAI API only (requires `OPENAI_API_KEY`)
 - `local`: Use FastEmbed local model only
 - `ollama`: Use Ollama only (requires `OLLAMA_BASE_URL` and a pulled model)
@@ -102,6 +105,13 @@ VECTOR_SIZE=1024
 ```
 
 With `auto`, Ollama is attempted only when `OLLAMA_BASE_URL` or `OLLAMA_MODEL` is explicitly configured. FastEmbed is the final usable embedding fallback; do not rely on it as a cloud default.
+
+**AssetFeed:**
+- Model `assetfeed/assetfeed-embed-v1`; set `VECTOR_SIZE` to `1024`, `512` or `256`
+- Stored memories are embedded as `document` and recall queries as `query`; requests are sent in batches of up to 64 inputs
+- Create a key at [assetfeed.com/api-keys](https://assetfeed.com/api-keys); see the [embeddings API docs](https://assetfeed.com/models/embeddings/api) and [pricing](https://assetfeed.com/pricing)
+- Free accounts get 100 credits a month. Requests paid for with free-plan credits may be stored for up to 24 months and used to train AssetFeed models ([inference data policy](https://assetfeed.com/inference-data-policy)).
+- Switching an existing store to this provider requires a full re-embed (`scripts/reembed_embeddings.py`)
 
 **FastEmbed (local/self-hosted only):**
 - Models: `BAAI/bge-small-en-v1.5` (384d), `BAAI/bge-base-en-v1.5` (768d), `BAAI/bge-large-en-v1.5` (1024d)
