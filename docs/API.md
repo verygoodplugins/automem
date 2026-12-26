@@ -15,6 +15,7 @@ Health
 
 - GET `/health`
   - Returns overall status and service connectivity.
+  - Includes `mcp_url`, the public address of the MCP bridge, only when `AUTOMEM_MCP_URL` is set to a usable value. Like the rest of `/health`, it is readable without authentication. See [Environment Variables](ENVIRONMENT_VARIABLES.md#mcp-bridge-address).
 
 Memory
 

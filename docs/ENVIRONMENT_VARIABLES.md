@@ -239,6 +239,18 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 - The standalone viewer Railway service normally needs no variables; do not set dev-only `VITE_API_TARGET`, unsupported `VITE_BASE`, or obsolete `VITE_ENABLE_HAND_CONTROLS`.
 - Local Docker graph inspection uses FalkorDB's built-in browser at `http://localhost:3000` (not `/viewer`).
 
+### MCP Bridge Address
+
+| Variable | Description | Default | Example |
+|----------|-------------|---------|---------|
+| `AUTOMEM_MCP_URL` | Full public URL of the MCP bridge, reported as `mcp_url` by `GET /health` | - (unset) | `https://your-mcp-bridge.up.railway.app/mcp` |
+
+**Behavior**:
+- Set it on the AutoMem API service, not on the bridge. The bridge's own `MCP_PUBLIC_URL` is a different setting: an origin without `/mcp`.
+- `/health` needs no authentication, so anyone who can reach the API can read this address. It is unset by default, and `/health` then has no `mcp_url` field.
+- The value must use `https`, name a plain host (letters, digits, dots and hyphens, with an optional port) and end in `/mcp`, with no credentials, query or fragment. A trailing slash is removed and the host is reported in lower case. Any other value, including an unfilled placeholder such as `https://<your-mcp-domain>/mcp`, is left out of the response.
+- Clients treat the address as a hint. It does not turn the bridge on or change how the bridge authenticates.
+
 ### Scripts Only
 
 See the [scripts catalog](../scripts/README.md) for when and how to run the
