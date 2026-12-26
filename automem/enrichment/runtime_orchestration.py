@@ -258,13 +258,14 @@ def _sync_enrichment_payload(
                 payload=entity_updates,
                 wait=True,
             )
-        client.set_payload(
-            collection_name=collection_name,
-            points=guarded(),
-            key="metadata.enrichment",
-            payload=enrichment_updates,
-            wait=True,
-        )
+        if enrichment_updates:
+            client.set_payload(
+                collection_name=collection_name,
+                points=guarded(),
+                key="metadata.enrichment",
+                payload=enrichment_updates,
+                wait=True,
+            )
         # A filtered set_payload reports no match count, so confirm which revision won.
         points = client.retrieve(
             collection_name=collection_name,

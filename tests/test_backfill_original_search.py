@@ -211,7 +211,8 @@ def test_empty_or_invalid_index_fields_are_not_mistaken_for_verified_coverage():
     __import__("os").environ.get("RUN_ORIGINAL_INDEX_DOCKER_TESTS") != "1",
     reason="requires explicitly enabled disposable Docker stack",
 )
-def test_disposable_falkordb_cas_label_and_native_fulltext(monkeypatch):
+@pytest.mark.parametrize("image", ["falkordb/falkordb:v4.20.7", "falkordb/falkordb:6.4.0"])
+def test_disposable_falkordb_cas_label_and_native_fulltext(monkeypatch, image):
     import importlib
     import subprocess
     import sys
@@ -223,6 +224,7 @@ def test_disposable_falkordb_cas_label_and_native_fulltext(monkeypatch):
     if not hasattr(sys.modules.get("falkordb"), "__path__"):
         monkeypatch.delitem(sys.modules, "falkordb", raising=False)
     FalkorDB = importlib.import_module("falkordb").FalkorDB
+    from automem.stores.original_text_index import ensure_original_text_index
 
     name = "original-index-backfill-test-" + uuid.uuid4().hex[:12]
     started = False
@@ -241,7 +243,7 @@ def test_disposable_falkordb_cas_label_and_native_fulltext(monkeypatch):
                 "127.0.0.1::6379",
                 "--tmpfs",
                 "/data",
-                "falkordb/falkordb:latest",
+                image,
             ],
             check=True,
             capture_output=True,
@@ -282,9 +284,7 @@ def test_disposable_falkordb_cas_label_and_native_fulltext(monkeypatch):
         applied = backfill.run(graph, apply=True, batch_size=1)
         assert applied["applied"] == 2 and applied["verification_mismatches"] == 0
         assert backfill.run(graph, apply=True)["applied"] == 0
-        graph.query(
-            "CALL db.idx.fulltext.createNodeIndex('MemoryOriginalText', 'original_search_text')"
-        )
+        assert ensure_original_text_index(graph) in {"ready", "building"}
         upgraded = backfill.run(graph, apply=True, assume_legacy_original_current=True)
         assert upgraded["applied"] == 1
         for attempt in range(40):

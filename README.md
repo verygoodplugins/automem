@@ -29,7 +29,7 @@ Ask, “Why did we choose PostgreSQL?” and AutoMem can return the decision, th
 
 **More than vector search.** A vector match finds something similar; AutoMem also records typed relationships between memories. It can follow the connections between a decision, its rationale, and its consequences, so your assistant has a better chance of returning the *why*, not only the words it recognizes.
 
-**One memory across your tools.** Use the local MCP bridge with Claude Desktop, Cursor, Claude Code, Codex, Copilot, and more. For cloud agents, Remote MCP connects the same service to ChatGPT Developer Mode, Claude.ai, and ElevenLabs over HTTPS. Your memory is not locked to one chat app.
+**One memory across your tools.** Use the local MCP server with Claude Desktop, Cursor, Claude Code, Codex, Copilot, and more. For cloud agents, Remote MCP connects the same service to ChatGPT Developer Mode, Claude.ai, and ElevenLabs over HTTPS. Your memory is not locked to one chat app.
 
 **Own the data and the setup.** Run AutoMem locally with Docker, on your own infrastructure, or as a small Railway service group. It exposes both MCP and a REST API, so it fits into the tools and workflows you already use.
 
@@ -187,11 +187,11 @@ Requires Python 3.10+ (3.12 recommended). → [INSTALLATION.md](INSTALLATION.md#
 
 | Client | Mode | Setup |
 |---|---|---|
-| Claude Desktop, Cursor, Claude Code, Codex, Copilot, Antigravity | Local MCP bridge | `npx @verygoodplugins/mcp-automem setup` |
+| Claude Desktop, Cursor, Claude Code, Codex, Copilot, Antigravity | Local MCP server | `npx @verygoodplugins/mcp-automem setup` |
 | ChatGPT (developer mode), Claude.ai web/mobile, ElevenLabs Agents | Remote MCP (HTTPS) | [`docs/MCP_SSE.md`](docs/MCP_SSE.md) |
 | Anything else | Direct REST API | [`docs/API.md`](docs/API.md) |
 
-The MCP bridge is published as [`@verygoodplugins/mcp-automem`](https://www.npmjs.com/package/@verygoodplugins/mcp-automem). It handles client-specific config (rules files, hooks, templates) and proxies to your AutoMem service — local or Railway.
+The local MCP server is published as [`@verygoodplugins/mcp-automem`](https://www.npmjs.com/package/@verygoodplugins/mcp-automem). It handles client-specific config (rules files, hooks, templates) and proxies to your AutoMem service — local or Railway.
 
 Direct API call:
 
@@ -229,7 +229,6 @@ AutoMem is pre-1.0 and honest about its rough edges. The active ones for recall 
 
 - **Tags are a hard gate, not a soft boost.** Tags filter *before* scoring, so a memory missing the queried tag won't surface even on a perfect semantic match. Within a tag scope, high-importance off-topic memories can still over-rank — mitigated by the opt-in `RECALL_RELEVANCE_GATE`, not yet on by default ([#130](https://github.com/verygoodplugins/automem/issues/130)).
 - **Temporal and preference updates.** Recall doesn't yet reliably prefer the newest version of a conflicting fact, or fully resolve multi-session preference updates. The `RECALL_RECENCY_BIAS=auto` re-rank helps temporal-intent queries but stays opt-in pending broader validation ([#158](https://github.com/verygoodplugins/automem/issues/158), [#159](https://github.com/verygoodplugins/automem/issues/159)).
-- **The MCP SSE bridge doesn't forward `state_mode`.** The HTTP recall API supports it; the SSE proxy doesn't pass it through yet ([#172](https://github.com/verygoodplugins/automem/issues/172)).
 - **Entity-node synthesis is experimental and off by default.** First-class `Entity` nodes (`IDENTITY_SYNTHESIS_ENABLED`) are gated off while people-entity word-pair noise is addressed ([#181](https://github.com/verygoodplugins/automem/issues/181)).
 
 ## Docs, community, and license
@@ -263,7 +262,7 @@ AutoMem is pre-1.0 and honest about its rough edges. The active ones for recall 
 - [GitHub issues](https://github.com/verygoodplugins/automem/issues) — bugs and feature requests
 
 **Sibling repos**
-- [`mcp-automem`](https://github.com/verygoodplugins/mcp-automem) — universal MCP bridge / install funnel
+- [`mcp-automem`](https://github.com/verygoodplugins/mcp-automem) — local MCP server / install funnel
 - [`automem-evals`](https://github.com/verygoodplugins/automem-evals) — exploratory recall-quality lab
 - [`automem-graph-viewer`](https://github.com/verygoodplugins/automem-graph-viewer) — standalone graph visualization
 

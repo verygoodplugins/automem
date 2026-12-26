@@ -300,3 +300,49 @@ def test_apply_decay_updates_scores(dummy_graph) -> None:
     assert stats["processed"] == 2
     assert len(graph.updated_scores) == 2
     assert stats["avg_relevance_after"] <= 1
+
+
+class RecordingVectorStore(FakeVectorStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.payloads: List[tuple[str, List[str], Dict[str, Any]]] = []
+
+    def set_payload(self, collection_name: str, points: List[str], payload: Dict[str, Any]) -> None:
+        self.payloads.append((collection_name, points, payload))
+
+
+@pytest.mark.parametrize("mode", ["decay", "full"])
+def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) -> None:
+    graph = dummy_graph
+    graph.decay_rows = [["a", "Early note", iso_days_ago(10), 0.5, iso_days_ago(10), 0.9]]
+    store = RecordingVectorStore()
+    consolidator = MemoryConsolidator(graph, vector_store=store)
+
+    preview = consolidator.consolidate(mode=mode, dry_run=True)
+
+    assert preview["success"] is True
+    assert graph.updated_scores == []
+    assert store.payloads == []
+
+    applied = consolidator.consolidate(mode="decay", dry_run=False)
+
+    # The preview reports the same numbers the real run then writes.
+    assert preview["steps"]["decay"] == applied["steps"]["decay"]
+    assert [memory_id for memory_id, _ in graph.updated_scores] == ["a"]
+    assert [points for _, points, _ in store.payloads] == [["a"]]
+
+
+def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) -> None:
+    consolidator = MemoryConsolidator(dummy_graph)
+
+    def fail(importance_threshold=None, dry_run=False):
+        raise RuntimeError("graph went away")
+
+    monkeypatch.setattr(consolidator, "_apply_decay", fail)
+
+    result = consolidator.consolidate(mode="decay", dry_run=False)
+
+    assert result["success"] is False
+    assert result["error"] == "graph went away"
+    started = datetime.fromisoformat(result["started_at"])
+    assert datetime.fromisoformat(result["completed_at"]) >= started

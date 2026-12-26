@@ -16,9 +16,32 @@ services:
       # Note: --dir is NOT set here because FalkorDB's run.sh always appends
       # --dir $FALKORDB_DATA_PATH after REDIS_ARGS, so any --dir in REDIS_ARGS
       # is silently overridden. We set FALKORDB_DATA_PATH=/data instead.
-      - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec}
+      #
+      # The image reads no password variable: redis-server only enforces one
+      # passed as --requirepass. It is added when FALKORDB_PASSWORD is set, also
+      # after a custom FALKORDB_REDIS_ARGS.
+      - REDIS_ARGS=${FALKORDB_REDIS_ARGS:---save 60 1 --appendonly yes --appendfsync everysec} ${FALKORDB_PASSWORD:+--requirepass ${FALKORDB_PASSWORD}}
       - FALKORDB_DATA_PATH=/data
+      # Read by the entrypoint check and the healthcheck below.
       - REDIS_PASSWORD=${FALKORDB_PASSWORD:-}
+    # run.sh expands REDIS_ARGS unquoted. Two things can change the password on
+    # the way to redis-server:
+    # - A space or tab splits it. Redis then refuses to start and prints the
+    #   pieces in its error. Stop first, without echoing the value.
+    # - A wildcard that matches a file is replaced by that path ("/b?n" turns
+    #   into "/bin"). Running run.sh with -f turns that expansion off.
+    # Other punctuation passes through intact.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        case "$$REDIS_PASSWORD" in
+          *[[:space:]]*)
+            echo "FALKORDB_PASSWORD cannot contain spaces, tabs or line breaks. FalkorDB was not started." >&2
+            exit 1
+            ;;
+        esac
+        exec /bin/sh -f /var/lib/falkordb/bin/run.sh
     healthcheck:
       test: [ "CMD-SHELL", "if [ -n \"$$REDIS_PASSWORD\" ]; then redis-cli -a \"$$REDIS_PASSWORD\" ping; else redis-cli ping; fi" ]
       interval: 10s
@@ -60,6 +83,7 @@ services:
       QDRANT_ENSURE_PAYLOAD_INDEXES: ${QDRANT_ENSURE_PAYLOAD_INDEXES:-true}
       AUTOMEM_API_TOKEN: ${AUTOMEM_API_TOKEN:-test-token}
       ADMIN_API_TOKEN: ${ADMIN_API_TOKEN:-test-admin-token}
+      AUTOMEM_MCP_URL: ${AUTOMEM_MCP_URL:-}
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
       VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-4}
       VOYAGE_INPUT_TYPES: ${VOYAGE_INPUT_TYPES:-query}

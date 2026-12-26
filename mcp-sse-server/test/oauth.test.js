@@ -1058,12 +1058,14 @@ test("every authorization response names the issuer", async () => {
 // ---------------------------------------------------------------------------
 
 const READ_TOOLS = ["check_database_health", "recall_memory"];
-const WRITE_CALLS = {
-  store_memory: { content: "should not be stored" },
-  update_memory: { memory_id: STORED_ID, content: "should not change" },
-  delete_memory: { memory_id: STORED_ID },
-  associate_memories: { memory1_id: STORED_ID, memory2_id: STORED_ID, type: "RELATES_TO", strength: 0.5 },
-};
+const WRITE_CALLS = [
+  ["store_memory", { content: "should not be stored" }],
+  ["store_memory", { memories: [{ content: "x" }] }],
+  ["update_memory", { memory_id: STORED_ID, content: "should not change" }],
+  ["delete_memory", { memory_id: STORED_ID }],
+  ["delete_memory", { tags: ["x"] }],
+  ["associate_memories", { memory1_id: STORED_ID, memory2_id: STORED_ID, type: "RELATES_TO", strength: 0.5 }],
+];
 
 const callTool = async (base, token, name, args) =>
   (await (await mcpPost(base, bearer(token), { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name, arguments: args } })).json()).result;
@@ -1093,11 +1095,20 @@ test("a read-only connection lists and can call only the tools that read", async
     assert.equal(logs.find((entry) => entry.msg === "oauth_grant_issued").access, "read");
 
     upstream.requests.length = 0;
-    for (const [name, args] of Object.entries(WRITE_CALLS)) {
+    for (const [name, args] of WRITE_CALLS) {
       const result = await callTool(base, tokens.access_token, name, args);
       assert.equal(result.isError, true, name);
       assert.match(result.content[0].text, /read-only/, name);
     }
+    assert.deepEqual(
+      logs.filter((entry) => entry.msg === "tool_refused_read_only").map((entry) => entry.tool),
+      WRITE_CALLS.map(([name]) => name),
+    );
+
+    // Too long for any connection: refused for its size before the grant is checked.
+    const oversized = await callTool(base, tokens.access_token, "store_memory", { content: "x".repeat(2001) });
+    assert.equal(oversized.isError, true);
+    assert.match(oversized.content[0].text, /exceeds hard limit/);
     assert.equal(upstream.requests.length, 0, "a refused write never reaches AutoMem");
 
     const recalled = await callTool(base, tokens.access_token, "recall_memory", { query: "anything" });

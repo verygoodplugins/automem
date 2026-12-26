@@ -134,6 +134,25 @@ def _compute_context_bonus(
     return bonus
 
 
+def active_score_weights() -> Dict[str, float]:
+    """Weights applied to ``score_components``, under the same keys.
+
+    ``temporal`` is left out because recall applies it after scoring.
+    """
+    return {
+        "vector": SEARCH_WEIGHT_VECTOR,
+        "keyword": SEARCH_WEIGHT_KEYWORD,
+        "metadata": SEARCH_WEIGHT_METADATA,
+        "relation": SEARCH_WEIGHT_RELATION,
+        "tag": SEARCH_WEIGHT_TAG,
+        "importance": SEARCH_WEIGHT_IMPORTANCE,
+        "confidence": SEARCH_WEIGHT_CONFIDENCE,
+        "recency": SEARCH_WEIGHT_RECENCY,
+        "exact": SEARCH_WEIGHT_EXACT,
+        "relevance": SEARCH_WEIGHT_RELEVANCE,
+    }
+
+
 def _compute_metadata_score(
     result: Dict[str, Any],
     query: str,
