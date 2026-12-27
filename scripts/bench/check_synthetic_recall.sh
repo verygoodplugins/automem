@@ -16,12 +16,20 @@ if ! git diff --quiet --no-renames "$BASE_SHA" HEAD -- automem app.py consolidat
     deep=1
 fi
 python=$(command -v python)
-for side in base candidate; do
-    (
-        if [[ "$side" == base ]]; then cd "$tmp/base"; fi
-        env -i HOME="$tmp/home" PATH="$PATH" CHECK_GRAPH="$deep" \
-            RECALL_METRICS="$tmp/$side.json" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
-            "$python" -B -m pytest -q -p no:cacheprovider tests/ci_recall_probe.py
-    )
-done
-"$python" scripts/bench/recall_summary.py "$tmp/base.json" "$tmp/candidate.json" "$deep"
+measure() {
+    local side="$1"
+    env -i HOME="$tmp/home" PATH="$PATH" CHECK_GRAPH="$deep" \
+        EMBEDDING_PROVIDER=placeholder VECTOR_SIZE=2 JIT_ENRICHMENT_ENABLED=false \
+        RECALL_METRICS="$tmp/$side.json" PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+        "$python" -B -c 'import dotenv, pytest, sys
+dotenv.load_dotenv = lambda *args, **kwargs: False
+sys.exit(pytest.main(sys.argv[1:]))' -q -p no:cacheprovider tests/ci_recall_probe.py
+}
+measure candidate
+if (cd "$tmp/base" && measure base) && [[ -s "$tmp/base.json" ]]; then
+    baseline="$tmp/base.json"
+else
+    echo "::warning::Baseline probe failed. Checking absolute candidate requirements."
+    baseline=-
+fi
+"$python" scripts/bench/recall_summary.py "$baseline" "$tmp/candidate.json" "$deep"

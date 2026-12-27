@@ -6,11 +6,26 @@ import os
 from pathlib import Path
 from statistics import mean
 from time import perf_counter_ns
+from types import SimpleNamespace
 
 from tests.test_api_endpoints import _store_memory, auth_headers, client, mock_state  # noqa: F401
 
 PAST = "2001-01-01T00:00:00+00:00"
 FUTURE = "2099-01-01T00:00:00+00:00"
+
+
+def exposed(rows, raw, key):
+    # Inline provenance can retain a bare ID, never the forbidden payload.
+    return (
+        any(row["id"] == key for row in rows)
+        or f"[{key}]".encode() in raw
+        or any(
+            memory.get("id") == key and set(memory) != {"id"}
+            for row in rows
+            for relation in row.get("relations", [])
+            for memory in [relation.get("memory") or {}]
+        )
+    )
 
 
 def test_recall_probe(client, mock_state, auth_headers):
@@ -34,7 +49,12 @@ def test_recall_probe(client, mock_state, auth_headers):
             timings.append((perf_counter_ns() - start) / 1e6)
             sizes.append(len(raw))
             assert response.status_code == 200
-            rows = response.get_json()["results"]
+            body = response.get_json()
+            rows = body["results"]
+            expanded = (
+                "expand_relations=true" not in query
+                or body.get("expansion", {}).get("expanded_count", 0) >= 1
+            )
             ids = [row["id"] for row in rows]
             hits = {
                 row["id"] for row in rows if f'[{row["id"]}]' in row["memory"].get("content", "")
@@ -48,9 +68,9 @@ def test_recall_probe(client, mock_state, auth_headers):
             observations.append(
                 {
                     "history": history,
-                    "complete": set(required) <= hits and set(linked) <= links,
-                    "stale": any(key in ids or f"[{key}]".encode() in raw for key in forbidden),
-                    "foreign": "foreign" in ids or b"[foreign]" in raw,
+                    "complete": expanded and set(required) <= hits and set(linked) <= links,
+                    "stale": any(exposed(rows, raw, key) for key in forbidden),
+                    "foreign": exposed(rows, raw, "foreign"),
                     "duplicate": len(ids) != len(set(ids)),
                 }
             )
@@ -86,8 +106,15 @@ def test_recall_probe(client, mock_state, auth_headers):
         scoped = "tags=orchard&limit=1&expand_respect_tags=true&relation_limit=5"
         probe(scoped, ["seed"], linked=["linked"], forbidden=["obsolete"])
         probe(scoped + "&state_mode=history", ["seed"], history=True, linked=["obsolete"])
+        # Only the seed is retrievable by the vector query. The neighbor must be ranked.
+        mock_state.qdrant.search = lambda *args, **kwargs: [
+            SimpleNamespace(id="seed", score=0.98, payload=dict(graph.memories["seed"]))
+        ]
         probe(
-            scoped + "&expand_relations=true", ["seed"], linked=["linked"], forbidden=["obsolete"]
+            "embedding=0.1,0.2&tags=orchard&limit=2&expand_respect_tags=true"
+            "&expand_relations=true&adaptive_floor=false",
+            ["seed", "linked"],
+            forbidden=["obsolete"],
         )
 
     current = [r for r in observations if not r["history"]]

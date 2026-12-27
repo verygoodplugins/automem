@@ -17,9 +17,9 @@ METRICS = {
 }
 
 
-def summarize(base: dict, candidate: dict, deep: bool) -> tuple[str, bool]:
+def summarize(base: dict | None, candidate: dict, deep: bool) -> tuple[str, bool]:
     count = 70 if deep else 30
-    for metrics in (base, candidate):
+    for metrics in (candidate,) if base is None else (base, candidate):
         if metrics["requests"] != count or not all(
             type(metrics[key]) in (int, float) and math.isfinite(metrics[key]) for key in METRICS
         ):
@@ -36,6 +36,9 @@ def summarize(base: dict, candidate: dict, deep: bool) -> tuple[str, bool]:
         "| --- | ---: | ---: | ---: |",
     ]
     for key, (title, unit, delta_unit) in METRICS.items():
+        if base is None:
+            lines.append(f"| {title} | unavailable | {candidate[key]:.2f}{unit} | — |")
+            continue
         before, after = base[key], candidate[key]
         lines.append(
             f"| {title} | {before:.2f}{unit} | {after:.2f}{unit} | "
@@ -50,7 +53,8 @@ def summarize(base: dict, candidate: dict, deep: bool) -> tuple[str, bool]:
 
 
 if __name__ == "__main__":
-    baseline, proposed = (json.loads(Path(arg).read_text()) for arg in sys.argv[1:3])
+    baseline = None if sys.argv[1] == "-" else json.loads(Path(sys.argv[1]).read_text())
+    proposed = json.loads(Path(sys.argv[2]).read_text())
     report, success = summarize(baseline, proposed, sys.argv[3] == "1")
     print(report)
     if os.getenv("GITHUB_STEP_SUMMARY"):

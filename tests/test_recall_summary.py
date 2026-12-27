@@ -24,3 +24,9 @@ def test_incomplete_or_invalid_observations_fail_closed():
         summarize(CLEAN, dict(CLEAN, requests=30), True)
     with pytest.raises(ValueError):
         summarize(CLEAN, dict(CLEAN, p95_ms=float("nan")), True)
+
+
+def test_unavailable_base_preserves_absolute_gate():
+    report, passed = summarize(None, CLEAN, True)
+    assert passed and "unavailable" in report
+    assert not summarize(None, dict(CLEAN, stale=1), True)[1]
