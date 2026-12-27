@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import os
 from typing import Any
+from urllib.parse import quote
 
 from flask import Blueprint, Response, redirect, request
+from jinja2.utils import htmlsafe_json_dumps
+
+# Characters that RFC 3986 allows unquoted in a path.
+_PATH_SAFE = "/:@!$&'()*+,;="
 
 
 def create_viewer_blueprint() -> Blueprint:
@@ -62,8 +67,12 @@ def create_viewer_blueprint() -> Blueprint:
         return f"{target}?{query}" if query else target
 
     def _build_bootstrap_html(base_url: str, path: str) -> str:
-        normalized_base = f"{base_url}/"
-        normalized_path = path.lstrip("/")
+        # Anyone can choose the path, and this route needs no token. The leading "./" keeps
+        # "javascript:..." or "http:/host" from replacing the viewer's address when the
+        # browser resolves it. The JSON dumps are safe inside a script block.
+        route = quote(path.lstrip("/"), safe=_PATH_SAFE)
+        base_literal = htmlsafe_json_dumps(f"{base_url}/")
+        route_literal = htmlsafe_json_dumps(f"./{route}" if route else "")
         # Keep template tiny and explicit; hash token remains client-side.
         return f"""<!doctype html>
 <html lang="en">
@@ -76,8 +85,8 @@ def create_viewer_blueprint() -> Blueprint:
     <p>Redirecting to Graph Viewer...</p>
     <script>
       (function () {{
-        const base = "{normalized_base}";
-        const relPath = "{normalized_path}";
+        const base = {base_literal};
+        const relPath = {route_literal};
         const target = new URL(relPath, base);
         const incoming = new URLSearchParams(window.location.search);
         incoming.forEach((value, key) => target.searchParams.set(key, value));

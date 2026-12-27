@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -265,6 +266,38 @@ def test_viewer_bootstrap_response(client, mock_state, monkeypatch):
     body = response.get_data(as_text=True)
     assert "viewer.example.com" in body
     assert "server" in body
+
+
+@pytest.mark.parametrize(
+    "path, expected_route",
+    [
+        ("", ""),
+        ("graph/abc", "./graph/abc"),
+        ("a%20b", "./a%20b"),
+        # Text that would end the string or the script block.
+        ("x%22;alert(1);%2F%2F", "./x%22;alert(1);//"),
+        ("%3C%2Fscript%3E%3Cb%3E", "./%3C/script%3E%3Cb%3E"),
+        # Text that a browser would read as another address without the leading "./".
+        ("javascript:alert(1)", "./javascript:alert(1)"),
+        ("http:%2Fevil.example", "./http:/evil.example"),
+        ("%5C%5Cevil.example", "./%5C%5Cevil.example"),
+    ],
+)
+def test_viewer_bootstrap_keeps_path_inside_viewer(
+    client, mock_state, monkeypatch, path, expected_route
+):
+    """The request path is only ever a path below GRAPH_VIEWER_URL, never script or another site."""
+    _ = mock_state
+    monkeypatch.setenv("GRAPH_VIEWER_URL", "https://viewer.example.com")
+
+    response = client.get(f"/viewer/{path}")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert body.count("</script>") == 1
+    literals = dict(re.findall(r"const (base|relPath) = (.*);", body))
+    assert json.loads(literals["base"]) == "https://viewer.example.com/"
+    assert json.loads(literals["relPath"]) == expected_route
 
 
 def test_viewer_asset_redirect(client, mock_state, monkeypatch):
