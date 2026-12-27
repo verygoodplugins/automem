@@ -49,9 +49,8 @@ class FakeGraph:
             for source, target, rel_type, props in self.edges:
                 if params["id"] not in (source, target):
                     continue
-                other = target if source == params["id"] else source
                 rel = SimpleNamespace(properties=dict(props))
-                rows.append([self.nodes[other], rel_type, rel, source, target])
+                rows.append([self.nodes[source], self.nodes[target], rel_type, rel])
             if "count(" in text:
                 return SimpleNamespace(result_set=[[len(rows)]])
             self.neighbor_query = text
@@ -232,7 +231,33 @@ def test_neighbors_keep_the_nearest_then_strongest_rows():
     _client(graph).get(f"/graph/neighbors/{CENTER}")
 
     order = graph.neighbor_query.split("ORDER BY")[1]
-    assert order.index("hops") < order.index("r.strength") < order.index("n.timestamp DESC")
+    assert order.index("hop") < order.index("r.strength") < order.index("newest DESC")
+
+
+def test_neighbors_read_each_relationship_once_and_rank_only_numbers():
+    graph = _hub(1)
+    _client(graph).get(f"/graph/neighbors/{CENTER}?depth=2")
+
+    # Grouping by the edge alone: with the neighbor in the key, the edge into a hub comes
+    # back once per leaf behind it and fills the limit.
+    assert "WITH r, min(i) as hop" in graph.neighbor_query
+    order = graph.neighbor_query.split("ORDER BY")[1]
+    for prop in ("strength", "score", "confidence", "similarity", "count"):
+        assert order.count(f"r.{prop}") == order.count(f"toFloatOrNull(r.{prop})") > 0
+
+
+def test_neighbors_leave_out_nodes_that_are_not_memories():
+    entity = _node("entity")
+    entity.labels = ["Entity"]
+    graph = FakeGraph(
+        [_node(CENTER), entity, _node("other")],
+        [(CENTER, "entity", "MENTIONS", {}), (CENTER, "other", "RELATES_TO", {})],
+    )
+
+    data = _client(graph).get(f"/graph/neighbors/{CENTER}").get_json()
+
+    assert [node["id"] for node in data["graph_neighbors"]] == ["other"]
+    assert len(data["edges"]) == 2
 
 
 def _strict_json(response) -> Any:

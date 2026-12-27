@@ -48,10 +48,22 @@ def _number(value: Any, default: float) -> float:
     return number if math.isfinite(number) else default
 
 
-# Sorts edges the way ``_edge_strength`` weighs them.
+def _cypher_weight(prop: str) -> str:
+    """``r.<prop>`` read the way ``_edge_strength`` reads it: null when it isn't a finite number."""
+    value = f"toFloatOrNull(r.{prop})"
+    return (
+        f"CASE WHEN {value} > 1.7e308 OR {value} < -1.7e308 THEN null "
+        f"WHEN {value} > 1 THEN 1.0 WHEN {value} >= 0 THEN {value} "
+        f"WHEN {value} < 0 THEN 0.0 ELSE null END"
+    )
+
+
+# Sorts edges the way ``_edge_strength`` weighs them, so LIMIT keeps the ones shown as strongest.
 _EDGE_STRENGTH_CYPHER = (
-    "coalesce(r.strength, r.score, r.confidence, r.similarity, "
-    "r.count * 1.0 / (r.count + 1), 0.5)"
+    "coalesce("
+    + ", ".join(_cypher_weight(prop) for prop in ("strength", "score", "confidence", "similarity"))
+    + ", CASE WHEN toFloatOrNull(r.count) > 0"
+    " THEN toFloatOrNull(r.count) / (toFloatOrNull(r.count) + 1) ELSE null END, 0.5)"
 )
 
 
@@ -283,12 +295,12 @@ def create_graph_blueprint(
             depth: How many hops to traverse (1-3, default 1)
             include_semantic: Include embedding-based neighbors (default true)
             semantic_limit: Max semantic neighbors (default 5)
-            limit: Max (neighbor, relationship) rows read from the graph
-                (default 100, max 500). Nearest hops come first, then the
-                strongest edges, then the newest memories.
+            limit: Max relationships read from the graph (default 100, max 500).
+                Nearest hops come first, so every edge kept still connects to the
+                center, then the strongest edges, then the newest memories.
 
-        ``meta.total`` counts all such rows and ``meta.truncated`` says whether
-        ``limit`` left some out.
+        ``meta.total`` counts all relationships in reach and ``meta.truncated``
+        says whether ``limit`` left some out.
         """
         query_start = time.perf_counter()
 
@@ -310,19 +322,20 @@ def create_graph_blueprint(
 
         center_node = serialize_node(center_result.result_set[0][0])
 
-        # Get graph neighbors up to depth
+        # Get the relationships up to depth, each once: the edge into a hub is part of
+        # every path through it, and those copies would use up the limit.
         neighbor_match = f"""
             MATCH path = (m:Memory {{id: $id}})-[*1..{depth}]-(n:Memory)
             WHERE n.id <> $id
-            UNWIND relationships(path) as r
+            UNWIND range(0, length(path) - 1) as i
         """
         neighbor_query = f"""
             {neighbor_match}
-            WITH n, r, min(length(path)) as hops
-            RETURN n, type(r) as rel_type, r,
-                startNode(r).id as source_id, endNode(r).id as target_id
-            ORDER BY hops, {_EDGE_STRENGTH_CYPHER} DESC, n.timestamp DESC,
-                n.id, source_id, target_id, rel_type
+            WITH relationships(path)[i] as r, i, nodes(path)[i + 1] as reached
+            WITH r, min(i) as hop, max(reached.timestamp) as newest
+            RETURN startNode(r), endNode(r), type(r), r
+            ORDER BY hop, {_EDGE_STRENGTH_CYPHER} DESC, newest DESC,
+                startNode(r).id, endNode(r).id, type(r)
             LIMIT $limit
         """
 
@@ -334,8 +347,7 @@ def create_graph_blueprint(
         if truncated:
             count_query = f"""
                 {neighbor_match}
-                WITH DISTINCT n, r
-                RETURN count(*) as total
+                RETURN count(DISTINCT relationships(path)[i]) as total
             """
             total = graph.query(count_query, {"id": memory_id}).result_set[0][0]
 
@@ -345,15 +357,20 @@ def create_graph_blueprint(
         seen_edges: Set[str] = set()
 
         for row in rows[:limit]:
-            node, rel_type, rel, source_id, target_id = row
-            node_data = serialize_node(node)
-            node_id = node_data.get("id")
+            source, target, rel_type, rel = row
+            source_data, target_data = serialize_node(source), serialize_node(target)
+            source_id, target_id = source_data.get("id"), target_data.get("id")
             rel_props = dict(rel.properties) if hasattr(rel, "properties") else {}
             rel_type, rel_props = normalize_relation_type(rel_type, rel_props)
 
-            if node_id and node_id not in seen_nodes:
-                seen_nodes.add(node_id)
-                graph_neighbors.append(_node_view(node_data))
+            for node, node_data in ((source, source_data), (target, target_data)):
+                # A path can pass through a node of another kind, which isn't a neighbor.
+                if "Memory" not in (getattr(node, "labels", None) or ["Memory"]):
+                    continue
+                node_id = node_data.get("id")
+                if node_id and node_id not in seen_nodes:
+                    seen_nodes.add(node_id)
+                    graph_neighbors.append(_node_view(node_data))
 
             edge_id = f"{source_id}-{rel_type}-{target_id}"
             if edge_id not in seen_edges:
