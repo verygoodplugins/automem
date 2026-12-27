@@ -48,6 +48,13 @@ def _number(value: Any, default: float) -> float:
     return number if math.isfinite(number) else default
 
 
+# Sorts edges the way ``_edge_strength`` weighs them.
+_EDGE_STRENGTH_CYPHER = (
+    "coalesce(r.strength, r.score, r.confidence, r.similarity, "
+    "r.count * 1.0 / (r.count + 1), 0.5)"
+)
+
+
 def _json_safe(value: Any) -> Any:
     """Replace NaN and infinities with None: browsers reject them in JSON."""
     if isinstance(value, float):
@@ -276,12 +283,19 @@ def create_graph_blueprint(
             depth: How many hops to traverse (1-3, default 1)
             include_semantic: Include embedding-based neighbors (default true)
             semantic_limit: Max semantic neighbors (default 5)
+            limit: Max (neighbor, relationship) rows read from the graph
+                (default 100, max 500). Nearest hops come first, then the
+                strongest edges, then the newest memories.
+
+        ``meta.total`` counts all such rows and ``meta.truncated`` says whether
+        ``limit`` left some out.
         """
         query_start = time.perf_counter()
 
         depth = _int_arg("depth", 1, minimum=1, maximum=3)
         include_semantic = request.args.get("include_semantic", "true").lower() == "true"
         semantic_limit = _int_arg("semantic_limit", 5, minimum=0, maximum=20)
+        limit = _int_arg("limit", 100, minimum=1, maximum=500)
 
         graph = get_memory_graph()
         if graph is None:
@@ -297,23 +311,40 @@ def create_graph_blueprint(
         center_node = serialize_node(center_result.result_set[0][0])
 
         # Get graph neighbors up to depth
-        neighbor_query = f"""
+        neighbor_match = f"""
             MATCH path = (m:Memory {{id: $id}})-[*1..{depth}]-(n:Memory)
             WHERE n.id <> $id
             UNWIND relationships(path) as r
-            WITH DISTINCT n, r, startNode(r) as src, endNode(r) as tgt
-            RETURN n, type(r) as rel_type, r, src.id as source_id, tgt.id as target_id
-            LIMIT 100
+        """
+        neighbor_query = f"""
+            {neighbor_match}
+            WITH n, r, min(length(path)) as hops
+            RETURN n, type(r) as rel_type, r,
+                startNode(r).id as source_id, endNode(r).id as target_id
+            ORDER BY hops, {_EDGE_STRENGTH_CYPHER} DESC, n.timestamp DESC,
+                n.id, source_id, target_id, rel_type
+            LIMIT $limit
         """
 
-        neighbor_result = graph.query(neighbor_query, {"id": memory_id})
+        # One row over the limit is enough to know that some were left out.
+        neighbor_result = graph.query(neighbor_query, {"id": memory_id, "limit": limit + 1})
+        rows = neighbor_result.result_set
+        truncated = len(rows) > limit
+        total = len(rows)
+        if truncated:
+            count_query = f"""
+                {neighbor_match}
+                WITH DISTINCT n, r
+                RETURN count(*) as total
+            """
+            total = graph.query(count_query, {"id": memory_id}).result_set[0][0]
 
         graph_neighbors: List[Dict[str, Any]] = []
         edges: List[Dict[str, Any]] = []
         seen_nodes: Set[str] = {memory_id}
         seen_edges: Set[str] = set()
 
-        for row in neighbor_result.result_set:
+        for row in rows[:limit]:
             node, rel_type, rel, source_id, target_id = row
             node_data = serialize_node(node)
             node_id = node_data.get("id")
@@ -373,6 +404,9 @@ def create_graph_blueprint(
                 "edges": edges,
                 "meta": {
                     "depth": depth,
+                    "limit": limit,
+                    "total": total,
+                    "truncated": truncated,
                     "query_time_ms": round(elapsed * 1000, 2),
                 },
             }
