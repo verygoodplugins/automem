@@ -8,9 +8,6 @@ flake8==7.1.1
 isort==5.13.2
 pre-commit==4.0.1
 
-# Benchmark evaluation (LoCoMo official metrics)
-nltk==3.10.4
-
 # Real-time monitoring CLI (automem_watch.py)
 rich>=13.0.0
 httpx>=0.27.0
