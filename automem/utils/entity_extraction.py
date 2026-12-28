@@ -131,7 +131,8 @@ def generate_summary(
     if not text:
         return fallback
 
-    sentences = re.split(r"(?<=[.!?])\s+", text)
+    # Chinese and Japanese sentences have no space after them.
+    sentences = re.split(r"(?<=[.!?])\s+|(?<=[。！？])(?![。！？”’」』）])", text)
     summary = sentences[0] if sentences else text
     summary = summary.strip()
 
@@ -139,8 +140,13 @@ def generate_summary(
         return fallback
 
     if len(summary) > max_length:
-        truncated = summary[:max_length].rsplit(" ", 1)[0]
-        summary = truncated.strip() if truncated else summary[:max_length].strip()
+        truncated = summary[:max_length]
+        # Cut at a word, but not when the last space is far back, as in text
+        # that is written without spaces.
+        last_space = truncated.rfind(" ")
+        if last_space >= max_length // 2:
+            truncated = truncated[:last_space]
+        summary = truncated.strip()
 
     if fallback and fallback.strip() == summary:
         return fallback
