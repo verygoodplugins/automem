@@ -139,6 +139,7 @@ RECALL_RELATION_LIMIT = int(os.getenv("RECALL_RELATION_LIMIT", "5"))
 RECALL_EXPANSION_LIMIT = int(os.getenv("RECALL_EXPANSION_LIMIT", "25"))
 RECALL_MIN_SCORE = float(os.getenv("RECALL_MIN_SCORE", "0.0"))
 RECALL_ADAPTIVE_FLOOR = os.getenv("RECALL_ADAPTIVE_FLOOR", "true").lower() in ("true", "1", "yes")
+RECALL_QUERY_WORKERS = max(1, min(3, int(os.getenv("RECALL_QUERY_WORKERS", "3"))))
 RECALL_METADATA_SEARCH_ENABLED = os.getenv(
     "RECALL_METADATA_SEARCH_ENABLED", "true"
 ).lower() not in {
