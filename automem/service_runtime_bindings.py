@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import Lock
 from typing import Any, Callable
 
 from automem.embedding.provider_init import (
@@ -56,13 +57,18 @@ def create_service_runtime(
             get_env_fn=get_env_fn,
         )
 
+    provider_init_lock = Lock()
+
     def init_embedding_provider() -> None:
-        _init_embedding_provider_runtime(
-            state=get_state_fn(),
-            logger=logger,
-            vector_size_config=vector_size_config_fn(),
-            embedding_model=embedding_model_fn(),
-        )
+        # A cold multi-query request can otherwise load several copies of a
+        # local embedding model. The initializer rechecks the cache under lock.
+        with provider_init_lock:
+            _init_embedding_provider_runtime(
+                state=get_state_fn(),
+                logger=logger,
+                vector_size_config=vector_size_config_fn(),
+                embedding_model=embedding_model_fn(),
+            )
 
     def init_falkordb() -> None:
         _init_falkordb_runtime(
