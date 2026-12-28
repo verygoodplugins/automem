@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextvars import copy_context
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -20,6 +23,7 @@ from automem.config import (
     RECALL_EXPANSION_LIMIT,
     RECALL_METADATA_SEARCH_ENABLED,
     RECALL_MIN_SCORE,
+    RECALL_QUERY_WORKERS,
     RECALL_RECENCY_BIAS,
     RECALL_RELATION_LIMIT,
     RECALL_VECTOR_FETCH_CAP,
@@ -1846,6 +1850,37 @@ def _expand_related_memories(
     return expanded_list
 
 
+# Share a bounded pool across requests. Threads start on the first multi-query call.
+_query_pool = ThreadPoolExecutor(max_workers=RECALL_QUERY_WORKERS, thread_name_prefix="recall")
+
+
+@dataclass
+class _QueryCandidates:
+    query: str
+    results: List[Dict[str, Any]]
+    profile: Optional[Dict[str, Any]]
+    vector_count: int
+    vector_ms: float
+    metadata_ms: float
+
+
+def _load_in_order(
+    queries: List[str], load: Callable[[str], _QueryCandidates]
+) -> Iterable[_QueryCandidates]:
+    """Bound queued work per request and finish all reads before unwinding Flask."""
+    for offset in range(0, len(queries), RECALL_QUERY_WORKERS):
+        batch = queries[offset : offset + RECALL_QUERY_WORKERS]
+        if len(batch) == 1:
+            yield load(batch[0])
+            continue
+
+        # Give each read its own context bindings. Workers only read request data.
+        futures = [_query_pool.submit(copy_context().run, load, query) for query in batch]
+        wait(futures)
+        for future in futures:
+            yield future.result()
+
+
 def handle_recall(
     get_memory_graph: Callable[[], Any],
     get_qdrant_client: Callable[[], Any],
@@ -2127,11 +2162,8 @@ def handle_recall(
         mid = str(result.get("id") or mem.get("id") or mem.get("memory_id") or "")
         return (primary, secondary, mid)
 
-    def _run_single_query(
-        query_str: str, per_query_limit: int
-    ) -> Tuple[List[Dict[str, Any]], bool, Optional[Dict[str, Any]], int]:
-        """Run recall for one query string; returns (results, context_injected, context_profile, vector_match_count)."""
-        local_seen: set[str] = set()
+    def _load_candidates(query_str: str) -> _QueryCandidates:
+        """Independent reads only. Keep state replacements and ranking on the request thread."""
         language_hint = _detect_language_hint(
             language_hint_param, context_label, query_str, active_path
         )
@@ -2146,7 +2178,8 @@ def handle_recall(
 
         local_results: List[Dict[str, Any]] = []
         vector_matches: List[Dict[str, Any]] = []
-        vector_seen: set[str] = set(local_seen)
+        vector_seen: set[str] = set()
+        vector_ms = metadata_ms = 0.0
 
         if qdrant_client is not None:
             # Over-fetch vector candidates so the richer final scoring
@@ -2165,6 +2198,7 @@ def handle_recall(
                     per_query_limit,
                     min(max(vector_fetch_limit, recall_max_limit), RECALL_VECTOR_FETCH_CAP),
                 )
+            started = time.perf_counter()
             vector_matches = vector_search(
                 qdrant_client,
                 graph,
@@ -2176,6 +2210,7 @@ def handle_recall(
                 tag_mode,
                 tag_match,
             )
+            vector_ms = (time.perf_counter() - started) * 1000
             if start_time or end_time or tag_filters or exclude_tags:
                 vector_matches = [
                     res
@@ -2188,8 +2223,7 @@ def handle_recall(
 
         remaining_slots = max(0, per_query_limit - len(local_results))
         if remaining_slots and graph is not None:
-            graph_seen = set(local_seen)
-            graph_seen.update(vector_seen)
+            graph_seen = set(vector_seen)
             graph_matches = graph_keyword_search(
                 graph,
                 query_str,
@@ -2215,6 +2249,7 @@ def handle_recall(
                 for memory_id in (_result_memory_id(result) for result in local_results)
                 if memory_id
             }
+            started = time.perf_counter()
             metadata_matches = metadata_keyword_search(
                 graph,
                 query_str,
@@ -2228,7 +2263,18 @@ def handle_recall(
                 exclude_tags=exclude_tags,
                 include_seen_ids=metadata_upgrade_ids,
             )
+            metadata_ms = (time.perf_counter() - started) * 1000
             local_results.extend(metadata_matches)
+
+        return _QueryCandidates(
+            query_str, local_results, context_profile, len(vector_matches), vector_ms, metadata_ms
+        )
+
+    def _rank_query(candidates: _QueryCandidates) -> Tuple[List[Dict[str, Any]], bool]:
+        query_str = candidates.query
+        local_results = candidates.results
+        context_profile = candidates.profile
+        local_seen: set[str] = set()
 
         if graph is not None and original_text_search is not None and query_str:
             # Run independently of the vector pool: the desired fact may occur
@@ -2379,7 +2425,7 @@ def handle_recall(
         for res in local_results:
             res["_query"] = query_str
 
-        return local_results, context_injected, context_profile, len(vector_matches)
+        return local_results, context_injected
 
     # Auto-decompose: extract entities from query and generate supplementary queries
     auto_decompose = _parse_bool_param(request.args.get("auto_decompose"), False)
@@ -2436,14 +2482,15 @@ def handle_recall(
     any_context_injected = False
     total_vector_matches = 0
 
-    for idx, q in enumerate(queries_to_run):
-        single_results, injected, context_profile, vector_count = _run_single_query(
-            q, per_query_limit
-        )
+    max_vector_ms = max_metadata_ms = 0.0
+    for candidates in _load_in_order(queries_to_run, _load_candidates):
+        single_results, injected = _rank_query(candidates)
         aggregated_results.extend(single_results)
-        total_vector_matches += vector_count
+        total_vector_matches += candidates.vector_count
+        max_vector_ms = max(max_vector_ms, candidates.vector_ms)
+        max_metadata_ms = max(max_metadata_ms, candidates.metadata_ms)
         if any_context_profile is None:
-            any_context_profile = context_profile
+            any_context_profile = candidates.profile
         any_context_injected = any_context_injected or injected
 
     deduped_results, dedup_removed = _dedupe_results(aggregated_results)
@@ -2859,6 +2906,9 @@ def handle_recall(
         extra={
             "results": len(deduped_results),
             "latency_ms": response["query_time_ms"],
+            "query_count": len(queries_to_run),
+            "max_vector_ms": round(max_vector_ms, 2),
+            "max_metadata_ms": round(max_metadata_ms, 2),
             "vector_enabled": qdrant_client is not None,
             "vector_matches": total_vector_matches,
             "has_time_filter": bool(start_time or end_time),
