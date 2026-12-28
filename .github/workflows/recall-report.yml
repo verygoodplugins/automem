@@ -1,0 +1,41 @@
+name: Report synthetic recall
+on:
+  workflow_run:
+    workflows: ["Synthetic recall"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      receipt:
+        description: "Operator-reviewed paired synthetic lab receipt (aggregate JSON only)"
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  report:
+    if: >-
+      github.repository == 'verygoodplugins/automem' &&
+      github.ref == 'refs/heads/develop' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/synthetic-recall.yml'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: write
+    steps:
+      # Trusted default-branch reporter only. Never check out a PR or use a PR artifact.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/bench
+      - name: Post the measured scope and verdict to the matching revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/bench/recall_report.py

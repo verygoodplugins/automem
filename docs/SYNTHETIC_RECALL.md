@@ -14,3 +14,45 @@ python -m pytest -q tests/test_recall_summary.py
 ```
 
 This is a deterministic contract test using in-memory stores. It does not measure embedding quality, MCP tokens or database latency. Official benchmark results remain in the benchmark experiment log. Larger synthetic experiments run separately on operator-approved revisions. PRs cannot enqueue work there.
+
+## PR reports
+
+After this workflow lands on `develop`, a separate [reporter](../.github/workflows/recall-report.yml)
+posts a synthetic verdict, measured deltas, source revisions and the run link on same-repository
+PRs to `develop`. The original comparison still runs read-only. The reporter runs trusted
+default-branch code on a new hosted runner. It reads only an aggregate check annotation
+from the corresponding job attempt. It never downloads PR artifacts or runs PR code.
+Treat numbers from PR code as diagnostics. Inspect changes to the probe before relying on them.
+
+A pass requires both revisions, a successful comparison and all absolute candidate checks.
+A missing baseline or ambiguous metrics cannot pass. A cancelled run, a changed head or base,
+a closed PR, a fork or a run without a unique PR association gets no comment. A rerun
+can add another dated comment. The original comparison job remains the PR check.
+Neither the report nor its status satisfies a judged benchmark requirement.
+
+## Operator-submitted results
+
+A maintainer can separately submit the same 70-request comparison from an approved,
+disposable lab. This is a manual transfer of numeric aggregates by a trusted operator.
+The operator is responsible for provenance. A receipt does not authenticate the machine.
+The existing CPU lab only allows its pinned jobs. This workflow grants no lab access
+and cannot turn an annual replay into a PR comparison.
+
+In an approved clean checkout of a reviewed two-parent merge, use the same test
+environment as the hosted probe. The receipt is written outside the repo. Compare both
+parent SHAs and inspect the aggregate values before submission. A measured regression
+returns a nonzero exit and can still produce a report. A failed setup cannot pass.
+
+```sh
+out=$(mktemp -d)
+BASE_SHA=$(git rev-parse HEAD^1) RECALL_PR=282 RECALL_RECEIPT="$out/metrics.json" \
+    bash scripts/bench/check_synthetic_recall.sh
+```
+
+From an authenticated operator workstation, after review, submit only the approved
+aggregate receipt. Keep GitHub credentials off the lab host.
+
+```sh
+gh workflow run recall-report.yml --repo verygoodplugins/automem --ref develop \
+    -f receipt="$(cat "$out/metrics.json")"
+```
