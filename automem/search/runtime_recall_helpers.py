@@ -913,31 +913,20 @@ def _original_text_search(
     return selected
 
 
-def _metadata_keyword_search(
+def _metadata_rows(
     graph: Any,
     query_text: str,
     limit: int,
-    seen_ids: set[str],
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
-    exclude_tags: Optional[List[str]] = None,
-    include_seen_ids: Optional[set[str]] = None,
-) -> List[Dict[str, Any]]:
+) -> List[Any]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
-    serialize_node = _serialize_node
-    fetch_relations = _fetch_relations
     logger = _logger
-    if (
-        prepare_tag_filters is None
-        or build_graph_tag_predicate is None
-        or serialize_node is None
-        or fetch_relations is None
-        or logger is None
-    ):
+    if prepare_tag_filters is None or build_graph_tag_predicate is None or logger is None:
         raise RuntimeError("recall helpers are not configured")
 
     normalized = query_text.strip().lower()
@@ -947,12 +936,6 @@ def _metadata_keyword_search(
     keywords = _metadata_prefilter_terms(normalized)
     if not keywords:
         return []
-    upgrade_seen_ids = {
-        str(memory_id).strip()
-        for memory_id in (include_seen_ids or set())
-        if str(memory_id).strip()
-    }
-
     try:
         base_where = ["m.metadata IS NOT NULL", "coalesce(m.archived, false) = false"]
         scan_limit = min(max(limit * 25, METADATA_SCAN_LIMIT_MIN), METADATA_SCAN_LIMIT_MAX)
@@ -992,8 +975,42 @@ def _metadata_keyword_search(
         logger.exception("Graph metadata keyword search failed")
         return []
 
+    return getattr(result, "result_set", []) or []
+
+
+def _metadata_keyword_search(
+    graph: Any,
+    query_text: str,
+    limit: int,
+    seen_ids: set[str],
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    tag_filters: Optional[List[str]] = None,
+    tag_mode: str = "any",
+    tag_match: str = "prefix",
+    exclude_tags: Optional[List[str]] = None,
+    include_seen_ids: Optional[set[str]] = None,
+    *,
+    prefetched_rows: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
+    serialize_node = _serialize_node
+    fetch_relations = _fetch_relations
+    if serialize_node is None or fetch_relations is None:
+        raise RuntimeError("recall helpers are not configured")
+
+    if prefetched_rows is None:
+        prefetched_rows = _metadata_rows(
+            graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
+        )
+
+    upgrade_seen_ids = {
+        str(memory_id).strip()
+        for memory_id in (include_seen_ids or set())
+        if str(memory_id).strip()
+    }
+
     candidates: List[Dict[str, Any]] = []
-    for row in getattr(result, "result_set", []) or []:
+    for row in prefetched_rows:
         node = row[0]
         data = serialize_node(node)
         memory_id = str(data.get("id")) if data.get("id") is not None else None
