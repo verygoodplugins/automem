@@ -326,6 +326,42 @@ support injection and no-judge caveats as the mini run. It is not the judged
 Voyage release baseline; a comparable judged release-gate evaluation remains
 outstanding.
 
+## PR #282 paired judged LoCoMo replay, 2026-12-28
+
+The proposed merge returned the same ordered dialog IDs as develop on
+**all 1,986 questions**. This compares search results before the scorer adds
+gold evidence. Both revisions retrieved at least one cited dialog in the
+first 25 results on 1,187 of 1,982 questions with citations.
+
+| Judge and scope | Develop | Proposed merge | Changed verdicts | Skips |
+| --- | ---: | ---: | ---: | ---: |
+| GPT-5.4 mini, mini | 270/304 | 270/304 | 0 | 0 |
+| GPT-5.4 mini, full | 1,697/1,986 | 1,697/1,986 | 0 | 0 |
+| GPT-4o, mini (historical control) | 271/304 | 271/304 | 0 | 0 |
+| GPT-4o, full (historical control) | 1,703/1,986 | 1,703/1,986 | 0 | 0 |
+
+The local run compared develop `52e066f` with merge tree `345520a` for
+PR head `f29f151`. Both used the same 5,882 public LoCoMo turns, dataset
+hash above, FastEmbed BGE 768d model, graph without edges and Qdrant
+collection. The recall clock was fixed and access writes disabled. The
+subsequent change to develop (`6f626ef`) only added synthetic reporting.
+
+The stock evaluator replayed both HTTP captures using verified dialog text
+and timestamps. The tag-only evidence lookup was cached per conversation
+after checking stable ordering (100-result cap). Multi-hop matching used
+`text-embedding-3-small`. These evidence-assisted regression scores are
+specific to this fixture. They do not measure standalone QA accuracy or
+establish parity with the published Voyage retrieval configuration.
+
+For the 444 judge-dependent questions, both arms produced identical judge
+inputs. Each model scored each unique prompt once and the replay shared its
+verdict across arms to remove sampling noise. The mini set is a subset.
+The pinned `gpt-5.4-mini-2026-03-17` and `gpt-4o-2024-08-06` judges agreed
+on 408/444 binary verdicts. Only the former passed 15 cases and only the
+latter passed 21. Their estimated full judge costs from token usage were
+$0.84 and $2.58 respectively, excluding embeddings. A higher pass rate
+alone does not establish judge quality. The existing judge pin is unchanged.
+
 ## Exploratory and Historical Benchmarks
 
 These results are useful validation signals, but they are not current headline
