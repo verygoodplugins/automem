@@ -417,6 +417,80 @@ Failure split from the result-analysis helper: 54 wrong answers had the answer
 session retrieved at recall@5; 11 wrong answers were retrieval misses. This is the basis for
 follow-up issues #158 and #159.
 
+## Deduplication candidate — paired LoCoMo-mini, 2026-11-10
+
+The native LoCoMo-mini harness was run on two fresh, isolated stores with the
+same 788 ingested records and matching content, metadata, and vector hashes.
+The baseline was `1a7ba1a6afe69835f62ad7f6013e33301d1ab83e`; candidate code
+was `0920146d13d77bf55bad7228bc12ca359cc227bc` (PR #282). Both used the same
+cached FastEmbed `BAAI/bge-base-en-v1.5` 768d model and Qdrant configuration.
+Memory UUIDs and ingestion timestamps differed across stores.
+
+| Arm | Scored correct | Questions skipped | Paired verdict changes |
+|-----|----------------|-------------------|------------------------|
+| Baseline | 197/235 (83.83%) | 69/304 | — |
+| Candidate | 197/235 (83.83%) | 69/304 | 0/235 |
+
+By category, both arms scored 27/43, 59/63, 4/13, 105/114, and 2/2
+(category 5 also skipped 69). The dataset SHA-256 was
+`79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`.
+This is the native harness's **unjudged, evidence-augmented diagnostic**: no
+answerer or judge was invoked, and 69 judge-dependent questions were skipped.
+When recall is nonempty, the harness performs a separate scoped tag-only
+search, filters by gold dialogue IDs, and combines that evidence with retrieved
+context. These verdicts can therefore
+mask retrieval misses. This is not a pure retrieval-accuracy or answer-quality
+score, a leaderboard result, or directly comparable to the Voyage/judged
+baselines above. No paid provider calls were made.
+
+The same unjudged method was repeated over all 10 conversations (1,986
+questions), using 5,882 matched content, tag, metadata, and vector records per
+arm with identical Qdrant index configuration and no memory relations. Generated
+IDs and ingestion timestamps differed. Both baseline and candidate scored
+1,206/1,542 (78.21%); all 1,542 scored question verdicts matched and the 444
+remaining judge-dependent questions were skipped. Category totals were
+123/282, 280/321, 30/96, 771/841, and 2/2 plus the 444 skips. API and driver
+logs contained no recorded errors. This full-corpus result has the same gold
+support injection and no-judge caveats as the mini run. It is not the judged
+Voyage release baseline; a comparable judged release-gate evaluation remains
+outstanding.
+
+## PR #282 paired judged LoCoMo replay, 2026-12-28
+
+The proposed merge returned the same ordered dialog IDs as develop on
+**all 1,986 questions**. This compares search results before the scorer adds
+gold evidence. Both revisions retrieved at least one cited dialog in the
+first 25 results on 1,187 of 1,982 questions with citations.
+
+| Judge and scope | Develop | Proposed merge | Changed verdicts | Skips |
+| --- | ---: | ---: | ---: | ---: |
+| GPT-5.4 mini, mini | 270/304 | 270/304 | 0 | 0 |
+| GPT-5.4 mini, full | 1,697/1,986 | 1,697/1,986 | 0 | 0 |
+| GPT-4o, mini (historical control) | 271/304 | 271/304 | 0 | 0 |
+| GPT-4o, full (historical control) | 1,703/1,986 | 1,703/1,986 | 0 | 0 |
+
+The local run compared develop `52e066f` with merge tree `345520a` for
+PR head `f29f151`. Both used the same 5,882 public LoCoMo turns, dataset
+hash above, FastEmbed BGE 768d model, graph without edges and Qdrant
+collection. The recall clock was fixed and access writes disabled. The
+subsequent change to develop (`6f626ef`) only added synthetic reporting.
+
+The stock evaluator replayed both HTTP captures using verified dialog text
+and timestamps. The tag-only evidence lookup was cached per conversation
+after checking stable ordering (100-result cap). Multi-hop matching used
+`text-embedding-3-small`. These evidence-assisted regression scores are
+specific to this fixture. They do not measure standalone QA accuracy or
+establish parity with the published Voyage retrieval configuration.
+
+For the 444 judge-dependent questions, both arms produced identical judge
+inputs. Each model scored each unique prompt once and the replay shared its
+verdict across arms to remove sampling noise. The mini set is a subset.
+The pinned `gpt-5.4-mini-2026-03-17` and `gpt-4o-2024-08-06` judges agreed
+on 408/444 binary verdicts. Only the former passed 15 cases and only the
+latter passed 21. Their estimated full judge costs from token usage were
+$0.84 and $2.58 respectively, excluding embeddings. A higher pass rate
+alone does not establish judge quality. The existing judge pin is unchanged.
+
 ## Exploratory and Historical Benchmarks
 
 These results are useful validation signals, but they are not current headline
