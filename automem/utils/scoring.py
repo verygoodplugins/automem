@@ -48,7 +48,7 @@ def _collect_metadata_terms(metadata: Dict[str, Any]) -> Set[str]:
             if len(trimmed) <= 256:
                 lower = trimmed.lower()
                 terms.add(lower)
-                for token in re.findall(r"[a-z0-9_\-]+", lower):
+                for token in re.findall(r"[\w\-]+", lower):
                     terms.add(token)
         elif isinstance(item, (list, tuple, set)):
             for sub in item:
@@ -209,7 +209,12 @@ def _compute_metadata_score(
     elif tokens:
         content_lower = str(memory.get("content") or "").lower()
         if content_lower:
-            content_tokens = set(re.findall(r"\b[a-z0-9]+\b", content_lower))
+            content_tokens = set(re.findall(r"\b[^\W_]+\b", content_lower))
+            # Query tokens keep "-" and "_" (see _extract_keywords), so
+            # "rate-limit" and "user_id" need the whole word here as well.
+            content_tokens.update(
+                word.strip("-_") for word in re.findall(r"[\w\-]+", content_lower)
+            )
             if content_tokens:
                 content_hits = sum(1 for token in tokens if token in content_tokens)
                 keyword_component = content_hits / len(tokens)
