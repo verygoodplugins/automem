@@ -15,6 +15,7 @@ Environment:
     EMBEDDING_MODEL:    OpenAI model (default: text-embedding-3-small)
     VECTOR_SIZE:        Embedding dimension (default: 1024)
 """
+
 from __future__ import annotations
 
 import argparse

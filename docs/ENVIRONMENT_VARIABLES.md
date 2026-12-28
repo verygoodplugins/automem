@@ -20,7 +20,7 @@ nano .env
 |----------|-------------|---------|---------|
 | `FALKORDB_HOST` | FalkorDB hostname | `localhost` | `falkordb.railway.internal` |
 | `FALKORDB_PORT` | FalkorDB port | `6379` | `6379` |
-| `FALKORDB_PASSWORD` | FalkorDB password (optional) | - | `your-secure-password` |
+| `FALKORDB_PASSWORD` | FalkorDB password (optional). With Docker Compose, setting it also makes the bundled FalkorDB require it. It can't contain spaces. | - | `yourSecurePassword123` |
 | `FALKORDB_GRAPH` | Graph database name | `memories` | `memories` |
 
 ### Local Docker Compose host ports
@@ -76,6 +76,7 @@ AutoMem supports five embedding backends with automatic fallback.
 | `EMBEDDING_PROVIDER` | Embedding backend selection | `auto` | `auto`, `voyage`, `openai`, `local`, `ollama`, `placeholder` |
 | `VOYAGE_API_KEY` | Voyage API key (for Voyage provider) | - | `pa-...` |
 | `VOYAGE_MODEL` | Voyage embedding model | `voyage-4` | `voyage-4`, `voyage-4-large`, `voyage-4-lite` |
+| `VOYAGE_INPUT_TYPES` | Voyage `input_type` roles. `query` (default) sends `input_type=query` on recall only and works on existing stores with no re-embed. `off` sends no `input_type`. `both` also embeds stored memories as `document`; switching an existing store to or from `both` requires a full re-embed (`scripts/reembed_embeddings.py`) | `query` | `query`, `off`, `both` |
 | `OPENAI_API_KEY` | API key (OpenAI or compatible provider) | - | `sk-proj-...` |
 | `OPENAI_BASE_URL` | Custom base URL for OpenAI-compatible APIs (embeddings and classification/enrichment LLM calls) | - | `https://openrouter.ai/api/v1` |
 | `OLLAMA_BASE_URL` | Ollama API base URL | `http://localhost:11434` | `http://localhost:11434` |
@@ -133,6 +134,7 @@ Set `OLLAMA_BASE_URL` when the Ollama server is not at `http://localhost:11434`.
 **Voyage Details:**
 - Requires `VOYAGE_API_KEY`
 - Optional model override via `VOYAGE_MODEL` (default `voyage-4`)
+- Recall queries are embedded with `input_type=query` by default (`VOYAGE_INPUT_TYPES=query`); stored memories stay untyped, so existing stores need no re-embed. Set `VOYAGE_INPUT_TYPES=off` to restore untyped queries
 - Voyage 4 family supports output dimensions `256`, `512`, `1024`, or `2048`
 - Set `VECTOR_SIZE` to one of the supported Voyage dimensions
 - Voyage's free tier covers typical AutoMem usage. See the maintained [Voyage pricing page](https://docs.voyageai.com/docs/pricing) for current limits and rates.
@@ -219,7 +221,7 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 |----------|-------------|---------|----------|
 | `PORT` | Flask server port | `8001` | ✅ **Yes** (Railway) |
 
-**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. Without it, Flask defaults to port 5000, causing service connection failures. This is **required** for Railway deployments, even though it has a default in local development.
+**⚠️ Railway Deployment**: `PORT` **must** be explicitly set to `8001` in Railway. The server falls back to `8001` only when `PORT` is unset, and Railway injects its own `PORT` when you don't set one. The server then listens on that port while other services still call `8001`, so their connections fail.
 
 ### Viewer Compatibility
 
@@ -236,6 +238,18 @@ When running Qdrant as a Railway service (instead of Qdrant Cloud), set `QDRANT_
 - In production, set `VIEWER_ALLOWED_ORIGINS` explicitly to the standalone viewer domain instead of relying on the unset `*` default.
 - The standalone viewer Railway service normally needs no variables; do not set dev-only `VITE_API_TARGET`, unsupported `VITE_BASE`, or obsolete `VITE_ENABLE_HAND_CONTROLS`.
 - Local Docker graph inspection uses FalkorDB's built-in browser at `http://localhost:3000` (not `/viewer`).
+
+### MCP Bridge Address
+
+| Variable | Description | Default | Example |
+|----------|-------------|---------|---------|
+| `AUTOMEM_MCP_URL` | Full public URL of the MCP bridge, reported as `mcp_url` by `GET /health` | - (unset) | `https://your-mcp-bridge.up.railway.app/mcp` |
+
+**Behavior**:
+- Set it on the AutoMem API service, not on the bridge. The bridge's own `MCP_PUBLIC_URL` is a different setting: an origin without `/mcp`.
+- `/health` needs no authentication, so anyone who can reach the API can read this address. It is unset by default, and `/health` then has no `mcp_url` field.
+- The value must use `https`, name a plain host (letters, digits, dots and hyphens, with an optional port) and end in `/mcp`, with no credentials, query or fragment. A trailing slash is removed and the host is reported in lower case. Any other value, including an unfilled placeholder such as `https://<your-mcp-domain>/mcp`, is left out of the response.
+- Clients treat the address as a hint. It does not turn the bridge on or change how the bridge authenticates.
 
 ### Scripts Only
 
@@ -545,7 +559,7 @@ FALKORDB_HOST = (
 **Check**:
 1. `FALKORDB_HOST` is correct (Railway: use `${{FalkorDB.RAILWAY_PRIVATE_DOMAIN}}`)
 2. `FALKORDB_PORT` matches service port
-3. `FALKORDB_PASSWORD` matches FalkorDB's `REDIS_PASSWORD`
+3. `FALKORDB_PASSWORD` matches the password FalkorDB requires (`--requirepass` in its `REDIS_ARGS`)
 4. FalkorDB service is running and healthy
 
 ### "Qdrant is not available"

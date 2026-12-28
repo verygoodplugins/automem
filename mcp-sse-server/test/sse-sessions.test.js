@@ -38,22 +38,34 @@ async function withSseSession(t, run) {
   let response;
   try {
     const endpoint = await new Promise((resolve, reject) => {
-      request = http.get(`http://127.0.0.1:${port}/mcp/sse`, (res) => {
-        response = res;
-        assert.equal(res.statusCode, 200);
-        let buffer = '';
-        res.on('data', (chunk) => {
-          buffer += chunk;
-          const match = buffer.match(/event: endpoint\ndata: ([^\n]+)\n\n/);
-          if (match) resolve(match[1]);
-        });
-        res.on('error', reject);
-      });
+      request = http.get(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/mcp/sse',
+          headers: { Authorization: 'Bearer sse-test-token', Accept: 'text/event-stream' },
+        },
+        (res) => {
+          response = res;
+          assert.equal(res.statusCode, 200);
+          let buffer = '';
+          res.on('data', (chunk) => {
+            buffer += chunk;
+            const match = buffer.match(/event: endpoint\ndata: ([^\n]+)\n\n/);
+            if (match) resolve(match[1]);
+          });
+          res.on('error', reject);
+        },
+      );
       request.on('error', reject);
     });
     const post = () => new Promise((resolve, reject) => {
       const req = http.request(`http://127.0.0.1:${port}${endpoint}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer sse-test-token',
+        },
       }, (res) => {
         res.resume();
         res.on('end', () => resolve(res.statusCode));

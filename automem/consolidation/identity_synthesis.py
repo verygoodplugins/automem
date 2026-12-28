@@ -374,15 +374,13 @@ def run_identity_consolidation(
         result["errors"].append(f"dedup: {exc}")
 
     # Step 2: Synthesize identities (only for new or changed entities)
-    ent_result = graph.query(
-        """
+    ent_result = graph.query("""
         MATCH (e:Entity)
         WHERE e.merged_into IS NULL
         OPTIONAL MATCH (e)-[ref:REFERENCED_IN]->()
         WITH e, count(ref) as ref_count
         RETURN e.id, e.identity_source_count, e.identity, ref_count
-        """
-    )
+        """)
     for row in getattr(ent_result, "result_set", []) or []:
         entity_id = row[0]
         stored_source_count = int(row[1] or 0)

@@ -396,6 +396,10 @@ class FakeGraph:
                     "t_invalid": params.get("t_invalid", memory.get("t_invalid")),
                 }
             )
+            # A content PATCH also resets the enrichment-derived graph fields.
+            for key in ("summary", "enriched", "enriched_at", "processed"):
+                if key in params:
+                    memory[key] = params[key]
             return FakeResult([[FakeNode(memory)]])
 
         # Memory retrieval by id
@@ -689,7 +693,8 @@ class FakeGraph:
             return FakeResult(rows[: int(params.get("limit") or len(rows) or 1)])
 
         if (
-            "UNWIND $ids AS source_id" in query
+            "MATCH (m:Memory)-[r]->(related:Memory)" in query
+            and "m.id IN $ids" in query
             and "RETURN source_id" in query
             and "related" in query
         ):

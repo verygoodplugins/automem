@@ -1,10 +1,58 @@
 from __future__ import annotations
 
+import ipaddress
+import os
+import re
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify
 
 from automem.sync.accounting import count_falkor_memories, count_qdrant_points
+
+_MCP_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_MCP_HOST = re.compile(rf"{_MCP_LABEL}(?:\.{_MCP_LABEL})*")
+_MCP_NUMERIC_LABEL = re.compile(r"[0-9]+|0x[0-9a-f]*")
+_MCP_PATH = re.compile(r"(?:/[A-Za-z0-9._~-]+)*/mcp")
+
+
+def configured_mcp_url() -> Optional[str]:
+    """Return the MCP bridge address from `AUTOMEM_MCP_URL`, or None if unusable.
+
+    `/health` is public, so only a plain `https` address ending in `/mcp` is
+    returned. Anything that could carry a credential is dropped, not echoed.
+    """
+    value = (os.environ.get("AUTOMEM_MCP_URL") or "").strip()
+    # urlsplit drops tabs and newlines, and hides an empty query or fragment.
+    if any(char in "?#\\" or char.isspace() or not char.isprintable() for char in value):
+        return None
+    try:
+        parts = urlsplit(value)
+        parts.port  # Raises ValueError when the port is not a valid number.
+    except ValueError:
+        return None
+
+    path = parts.path.removesuffix("/")
+    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+        return None
+    # A plain host name and plain path segments only, so an unfilled placeholder
+    # such as `<your-mcp-domain>` or an encoded credential is never published.
+    host = parts.hostname
+    if "[" in parts.netloc or not _MCP_HOST.fullmatch(host) or not _MCP_PATH.fullmatch(path):
+        return None
+    # A URL parser reads a host whose last label is a number, decimal or
+    # hexadecimal, as an IPv4 address.
+    if _MCP_NUMERIC_LABEL.fullmatch(host.rsplit(".", 1)[-1]):
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return None
+    if parts.netloc.endswith(":") or parts.port == 0:  # An empty port parses as None.
+        return None
+    if not path.endswith("/mcp"):
+        return None
+    port = f":{parts.port}" if parts.port is not None else ""
+    return f"https://{host}{port}{path}"
 
 
 def create_health_blueprint(
@@ -56,6 +104,19 @@ def create_health_blueprint(
             except Exception:
                 pass
 
+        # Index creation may be asynchronous or fail after connection. Query its
+        # live state so the diagnostic cannot remain stuck at startup status.
+        original_text_index = getattr(state, "original_text_index_status", "unknown")
+        if graph_available and original_text_index != "unknown":
+            try:
+                from automem.stores.original_text_index import original_text_index_status
+
+                original_text_index = original_text_index_status(get_memory_graph())
+                state.original_text_index_status = original_text_index
+            except Exception:
+                original_text_index = "unavailable"
+                state.original_text_index_status = original_text_index
+
         # Determine sync status
         sync_status = "unknown"
         if memory_count is not None and vector_count is not None:
@@ -70,7 +131,7 @@ def create_health_blueprint(
         # Overall status considers sync
         if not graph_available or not qdrant_available:
             status = "degraded"
-        elif sync_status == "drift_detected":
+        elif sync_status == "drift_detected" or original_text_index in {"unavailable", "failed"}:
             status = "degraded"
         else:
             status = "healthy"
@@ -91,6 +152,7 @@ def create_health_blueprint(
             "memory_count": memory_count,
             "vector_count": vector_count,
             "sync_status": sync_status,
+            "original_text_index": original_text_index,
             "vector_dimensions": {
                 "configured": VECTOR_SIZE,
                 "effective": effective_dim,
@@ -114,6 +176,9 @@ def create_health_blueprint(
             "timestamp": utc_now(),
             "graph": graph_name,
         }
+        mcp_url = configured_mcp_url()
+        if mcp_url:
+            health_data["mcp_url"] = mcp_url
         return jsonify(health_data)
 
     return bp

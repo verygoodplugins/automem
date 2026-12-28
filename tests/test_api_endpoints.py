@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -267,6 +268,38 @@ def test_viewer_bootstrap_response(client, mock_state, monkeypatch):
     assert "server" in body
 
 
+@pytest.mark.parametrize(
+    "path, expected_route",
+    [
+        ("", ""),
+        ("graph/abc", "./graph/abc"),
+        ("a%20b", "./a%20b"),
+        # Text that would end the string or the script block.
+        ("x%22;alert(1);%2F%2F", "./x%22;alert(1);//"),
+        ("%3C%2Fscript%3E%3Cb%3E", "./%3C/script%3E%3Cb%3E"),
+        # Text that a browser would read as another address without the leading "./".
+        ("javascript:alert(1)", "./javascript:alert(1)"),
+        ("http:%2Fevil.example", "./http:/evil.example"),
+        ("%5C%5Cevil.example", "./%5C%5Cevil.example"),
+    ],
+)
+def test_viewer_bootstrap_keeps_path_inside_viewer(
+    client, mock_state, monkeypatch, path, expected_route
+):
+    """The request path is only ever a path below GRAPH_VIEWER_URL, never script or another site."""
+    _ = mock_state
+    monkeypatch.setenv("GRAPH_VIEWER_URL", "https://viewer.example.com")
+
+    response = client.get(f"/viewer/{path}")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert body.count("</script>") == 1
+    literals = dict(re.findall(r"const (base|relPath) = (.*);", body))
+    assert json.loads(literals["base"]) == "https://viewer.example.com/"
+    assert json.loads(literals["relPath"]) == expected_route
+
+
 def test_viewer_asset_redirect(client, mock_state, monkeypatch):
     """Test static asset compatibility route redirects to standalone visualizer."""
     _ = mock_state
@@ -336,6 +369,80 @@ def test_health_endpoint_falkordb_down(client, mock_state):
     assert data["status"] == "degraded"
     assert data["falkordb"] == "disconnected"
     assert data["qdrant"] == "connected"
+
+
+@pytest.mark.parametrize(
+    "value, reported",
+    [
+        ("https://Bridge.Example.com:8443/mcp", "https://bridge.example.com:8443/mcp"),
+        ("https://bridge.example.com/AutoMem-1/mcp", "https://bridge.example.com/AutoMem-1/mcp"),
+        ("https://203.0.113.7/mcp", "https://203.0.113.7/mcp"),
+    ],
+)
+def test_health_keeps_a_port_and_a_path_prefix(client, mock_state, monkeypatch, value, reported):
+    """A port and a plain path prefix are kept; the host is reported in lower case."""
+    monkeypatch.setenv("AUTOMEM_MCP_URL", value)
+    assert client.get("/health").get_json()["mcp_url"] == reported
+
+
+def test_health_reports_configured_mcp_url(client, mock_state, monkeypatch):
+    """The bridge address is trimmed and reported in its canonical form."""
+    monkeypatch.setenv("AUTOMEM_MCP_URL", " https://bridge.example.com/mcp/ ")
+    assert client.get("/health").get_json()["mcp_url"] == "https://bridge.example.com/mcp"
+
+
+BRIDGE_HOST = "bridge.example.com"
+UNUSABLE_MCP_URLS = [
+    None,
+    "",
+    f"http://{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}",
+    f"https://{BRIDGE_HOST}/mcp/sse",
+    f"https://u:p@{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}/mcp?x=1",
+    f"https://{BRIDGE_HOST}/mcp#x",
+    "https:///mcp",
+    "https://[bad/mcp",
+    # An empty port, userinfo, query or fragment, and a port that is not one.
+    f"https://{BRIDGE_HOST}:notaport/mcp",
+    f"https://{BRIDGE_HOST}:/mcp",
+    f"https://@{BRIDGE_HOST}/mcp",
+    f"https://{BRIDGE_HOST}/mcp?",
+    f"https://{BRIDGE_HOST}/mcp#",
+    # urlsplit drops tabs and newlines and accepts spaces inside a host.
+    f"https://{BRIDGE_HOST}/a\nb/mcp",
+    "https://bridge example.com/mcp",
+    # A placeholder nobody filled in, and hosts or paths that are not plain names.
+    "https://<your-mcp-domain>/mcp",
+    "https://${{mcp-automem.RAILWAY_PUBLIC_DOMAIN}}/mcp",
+    'https://b"><script>/mcp',
+    "https://-/mcp",
+    "https://u%3Ap%40bridge.example.com/mcp",
+    f"https://{BRIDGE_HOST}/x;api_key=abc/mcp",
+    f"https://{BRIDGE_HOST}/%2e%2e/mcp",
+    # Hosts a URL parser refuses: brackets, a bad IPv4 literal, empty or odd labels.
+    "https://[v1.bridge.example]/mcp",
+    "https://[::1]/mcp",
+    "https://999.999.999.999/mcp",
+    "https://bridge..example.com/mcp",
+    "https://bridge.-example.com/mcp",
+    "https://bridge.example.com./mcp",
+    "https://bridge.example.0x1/mcp",
+    "https://0x7f.0.0.1/mcp",
+    f"https://{BRIDGE_HOST}:0/mcp",
+]
+
+
+@pytest.mark.parametrize("value", UNUSABLE_MCP_URLS)
+def test_health_omits_unusable_mcp_url(client, mock_state, monkeypatch, value):
+    """An unset or malformed bridge address is left out, never echoed."""
+    if value is None:
+        monkeypatch.delenv("AUTOMEM_MCP_URL", raising=False)
+    else:
+        monkeypatch.setenv("AUTOMEM_MCP_URL", value)
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert "mcp_url" not in response.get_json()
 
 
 def test_health_endpoint_ignores_metapattern_artifacts_in_sync_counts(client, mock_state):
@@ -1802,6 +1909,144 @@ def test_inline_relation_state_keeps_provenance_without_unverified_payload(unava
     assert results[0]["relations"] == [
         {"type": "INVALIDATED_BY", "from": "original", "strength": 0.9},
         {"type": "RELATES_TO", "memory": {"id": "missing"}},
+    ]
+
+
+@pytest.mark.parametrize("mode", ["current", "history"])
+@pytest.mark.parametrize("expand", ["false", "true"])
+def test_recall_respect_tags_redacts_foreign_inline_payloads(
+    client, mock_state, auth_headers, mode, expand
+):
+    graph = mock_state.memory_graph
+    graph.memories.clear()
+    graph.relationships.clear()
+    _store_memory(mock_state, "seed", "Scoped seed", ["scope", "required"], 0.99)
+    # The requested tags occur after the five-tag inline summary cutoff.
+    _store_memory(
+        mock_state, "allowed", "Allowed inline", ["a", "b", "c", "d", "e", "scope", "required"], 0.2
+    )
+    _store_memory(mock_state, "foreign", "Foreign secret", ["foreign", "required"], 0.1)
+    _store_memory(
+        mock_state, "excluded", "Excluded secret", ["scope", "required", "private/team"], 0.1
+    )
+    _store_memory(
+        mock_state,
+        "expired",
+        "Old scoped fact",
+        ["scope", "required"],
+        0.1,
+        t_invalid=(datetime.now(timezone.utc) - timedelta(days=1)).isoformat(),
+    )
+    for target in ("allowed", "foreign", "excluded", "expired"):
+        graph.relationships.append(
+            {"id1": "seed", "id2": target, "type": "RELATES_TO", "strength": 0.8}
+        )
+
+    response = client.get(
+        f"/recall?tags=scope&tags=required&tag_mode=all&tag_match=exact&exclude_tags=private"
+        f"&expand_respect_tags=true&expand_relations={expand}&state_mode={mode}&limit=1&relation_limit=5",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    seed = next(result for result in response.get_json()["results"] if result["id"] == "seed")
+    relations = {rel["memory"]["id"]: rel for rel in seed["relations"]}
+    assert relations["allowed"]["memory"]["content"] == "Allowed inline"
+    assert relations["foreign"]["memory"] == {"id": "foreign"}
+    assert relations["excluded"]["memory"] == {"id": "excluded"}
+    assert relations["foreign"]["type"] == "RELATES_TO"
+    assert relations["foreign"]["strength"] == 0.8
+    if mode == "history":
+        assert relations["expired"]["memory"]["content"] == "Old scoped fact"
+    else:
+        assert relations["expired"]["memory"] == {"id": "expired"}
+
+
+@pytest.mark.parametrize("match, expected", [("exact", False), ("prefix", True)])
+def test_recall_inline_scope_uses_requested_tag_matching(
+    client, mock_state, auth_headers, match, expected
+):
+    graph = mock_state.memory_graph
+    graph.memories.clear()
+    graph.relationships.clear()
+    _store_memory(mock_state, "seed", "Scoped seed", ["scope"], 0.9)
+    _store_memory(mock_state, "child", "Child inline", ["scope/child"], 0.2)
+    graph.relationships.append(
+        {"id1": "seed", "id2": "child", "type": "RELATES_TO", "strength": 0.7}
+    )
+    response = client.get(
+        f"/recall?tags=scope&tag_match={match}&expand_respect_tags=true&limit=1&state_mode=history",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    result = next(result for result in response.get_json()["results"] if result["id"] == "seed")
+    payload = result["relations"][0]["memory"]
+    assert (payload.get("content") == "Child inline") is expected
+
+
+@pytest.mark.parametrize("tag_mode, expected", [("any", True), ("all", False)])
+def test_recall_inline_scope_honors_tag_mode(client, mock_state, auth_headers, tag_mode, expected):
+    graph = mock_state.memory_graph
+    graph.memories.clear()
+    graph.relationships.clear()
+    _store_memory(mock_state, "seed", "Scoped seed", ["scope", "required"], 0.9)
+    _store_memory(mock_state, "partial", "Partial scope", ["scope"], 0.2)
+    graph.relationships.append(
+        {"id1": "seed", "id2": "partial", "type": "RELATES_TO", "strength": 0.7}
+    )
+    response = client.get(
+        f"/recall?tags=scope&tags=required&tag_mode={tag_mode}&tag_match=exact"
+        "&expand_respect_tags=true&limit=1&state_mode=history",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    result = next(result for result in response.get_json()["results"] if result["id"] == "seed")
+    assert (result["relations"][0]["memory"].get("content") == "Partial scope") is expected
+
+
+def test_recall_inline_scope_is_opt_in_for_history(client, mock_state, auth_headers):
+    graph = mock_state.memory_graph
+    graph.memories.clear()
+    graph.relationships.clear()
+    _store_memory(mock_state, "seed", "Scoped seed", ["scope"], 0.9)
+    _store_memory(mock_state, "foreign", "Visible with default settings", ["other"], 0.2)
+    graph.relationships.append(
+        {"id1": "seed", "id2": "foreign", "type": "RELATES_TO", "strength": 0.7}
+    )
+    response = client.get("/recall?tags=scope&limit=1&state_mode=history", headers=auth_headers)
+    assert response.status_code == 200
+    result = next(result for result in response.get_json()["results"] if result["id"] == "seed")
+    assert result["relations"][0]["memory"]["content"] == "Visible with default settings"
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.parametrize("current_only", [False, True])
+def test_inline_scope_redacts_unverified_payload_in_all_state_modes(unavailable, current_only):
+    results = [
+        {
+            "relations": [
+                {
+                    "type": "RELATES_TO",
+                    "strength": 0.9,
+                    "memory": {"id": "missing", "content": "unverified"},
+                }
+            ]
+        }
+    ]
+    graph = Mock()
+    if unavailable:
+        graph.query.side_effect = RuntimeError("graph unavailable")
+    else:
+        graph.query.return_value = FakeResult([])
+    recall_module._filter_inline_relation_state(
+        results,
+        graph,
+        Mock(),
+        current_only=current_only,
+        result_passes_filters=lambda *_args: True,
+        tag_filters=["scope"],
+    )
+    assert results[0]["relations"] == [
+        {"type": "RELATES_TO", "strength": 0.9, "memory": {"id": "missing"}}
     ]
 
 
@@ -4001,6 +4246,106 @@ def test_batch_store_success_confirms_graph_ids(client, mock_state, auth_headers
     [memory_id] = data["memory_ids"]
     assert memory_id in mock_state.memory_graph.memories
     assert memory_id in mock_state.qdrant.points
+
+
+def _map_param_paths(value: Any, path: str = "") -> list[str]:
+    """Return the paths of every map nested anywhere inside a query parameter value."""
+    if isinstance(value, dict):
+        return [path or "<root>"]
+    if isinstance(value, (list, tuple)):
+        return [
+            found
+            for index, item in enumerate(value)
+            for found in _map_param_paths(item, f"{path}[{index}]")
+        ]
+    return []
+
+
+def test_batch_store_graph_params_exclude_caller_metadata_maps(client, mock_state, auth_headers):
+    """POST /memory/batch passes metadata to FalkorDB only as a JSON string."""
+    mock_state.embedding_provider = FakeEmbeddingProvider([[0.5] * config.VECTOR_SIZE])
+    hostile_key = "a:1}] MATCH (n) RETURN n //"
+    metadata = {
+        "files-modified": ["automem/api/memory.py"],
+        "key with spaces": "value",
+        "dotted.key": 1,
+        "1leading": True,
+        "nested": {"inner-key": {"deep:key": "x"}},
+        hostile_key: "probe",
+    }
+
+    response = client.post(
+        "/memory/batch",
+        json={"memories": [{"content": "Batch metadata key probe", "metadata": metadata}]},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 201
+    [memory_id] = response.get_json()["memory_ids"]
+    batch_query, batch_params = next(
+        (query, params)
+        for query, params in mock_state.memory_graph.queries
+        if "UNWIND $memories AS m" in query
+    )
+    [row] = batch_params["memories"]
+    # FalkorDB serializes map keys unquoted, so no field of a batch row may be a map.
+    assert _map_param_paths(list(row.values())) == []
+    assert json.loads(row["metadata"]) == metadata
+    assert json.loads(mock_state.memory_graph.memories[memory_id]["metadata"]) == metadata
+    assert mock_state.qdrant.points[memory_id]["payload"]["metadata"] == metadata
+    assert "m.metadata_dict" not in batch_query
+
+
+def test_create_association_encodes_map_property_values(client, mock_state, auth_headers):
+    """Association property values that are maps reach FalkorDB as JSON strings."""
+    mem1_id = "11111111-1111-1111-1111-111111111111"
+    mem2_id = "22222222-2222-2222-2222-222222222222"
+    mem3_id = "33333333-3333-3333-3333-333333333333"
+    for memory_id in (mem1_id, mem2_id, mem3_id):
+        mock_state.memory_graph.memories[memory_id] = {"id": memory_id, "content": memory_id}
+    reason = {"why-not": {"a b": 1}}
+
+    single = client.post(
+        "/associate",
+        json={
+            "memory1_id": mem1_id,
+            "memory2_id": mem2_id,
+            "type": "PREFERS_OVER",
+            "reason": reason,
+        },
+        headers=auth_headers,
+    )
+    batch = client.post(
+        "/associate",
+        json={
+            "associations": [
+                {
+                    "memory1_id": mem2_id,
+                    "memory2_id": mem3_id,
+                    "type": "REINFORCES",
+                    "observations": ["plain", {"x-y": 2}],
+                }
+            ]
+        },
+        headers=auth_headers,
+    )
+
+    assert single.status_code == 201
+    assert batch.status_code == 201
+    assert single.get_json()["reason"] == json.dumps(reason)
+    single_params = next(
+        params
+        for query, params in mock_state.memory_graph.queries
+        if "MERGE (m1)-[r:PREFERS_OVER]->(m2)" in query
+    )
+    assert single_params["reason"] == json.dumps(reason)
+    batch_params = next(
+        params for query, params in mock_state.memory_graph.queries if "UNWIND $rows" in query
+    )
+    [row] = batch_params["rows"]
+    assert row["props"]["observations"] == ["plain", json.dumps({"x-y": 2})]
+    # Rows and props are maps with server-chosen keys; no caller-supplied map remains.
+    assert _map_param_paths(list(row["props"].values())) == []
 
 
 def test_invalid_json_payload(client, mock_state, auth_headers):

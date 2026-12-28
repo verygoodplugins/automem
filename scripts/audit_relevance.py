@@ -64,13 +64,11 @@ def load_from_live() -> List[Dict[str, Any]]:
     offset = 0
     batch_size = 5000
     while True:
-        result = graph.query(
-            f"""
+        result = graph.query(f"""
             MATCH (m:Memory)
             RETURN properties(m) as props
             SKIP {offset} LIMIT {batch_size}
-            """
-        )
+            """)
         if not result.result_set:
             break
         for row in result.result_set:

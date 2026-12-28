@@ -113,7 +113,7 @@ _Screenshot pending: Railway services dashboard image will be added at `docs/img
   - `automem` ← `ghcr.io/verygoodplugins/automem:stable`
   - `mcp-automem` ← `ghcr.io/verygoodplugins/mcp-automem:stable`
   - `qdrant` ← `qdrant/qdrant:latest`
-  - `falkordb` ← `falkordb/falkordb:latest`
+  - `falkordb` ← `falkordb/falkordb:v4.20.7`
 - The standalone graph viewer is a companion service to add after the core deploy:
   - `automem-graph-viewer` ← `ghcr.io/verygoodplugins/automem-graph-viewer:stable`
 - Sets up persistent storage and volumes
@@ -143,7 +143,7 @@ Once deployed, your Railway services pull updates automatically — no `git push
 | `automem-graph-viewer` | `ghcr.io/verygoodplugins/automem-graph-viewer:stable` | Auto-redeploy nightly |
 | `mcp-automem` | `ghcr.io/verygoodplugins/mcp-automem:stable` | Auto-redeploy nightly |
 | `qdrant` | `qdrant/qdrant:latest` | Auto-redeploy nightly |
-| `falkordb` | `falkordb/falkordb:latest` | Auto-redeploy nightly |
+| `falkordb` | `falkordb/falkordb:v4.20.7` | Pinned; upgrade deliberately |
 
 The `:stable` tag always points at the most recent `vX.Y.Z` release tag. New releases ship through [release-please](https://github.com/googleapis/release-please) — when a release PR is merged to `main`, GitHub Actions builds the image, publishes the new version (`v0.16.0`, `v0.16`, `v0`), and re-points `:stable`. See [`CHANGELOG.md`](CHANGELOG.md) for the release history.
 
@@ -177,7 +177,7 @@ railway init
 
 1. Create new Railway service:
 
-   - Image: `falkordb/falkordb:latest`
+   - Image: `falkordb/falkordb:v4.20.7`
    - Add persistent volume (critical for data persistence)
 
 2. Note the internal connection details (shown in service settings)
@@ -229,7 +229,8 @@ Reference these in AutoMem config via `${{service.<name>.internalHost}}`
 
    - Image: `ghcr.io/verygoodplugins/mcp-automem:stable`
    - Set `AUTOMEM_API_URL` to the internal URL of `automem` (e.g. `http://automem.railway.internal:8001`)
-   - Set `AUTOMEM_API_TOKEN` to the same token as the API service
+   - Do not set `AUTOMEM_API_TOKEN` on the bridge. Callers send that token on each request (`Authorization: Bearer` or `X-API-Key`)
+   - To let ChatGPT and grok.com connect, set `MCP_OAUTH_SECRET` to 32 or more random characters. They have no documented field for a request header, so they need OAuth. Grok Bot's own documentation describes both OAuth and request headers; neither has been verified with AutoMem. See [docs/MCP_SSE.md](docs/MCP_SSE.md#authentication)
    - Generate a public domain so cloud AI clients (ChatGPT, Claude.ai, ElevenLabs) can reach it
 
 #### Step 4: Add the Graph Viewer companion service
@@ -466,7 +467,7 @@ AutoMem loads configuration from:
 
 | Variable            | Description                                     | Default            |
 | ------------------- | ----------------------------------------------- | ------------------ |
-| `AUTOMEM_API_TOKEN` | Required for all endpoints except `/health`     | _unset_ (required) |
+| `AUTOMEM_API_TOKEN` | Required for all endpoints except `/health`. Outside the test suite, an unset token returns 503 instead of leaving the API open. | _unset_ (required) |
 | `ADMIN_API_TOKEN`   | Required for `/admin/*` and enrichment controls | _unset_ (required) |
 
 **Client authentication methods** (in order of preference):
@@ -491,6 +492,7 @@ Admin operations additionally require `X-Admin-Token: <admin_token>` header.
 | `EMBEDDING_MODEL`   | OpenAI embedding model                | `text-embedding-3-small` |
 | `VOYAGE_API_KEY`    | Voyage API key (Voyage provider)      | _unset_    |
 | `VOYAGE_MODEL`      | Voyage model (Voyage provider)        | `voyage-4` |
+| `VOYAGE_INPUT_TYPES`| Voyage `input_type` roles: `query` (recall only), `off`, or `both` (requires re-embed) | `query` |
 | `OPENAI_API_KEY`    | API key (OpenAI or compatible provider) | _unset_  |
 | `OPENAI_BASE_URL`   | Custom endpoint for OpenAI-compatible providers | _unset_ |
 | `OLLAMA_BASE_URL`   | Ollama endpoint for intentional local/self-hosted use | `http://localhost:11434` |

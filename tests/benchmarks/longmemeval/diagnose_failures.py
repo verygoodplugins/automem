@@ -117,8 +117,7 @@ STALE_CHECK_TYPES = frozenset({"knowledge-update", "single-session-preference"})
 # Tokenization / date parsing
 # ---------------------------------------------------------------------------
 
-_STOPWORDS: FrozenSet[str] = frozenset(
-    """
+_STOPWORDS: FrozenSet[str] = frozenset("""
     a an the is was were are am be been being do does did done i you he she it
     we they my your his her its our their me him them us this that these those
     what which who whom whose when where why how of in on at by for with about
@@ -126,8 +125,7 @@ _STOPWORDS: FrozenSet[str] = frozenset(
     would shall should may might must have has had having there here also any
     some such own same just only into over under again further once during
     each few more most other s t don
-    """.split()
-)
+    """.split())
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _SESSION_DATE_RE = re.compile(r"(\d{4})/(\d{2})/(\d{2})(?:\s*\([^)]*\))?\s*(\d{2}):(\d{2})")

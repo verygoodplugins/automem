@@ -108,9 +108,9 @@ function runMatrix() {
     } finally {
       // Every fixture carries its transport's root tag regardless of which
       // per-scenario namespace it also has, so one bulk delete per namespace is
-      // enough. Bulk delete by tag exists only on the stdio transport for now,
-      // so cleanup for both runs there. Swallowed so a cleanup failure can never
-      // mask an assertion failure.
+      // enough. It runs over stdio so that cleanup does not depend on the bridge
+      // under test. Swallowed so a cleanup failure can never mask an assertion
+      // failure.
       await stdio
         .callTool({
           name: 'delete_memory',
@@ -196,10 +196,10 @@ test('tools/call renders identically across transports', { skip: GATE }, async (
   assertAllMatch(renders(a), renders(b));
 });
 
-// recall_memory is already on the shared contract, so it is held to parity on
-// its own here while the other five tools still differ. The live service is
-// what this adds over test/recall-parity.test.js: the same arguments must reach
-// the same AutoMem routes and bring back the same fixtures, pages and errors.
+// Recall text can differ on a live service without a fault in the bridge (see
+// recallOutcome), so recall is also compared here by outcome alone: the same
+// arguments must bring back the same fixtures, pages and errors. If the matrix
+// above fails on a recall and this passes, suspect enrichment timing first.
 test('recall_memory returns the same memories across transports', { skip: GATE }, async () => {
   const { a, b } = await runMatrix();
   const recalls = (runs) =>

@@ -1,6 +1,21 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any, Callable, Dict, Optional
+
+from automem.utils.time import _parse_iso_datetime
+
+
+def _run_elapsed_ms(result: Dict[str, Any]) -> Optional[int]:
+    """Return the run's duration when both timestamps describe a valid interval."""
+    # The shared parser accepts a trailing "Z" on every supported Python;
+    # datetime.fromisoformat only does from 3.11.
+    started = _parse_iso_datetime(result.get("started_at"))
+    completed = _parse_iso_datetime(result.get("completed_at"))
+    if started is None or completed is None:
+        return None
+    duration = completed - started
+    return duration // timedelta(milliseconds=1) if duration >= timedelta(0) else None
 
 
 def run_consolidation_tick(
@@ -23,9 +38,10 @@ def run_consolidation_tick(
         return
 
     try:
+        batch_start = perf_counter_fn()
         results = scheduler.run_scheduled_tasks(decay_threshold=decay_importance_threshold)
+        batch_seconds = perf_counter_fn() - batch_start
         for result in results:
-            task_start = perf_counter_fn()
             persist_consolidation_run_fn(graph, result)
 
             task_type = result.get("mode", "unknown")
@@ -33,19 +49,23 @@ def run_consolidation_tick(
             affected_count = 0
 
             if "decay" in steps:
-                affected_count += steps["decay"].get("updated", 0)
+                affected_count += steps["decay"].get("processed", 0)
             if "creative" in steps:
                 affected_count += steps["creative"].get("created", 0)
             if "cluster" in steps:
                 affected_count += steps["cluster"].get("meta_memories_created", 0)
             if "forget" in steps:
-                affected_count += steps["forget"].get("archived", 0)
-                affected_count += steps["forget"].get("deleted", 0)
+                # Forgetting reports the affected memories as lists, not counts.
+                affected_count += len(steps["forget"].get("archived", []))
+                affected_count += len(steps["forget"].get("deleted", []))
             if "identity" in steps:
                 affected_count += steps["identity"].get("identities_synthesized", 0)
                 affected_count += len(steps["identity"].get("merges_performed", []))
 
-            elapsed_ms = int((perf_counter_fn() - task_start) * 1000)
+            elapsed_ms = _run_elapsed_ms(result)
+            # A batch clock can identify one missing duration only when there was one task.
+            if elapsed_ms is None and len(results) == 1 and batch_seconds >= 0:
+                elapsed_ms = int(batch_seconds * 1000)
             next_runs = scheduler.get_next_runs()
 
             emit_event_fn(
