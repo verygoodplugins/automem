@@ -3,6 +3,7 @@
 import json
 import math
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -52,6 +53,22 @@ def summarize(base: dict | None, candidate: dict, deep: bool) -> tuple[str, bool
     return "\n".join(lines) + "\n", passed
 
 
+def receipt(metrics):
+    """Bind the lab submission to an actual clean two-parent merge."""
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+
+    if git("status", "--porcelain"):
+        raise ValueError("Use a clean lab checkout")
+    base, head = git("show", "-s", "--format=%P", "HEAD").split()
+    if base != os.environ["BASE_SHA"]:
+        raise ValueError("The benchmark base must be the first parent")
+    if metrics["base"] is None or metrics["candidate"]["requests"] != 70:
+        raise ValueError("A lab receipt requires paired deep measurements")
+    return dict(number=int(os.environ["RECALL_PR"]), base=base, head=head, metrics=metrics)
+
+
 if __name__ == "__main__":
     baseline = None if sys.argv[1] == "-" else json.loads(Path(sys.argv[1]).read_text())
     proposed = json.loads(Path(sys.argv[2]).read_text())
@@ -60,4 +77,11 @@ if __name__ == "__main__":
     if os.getenv("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
             summary.write(report)
+    metrics = {"base": baseline, "candidate": proposed}
+    if os.getenv("GITHUB_ACTIONS") == "true":
+        print("::notice title=synthetic-recall-v1::" + json.dumps(metrics, allow_nan=False))
+    if os.getenv("RECALL_RECEIPT"):
+        payload = json.dumps(receipt(metrics), allow_nan=False)
+        with open(os.environ["RECALL_RECEIPT"], "x", encoding="utf-8") as output:
+            output.write(payload + "\n")
     sys.exit(0 if success else 1)
