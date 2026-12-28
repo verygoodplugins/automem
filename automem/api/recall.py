@@ -8,6 +8,7 @@ from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from flask import Blueprint, abort, jsonify, request
@@ -1852,6 +1853,7 @@ def _expand_related_memories(
 
 # Share a bounded pool across requests. Threads start on the first multi-query call.
 _query_pool = ThreadPoolExecutor(max_workers=RECALL_QUERY_WORKERS, thread_name_prefix="recall")
+_pool_available = Lock()
 
 
 @dataclass
@@ -1870,13 +1872,21 @@ def _load_in_order(
     """Bound queued work per request and finish all reads before unwinding Flask."""
     for offset in range(0, len(queries), RECALL_QUERY_WORKERS):
         batch = queries[offset : offset + RECALL_QUERY_WORKERS]
-        if len(batch) == 1:
-            yield load(batch[0])
+        # A slow provider must not queue unrelated requests behind its retries.
+        # Reserve one whole batch or keep this request on its original serial path.
+        if len(batch) == 1 or not _pool_available.acquire(blocking=False):
+            for query in batch:
+                yield load(query)
             continue
 
-        # Give each read its own context bindings. Workers only read request data.
-        futures = [_query_pool.submit(copy_context().run, load, query) for query in batch]
-        wait(futures)
+        futures = []
+        try:
+            for query in batch:
+                futures.append(_query_pool.submit(copy_context().run, load, query))
+        finally:
+            # Even a partial submission must finish before the request can unwind.
+            wait(futures)
+            _pool_available.release()
         for future in futures:
             yield future.result()
 

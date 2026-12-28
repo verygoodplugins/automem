@@ -109,3 +109,27 @@ def test_failed_batch_drains_reads_and_does_not_schedule_later_queries(workers):
     with pytest.raises(ValueError, match="invalid embedding"):
         _recall({"queries": ["alpha", "beta", "gamma", "delta"]}, search)
     assert finished == {"beta", "gamma"}
+
+
+def test_slow_batch_does_not_queue_an_unrelated_request(workers):
+    saturated = Barrier(4, timeout=5)
+    release = Event()
+    owner = get_ident()
+
+    def slow(query):
+        saturated.wait()
+        assert release.wait(5)
+        return query
+
+    def fast(query):
+        assert get_ident() == owner
+        return query
+
+    with ThreadPoolExecutor(max_workers=1) as client:
+        pending = client.submit(list, recall._load_in_order(["a", "b", "c"], slow))
+        try:
+            saturated.wait()
+            assert list(recall._load_in_order(["d", "e"], fast)) == ["d", "e"]
+        finally:
+            release.set()
+        assert pending.result() == ["a", "b", "c"]
