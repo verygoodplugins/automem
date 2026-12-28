@@ -112,12 +112,10 @@ def get_all_memories(client) -> list[Dict[str, Any]]:
     print("📥 Fetching all memories from FalkorDB...")
     g = client.select_graph("memories")
 
-    result = g.query(
-        """
+    result = g.query("""
         MATCH (m:Memory)
         RETURN m.id as id, m.type as type, m.content as content, m.confidence as confidence
-    """
-    )
+    """)
 
     memories = []
     for row in result.result_set:

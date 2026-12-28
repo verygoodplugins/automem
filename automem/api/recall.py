@@ -3035,29 +3035,25 @@ def create_recall_blueprint(
             "confidence_distribution": {},
         }
         try:
-            type_result = graph.query(
-                """
+            type_result = graph.query("""
                 MATCH (m:Memory)
                 WHERE m.type IS NOT NULL
                 RETURN m.type, COUNT(m) as count, AVG(m.confidence) as avg_confidence
                 ORDER BY count DESC
-                """
-            )
+                """)
             for mem_type, count, avg_conf in getattr(type_result, "result_set", []) or []:
                 analytics["memory_types"][mem_type] = {
                     "count": count,
                     "average_confidence": round(avg_conf, 3) if avg_conf else 0,
                 }
 
-            pattern_result = graph.query(
-                """
+            pattern_result = graph.query("""
                 MATCH (p:Pattern)
                 WHERE p.confidence > 0.6
                 RETURN p.type, p.content, p.confidence, p.observations
                 ORDER BY p.confidence DESC
                 LIMIT 10
-                """
-            )
+                """)
             for p_type, content, confidence, observations in (
                 getattr(pattern_result, "result_set", []) or []
             ):
@@ -3070,14 +3066,12 @@ def create_recall_blueprint(
                     }
                 )
 
-            pref_result = graph.query(
-                """
+            pref_result = graph.query("""
                 MATCH (m1:Memory)-[r:PREFERS_OVER]->(m2:Memory)
                 RETURN m1.content, m2.content, r.context, r.strength
                 ORDER BY r.strength DESC
                 LIMIT 10
-                """
-            )
+                """)
             for preferred, over, context, strength in getattr(pref_result, "result_set", []) or []:
                 analytics["preferences"].append(
                     {
@@ -3089,14 +3083,12 @@ def create_recall_blueprint(
                 )
 
             try:
-                temporal_result = graph.query(
-                    """
+                temporal_result = graph.query("""
                     MATCH (m:Memory)
                     WHERE m.timestamp IS NOT NULL
                     RETURN m.timestamp, m.importance
                     LIMIT 100
-                    """
-                )
+                    """)
                 from collections import defaultdict
 
                 hour_data = defaultdict(lambda: {"count": 0, "total_importance": 0})
@@ -3116,14 +3108,12 @@ def create_recall_blueprint(
             except Exception:
                 pass
 
-            entity_result = graph.query(
-                """
+            entity_result = graph.query("""
                 MATCH (m:Memory)
                 WHERE m.metadata IS NOT NULL
                 RETURN m.metadata
                 LIMIT 200
-                """
-            )
+                """)
             from collections import Counter
 
             entities = Counter()
@@ -3146,14 +3136,12 @@ def create_recall_blueprint(
                             entities[val] += 1
             analytics["entity_frequency"] = dict(entities.most_common(50))
 
-            conf_result = graph.query(
-                """
+            conf_result = graph.query("""
                 MATCH (m:Memory)
                 WHERE m.confidence IS NOT NULL
                 RETURN m.confidence
                 LIMIT 500
-                """
-            )
+                """)
             conf_dist: Dict[str, int] = {"low": 0, "medium": 0, "high": 0}
             for (conf,) in getattr(conf_result, "result_set", []) or []:
                 try:
