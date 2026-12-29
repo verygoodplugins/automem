@@ -6,7 +6,11 @@ from unittest.mock import Mock
 import app
 import automem.api.recall as recall_api
 from automem.api.recall import handle_recall
-from automem.search.runtime_recall_helpers import _metadata_keyword_search, configure_recall_helpers
+from automem.search.runtime_recall_helpers import (
+    _metadata_keyword_search,
+    _metadata_rows,
+    configure_recall_helpers,
+)
 from automem.utils.scoring import _compute_metadata_score
 from automem.utils.text import _extract_keywords
 from tests.support.fake_graph import FakeGraph
@@ -413,3 +417,31 @@ def test_metadata_keyword_search_respects_tag_filters() -> None:
     )
 
     assert [result["id"] for result in results] == ["allowed"]
+
+
+def test_metadata_scan_scores_distinct_parameterized_terms_once() -> None:
+    _configure_metadata_helpers()
+    graph = Mock()
+    graph.query.return_value.result_set = []
+    _metadata_rows(graph, "Café CAFÉ stream stream", 5, prefetch=True)
+    statement, params = graph.query.call_args.args
+    assert "UNWIND" not in statement
+    assert statement.index("WHERE hits > 0") < statement.index("SUM(hits)")
+    assert statement.count("metadata_text CONTAINS") == 2
+    assert "CONTAINS $term0 " in statement and "CONTAINS $term1 " in statement
+    assert (params["term0"], params["term1"]) == ("cafe", "stream")
+    assert "cafe" not in statement and "stream" not in statement
+    assert "RETURN id(m), m.id, m.updated_at, m.metadata, score" in statement
+
+
+def test_metadata_scan_bounds_terms_and_skips_empty_queries() -> None:
+    _configure_metadata_helpers()
+    graph = Mock()
+    graph.query.return_value.result_set = []
+    assert _metadata_rows(graph, "!", 5) == []
+    graph.query.assert_not_called()
+    _metadata_rows(graph, " ".join(f"item{i}" for i in range(20)), 5)
+    statement, params = graph.query.call_args.args
+    assert statement.count("metadata_text CONTAINS") == 12
+    assert params["term11"] == "item11" and "term12" not in params
+    assert "RETURN m, score" in statement
