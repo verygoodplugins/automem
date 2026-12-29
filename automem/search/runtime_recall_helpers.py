@@ -941,7 +941,7 @@ def _metadata_rows(
     try:
         base_where = ["m.metadata IS NOT NULL", "coalesce(m.archived, false) = false"]
         scan_limit = min(max(limit * 25, METADATA_SCAN_LIMIT_MIN), METADATA_SCAN_LIMIT_MAX)
-        # Score each memory once. Group only positive matches to preserve FalkorDB's
+        # Score each memory once. Group before discarding misses to retain FalkorDB's
         # tie behavior at the scan limit without expanding one row per keyword.
         # Only the bounded term count changes the query shape. Values stay parameters.
         terms = {f"term{i}": term for i, term in enumerate(keywords)}
@@ -971,8 +971,8 @@ def _metadata_rows(
             WHERE {' AND '.join(base_where)}
             WITH m, toLower(m.metadata) AS metadata_text
             WITH m, {score} AS hits
-            WHERE hits > 0
             WITH m, SUM(hits) AS score
+            WHERE score > 0
             RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit

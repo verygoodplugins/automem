@@ -1,7 +1,12 @@
 import json
+import os
+import sys
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
+
+import pytest
 
 import app
 import automem.api.recall as recall_api
@@ -426,7 +431,7 @@ def test_metadata_scan_scores_distinct_parameterized_terms_once() -> None:
     _metadata_rows(graph, "Café CAFÉ stream stream", 5, prefetch=True)
     statement, params = graph.query.call_args.args
     assert "UNWIND" not in statement
-    assert statement.index("WHERE hits > 0") < statement.index("SUM(hits)")
+    assert statement.index("SUM(hits)") < statement.index("WHERE score > 0")
     assert statement.count("metadata_text CONTAINS") == 2
     assert "CONTAINS $term0 " in statement and "CONTAINS $term1 " in statement
     assert (params["term0"], params["term1"]) == ("cafe", "stream")
@@ -445,3 +450,55 @@ def test_metadata_scan_bounds_terms_and_skips_empty_queries() -> None:
     assert statement.count("metadata_text CONTAINS") == 12
     assert params["term11"] == "item11" and "term12" not in params
     assert "RETURN m, score" in statement
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not os.getenv("AUTOMEM_TEST_FALKORDB_PORT"),
+    reason="set AUTOMEM_TEST_FALKORDB_PORT to a local test instance",
+)
+def test_metadata_scan_preserves_tied_cutoff_on_falkordb(monkeypatch) -> None:
+    # The unit harness may have installed a stub in place of the real client.
+    if not hasattr(sys.modules.get("falkordb"), "__path__"):
+        monkeypatch.delitem(sys.modules, "falkordb", raising=False)
+    from falkordb import FalkorDB
+
+    _configure_metadata_helpers()
+    graph = FalkorDB(
+        host="127.0.0.1", port=int(os.environ["AUTOMEM_TEST_FALKORDB_PORT"])
+    ).select_graph("metadata_ties_" + uuid.uuid4().hex)
+    try:
+        graph.query("""UNWIND range(1,3700) AS i
+            CREATE (:Memory {id: toString(i), timestamp: '2026-01-01', importance: 1.0,
+                    metadata: CASE WHEN i % 4 = 0 THEN 'none'
+                                   WHEN i % 3 = 0 THEN 'alpha beta'
+                                   WHEN i % 2 = 0 THEN 'alpha' ELSE 'beta' END})""")
+        # Match the old projection in each mode. Even a different RETURN clause
+        # can change which tied rows reach the cutoff on FalkorDB 6.
+        for prefetch in (False, True):
+            expected = graph.query(
+                f"""MATCH (m:Memory)
+                WHERE m.metadata IS NOT NULL AND coalesce(m.archived, false) = false
+                    AND NOT coalesce(m.type, '') IN $excluded_types
+                WITH m, toLower(m.metadata) AS metadata_text
+                UNWIND $keywords AS kw
+                WITH m, metadata_text, kw,
+                    CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
+                WITH m, SUM(kw_score) AS score
+                WHERE score > 0
+                RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
+                ORDER BY score DESC, m.importance DESC, m.timestamp DESC
+                LIMIT $limit""",
+                {"keywords": ["alpha", "beta"], "excluded_types": ["MetaPattern"], "limit": 200},
+            ).result_set
+            assert len(expected) == 200
+            rows = _metadata_rows(graph, "alpha beta", 5, prefetch=prefetch)
+
+            def candidates(results):
+                return sorted(
+                    (row[1] if prefetch else row[0].properties["id"], row[-1]) for row in results
+                )
+
+            assert candidates(rows) == candidates(expected)
+    finally:
+        graph.delete()
