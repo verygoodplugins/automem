@@ -432,6 +432,15 @@ overlap or nest, so adding them double-counts elapsed time.
   batches run serially because another request held the pool.
   `candidate` covers an entire candidate load. `prefetch_wait` measures
   dispatch of a speculative metadata scan for one query.
+- `query_embedding` times the query embedding helper, including provider setup,
+  network calls, retries and any fallback. Supplied vectors bypass this timer.
+  `qdrant_search` times the vector search client call, including transfer and
+  payload decoding. Failed calls count toward the time and increment
+  `qdrant_search_errors`. Tag-only scrolling is separate.
+  Compare each `_max_ms` with `max_vector_ms`, which also covers filter
+  preparation and result conversion. These measurements include any extra
+  search for scope fallback, timed separately as `fallback_vector`. The two
+  maxima can come from different calls. Do not add them to estimate latency.
 - `keyword`, `metadata_scan`, `metadata_refresh`, `original_text` and
   `original_scan` distinguish graph work. Original scans are a subset of
   original-text search. Check `metadata_errors` and its subset
