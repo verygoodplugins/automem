@@ -3098,6 +3098,107 @@ def test_update_memory_preserves_temporal_validity_in_graph_and_qdrant(
     assert payload["t_invalid"] == original_invalid
 
 
+def test_update_memory_sets_updated_at_to_now_in_graph_and_qdrant(client, mock_state, auth_headers):
+    memory_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeef0"
+    created = "2026-01-01T00:00:00+00:00"
+    accessed = "2026-01-02T00:00:00+00:00"
+    mock_state.memory_graph.memories[memory_id] = {
+        "id": memory_id,
+        "content": "Original content",
+        "tags": ["test"],
+        "importance": 0.5,
+        "timestamp": created,
+        "updated_at": created,
+        "last_accessed": accessed,
+        "metadata": "{}",
+    }
+    mock_state.qdrant.points[memory_id] = {
+        "vector": [0.1] * 768,
+        "payload": {
+            "content": "Original content",
+            "tags": ["test"],
+            "timestamp": created,
+            "updated_at": created,
+            "last_accessed": accessed,
+        },
+    }
+
+    before = datetime.now(timezone.utc)
+    response = client.patch(
+        f"/memory/{memory_id}", json={"tags": ["test", "edited"]}, headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    memory = mock_state.memory_graph.memories[memory_id]
+    assert datetime.fromisoformat(memory["updated_at"]) >= before
+    assert memory["timestamp"] == created
+    assert memory["last_accessed"] == accessed
+    payload = mock_state.qdrant.points[memory_id]["payload"]
+    assert payload["updated_at"] == memory["updated_at"]
+    assert payload["timestamp"] == created
+    assert payload["last_accessed"] == accessed
+
+
+def test_update_memory_keeps_caller_updated_at(client, mock_state, auth_headers):
+    memory_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeef1"
+    created = "2026-01-01T00:00:00+00:00"
+    sent = "2026-03-04T05:06:07+00:00"
+    mock_state.memory_graph.memories[memory_id] = {
+        "id": memory_id,
+        "content": "Original content",
+        "timestamp": created,
+        "updated_at": created,
+        "metadata": "{}",
+    }
+
+    response = client.patch(
+        f"/memory/{memory_id}",
+        json={"content": "Edited content", "updated_at": sent},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert mock_state.memory_graph.memories[memory_id]["updated_at"] == sent
+
+    response = client.patch(
+        f"/memory/{memory_id}", json={"updated_at": "not-a-time"}, headers=auth_headers
+    )
+    assert response.status_code == 400
+
+
+def test_recall_time_desc_places_edited_memory_first(client, mock_state, auth_headers):
+    mock_state.memory_graph.memories.clear()
+    now = datetime.now(timezone.utc)
+    older_ts = (now - timedelta(days=3)).isoformat()
+    newer_ts = (now - timedelta(days=1)).isoformat()
+    edited_id = "10000000-0000-0000-0000-0000000000e1"
+    later_id = "10000000-0000-0000-0000-0000000000e2"
+    for memory_id, ts in ((edited_id, older_ts), (later_id, newer_ts)):
+        mock_state.memory_graph.memories[memory_id] = {
+            "id": memory_id,
+            "content": f"Memory {memory_id}",
+            "tags": ["cursor"],
+            "importance": 0.1,
+            "timestamp": ts,
+            "updated_at": ts,
+            "last_accessed": ts,
+            "metadata": "{}",
+        }
+
+    response = client.patch(
+        f"/memory/{edited_id}", json={"content": "Corrected memory"}, headers=auth_headers
+    )
+    assert response.status_code == 200
+
+    response = client.get(
+        "/recall?time_query=last 7 days&tags=cursor&limit=10&sort=time_desc",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    ids = [result["id"] for result in response.get_json()["results"]]
+    assert ids[:2] == [edited_id, later_id]
+
+
 @pytest.mark.usefixtures("mock_state")
 def test_update_memory_invalid_id(client, auth_headers):
     """Test updating with an invalid (non-UUID) memory ID returns 400."""

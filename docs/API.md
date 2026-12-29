@@ -36,6 +36,7 @@ are not migrated by this change.
 
 - PATCH `/memory/{id}`
   - Body: any subset of fields (`content`, `tags`, `importance`, `type`, `confidence`, `timestamp`, `metadata`)
+  - `updated_at` is set to the current time unless the body sends one (`400` if it is invalid); `timestamp` and `last_accessed` keep their values.
   - Response: `{ "status": "success", "memory_id": "..." }`
 
 - DELETE `/memory/{id}`
