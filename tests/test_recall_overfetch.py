@@ -208,20 +208,18 @@ def test_context_tags_widen_vector_fetch_before_scoring(monkeypatch) -> None:
 
 
 def test_vector_overfetch_hydrates_relations_after_trim(overfetch_env, monkeypatch):
-    relation_calls = []
+    batches = []
 
-    def _counting_fetch_relations(_graph, memory_id):
-        relation_calls.append(memory_id)
-        return []
+    def fetch_batch(_graph, memory_ids, limit, serialize, summarize):
+        batches.append(memory_ids)
+        return {key: [] for key in memory_ids}
 
-    monkeypatch.setattr(recall_helpers, "_fetch_relations", _counting_fetch_relations)
-
+    monkeypatch.setattr(recall_module, "fetch_relations_batch", fetch_batch)
     ids, last_limit = _recall(overfetch_env)
 
     assert last_limit == 20
-    assert relation_calls
-    assert set(relation_calls).issubset(set(ids))
-    assert len(relation_calls) <= len(ids) <= 5
+    assert batches == [ids]
+    assert 1 < len(ids) <= 5
 
 
 def test_vector_overfetch_does_not_hide_metadata_upgrade() -> None:

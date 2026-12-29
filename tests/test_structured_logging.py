@@ -76,6 +76,12 @@ def test_recall_log_has_metrics_without_query_text(log_output, client, mock_stat
     emitted = log_output[1].getvalue()
     assert "recall_complete" in emitted
     assert '"latency_ms":' in emitted
+    record = next(line for line in emitted.splitlines() if "recall_complete | " in line)
+    stats = json.loads(record.rsplit(" | ", 1)[-1])
+    assert {"load", "rank", "relations", "summaries", "enrich", "identity"} <= stats[
+        "phase_ms"
+    ].keys()
+    assert stats["work"]["candidate_count"] == 1
     assert "PRIVATE_QUERY_65d138e" not in emitted
 
 
