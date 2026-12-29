@@ -487,6 +487,34 @@ class TestEntityMigration:
         }
         assert [row["tag"] for row in stats["rejected_entities"]] == ["entity:people:completed"]
 
+    def test_migration_gates_people_word_pair_and_verb_noise(self) -> None:
+        from scripts.migrate_entity_nodes import run_migration
+
+        graph = EntityFakeGraph()
+        graph.memories.update({f"m{i}": {"id": f"m{i}"} for i in range(1, 9)})
+        entity_map = {
+            "entity:people:alice-smith": ["m1", "m2"],
+            "entity:people:cache-performance": ["m3"],
+            "entity:people:tcp-proxy": ["m4"],
+            "entity:people:needs-jack": ["m5"],
+            "entity:people:jack-mentions": ["m6"],
+            "entity:people:jack-s": ["m7", "m8"],
+            "entity:people:loading-suredash": ["m1", "m2"],
+        }
+
+        stats = run_migration(graph, entity_map, dry_run=False)
+
+        assert set(graph.entities) == {"entity:people:alice-smith"}
+        assert stats["accepted_entities"] == 1
+        assert {row["tag"] for row in stats["rejected_entities"]} == {
+            "entity:people:cache-performance",
+            "entity:people:tcp-proxy",
+            "entity:people:needs-jack",
+            "entity:people:jack-mentions",
+            "entity:people:jack-s",
+            "entity:people:loading-suredash",
+        }
+
     @pytest.mark.parametrize(
         "option",
         [
