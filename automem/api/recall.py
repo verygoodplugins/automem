@@ -972,17 +972,18 @@ def _apply_scope_fallback(
     scoped_ids = {_result_memory_id(res) for res in results}
     scoped_ids.discard("")
     try:
-        fallback_matches = vector_search(
-            qdrant_client,
-            graph,
-            fallback_query,
-            embedding_param,
-            min(limit * 2, recall_max_limit),
-            set(scoped_ids),  # copy: vector_search mutates its seen set
-            None,  # lifting the tag scope is the point of the fallback
-            tag_mode,
-            tag_match,
-        )
+        with timing.measure("fallback_vector"):
+            fallback_matches = vector_search(
+                qdrant_client,
+                graph,
+                fallback_query,
+                embedding_param,
+                min(limit * 2, recall_max_limit),
+                set(scoped_ids),  # copy: vector_search mutates its seen set
+                None,  # lifting the tag scope is the point of the fallback
+                tag_mode,
+                tag_match,
+            )
     except Exception:
         logger.exception("Scope-fallback vector search failed")
         return []
@@ -3020,7 +3021,7 @@ def handle_recall(
             **trace.fields(),
             "jit_count": jit_enriched_count,
             "query_count": len(queries_to_run),
-            "max_vector_ms": round(max_vector_ms, 2),
+            "max_vector_ms": round(max(max_vector_ms, trace.work["fallback_vector_max_ms"]), 2),
             "max_metadata_ms": round(max_metadata_ms, 2),
             "vector_enabled": qdrant_client is not None,
             "vector_matches": total_vector_matches,

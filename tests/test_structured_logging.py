@@ -210,3 +210,32 @@ def test_recall_vector_timings_separate_embedding_and_lookup(monkeypatch, log_ou
         "qdrant_search_max_ms": 50,
         "qdrant_search_errors": 1,
     }
+
+
+def test_recall_max_vector_time_includes_scope_fallback(
+    log_output, client, mock_state, auth_headers, monkeypatch
+):
+    from automem.search import recall_timing, runtime_recall_helpers
+
+    now = 0.0
+    delays = iter([0.0, 1.0])
+
+    def search(**kwargs):
+        nonlocal now
+        now += next(delays)
+        return []
+
+    monkeypatch.setattr(runtime_recall_helpers, "_logger", log_output[0])
+    monkeypatch.setattr(runtime_recall_helpers, "_generate_real_embedding", lambda _: [0.1, 0.2])
+    monkeypatch.setattr(recall_timing, "perf_counter", lambda: now)
+    monkeypatch.setattr(mock_state.qdrant, "search", search)
+    response = client.get(
+        "/recall?query=PRIVATE_SCOPE_QUERY&tags=scoped&scope_fallback=true", headers=auth_headers
+    )
+    assert response.status_code == 200 and response.json["scope_fallback"]
+    lines = log_output[1].getvalue().splitlines()
+    record = next(line for line in lines if "recall_complete | " in line)
+    stats = json.loads(record.rsplit(" | ", 1)[-1])
+    assert stats["work"]["qdrant_search_count"] == 2
+    assert stats["work"]["fallback_vector_max_ms"] == stats["max_vector_ms"] == 1000
+    assert "PRIVATE_SCOPE_QUERY" not in record
