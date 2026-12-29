@@ -87,7 +87,7 @@ CONSOLIDATION_IDENTITY_INTERVAL_SECONDS = int(
 )
 IDENTITY_SYNTHESIS_MODEL = os.getenv("IDENTITY_SYNTHESIS_MODEL") or os.getenv(
     "CLASSIFICATION_MODEL",
-    "gpt-4o-mini",
+    "gpt-6-luna",
 )
 
 CONSOLIDATION_TASK_FIELDS = {
@@ -133,7 +133,7 @@ JIT_ENRICHMENT_ENABLED = os.getenv("JIT_ENRICHMENT_ENABLED", "true").lower() not
 #   If VECTOR_SIZE > 1536, auto-upgrades to text-embedding-3-large.
 # text-embedding-3-large: OpenAI high-precision, use VECTOR_SIZE=3072
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-3-small")
-CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-4o-mini")
+CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-6-luna")
 
 RECALL_RELATION_LIMIT = int(os.getenv("RECALL_RELATION_LIMIT", "5"))
 RECALL_EXPANSION_LIMIT = int(os.getenv("RECALL_EXPANSION_LIMIT", "25"))
