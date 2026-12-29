@@ -4,6 +4,8 @@ import json
 import re
 from typing import Any, Callable, Optional
 
+from automem.utils.llm import output_budget
+
 
 class MemoryClassifier:
     """Classifies memories into specific types based on content patterns."""
@@ -157,16 +159,17 @@ Return JSON with: {"type": "<type>", "confidence": <0.0-1.0>}"""
                 self._circuit.record_failure("OpenAI client unavailable", was_probe)
             return None
 
+        token_limit = output_budget("CLASSIFICATION_MAX_TOKENS", 50)
         extra_params: dict[str, Any] = {}
         uses_max_completion_tokens = self._classification_model.startswith(
             self.MAX_COMPLETION_PREFIXES
         )
         if uses_max_completion_tokens:
-            extra_params["max_completion_tokens"] = 50
+            extra_params["max_completion_tokens"] = token_limit
             if self._classification_model.startswith("gpt-6-luna"):
                 extra_params["extra_body"] = {"reasoning_effort": "none"}
         else:
-            extra_params["max_tokens"] = 50
+            extra_params["max_tokens"] = token_limit
             extra_params["temperature"] = 0.3
 
         try:
@@ -186,7 +189,14 @@ Return JSON with: {"type": "<type>", "confidence": <0.0-1.0>}"""
         if self._circuit is not None:
             self._circuit.record_success(was_probe)
 
-        raw_content = response.choices[0].message.content
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            self._logger.warning(
+                "Classification truncated at CLASSIFICATION_MAX_TOKENS=%d, using fallback",
+                token_limit,
+            )
+            return None
+        raw_content = choice.message.content
         if not raw_content:
             self._logger.warning("LLM returned empty classification response")
             return None

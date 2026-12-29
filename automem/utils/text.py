@@ -4,6 +4,8 @@ import logging
 import re
 from typing import Any, List, Optional
 
+from automem.utils.llm import output_budget
+
 logger = logging.getLogger(__name__)
 
 # Common stopwords to exclude from search tokens
@@ -152,8 +154,10 @@ def summarize_content(
         system_prompt = SUMMARIZE_SYSTEM_PROMPT.format(target_length=target_length)
 
         # Names, numbers and punctuation average fewer than 4 chars/token, so allow for 3.
-        # A tighter limit cuts summaries off mid-sentence. Cap at 150.
-        token_limit = min(150, max(1, int(target_length / 3)))
+        # A tighter limit cuts summaries off mid-sentence. Cap at 150 unless overridden.
+        token_limit = output_budget(
+            "MEMORY_SUMMARY_MAX_TOKENS", min(150, max(1, target_length // 3))
+        )
 
         # Build model-specific params:
         # gpt-6-luna defaults to medium reasoning effort, which can consume small token budgets;
@@ -164,7 +168,7 @@ def summarize_content(
             extra_params["max_completion_tokens"] = token_limit
             extra_params["extra_body"] = {"reasoning_effort": "none"}
             extra_params["temperature"] = 0.3
-        elif model.startswith(("o", "gpt-5", "gpt-6")):
+        elif model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
             extra_params["max_completion_tokens"] = token_limit
         else:
             extra_params["max_tokens"] = token_limit
@@ -181,7 +185,14 @@ def summarize_content(
         if circuit is not None:
             circuit.record_success(was_probe)
 
-        summary = response.choices[0].message.content.strip()
+        choice = response.choices[0]
+        if getattr(choice, "finish_reason", None) == "length":
+            logger.warning(
+                "Summary truncated at MEMORY_SUMMARY_MAX_TOKENS=%d, keeping original content",
+                token_limit,
+            )
+            return None
+        summary = (choice.message.content or "").strip()
 
         # Validate we actually got a shorter result
         if summary and len(summary) < len(content):

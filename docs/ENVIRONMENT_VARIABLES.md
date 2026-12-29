@@ -340,9 +340,19 @@ Controls embedding provider and classification model settings.
 | `VECTOR_SIZE` | Embedding dimension | `1024` | Must match embedding provider (1024=voyage-4 or Ollama bge-m3; 1536=text-embedding-3-small native; choose ≤1536 when truncating; 3072=text-embedding-3-large native) |
 | `VECTOR_SIZE_AUTODETECT` | Adopt existing collection dimension instead of failing on mismatch | `true` | Dimension compatibility only; `false` enforces strict matching |
 | `CLASSIFICATION_MODEL` | LLM for memory type classification | `gpt-6-luna` | `gpt-6-luna`, `gpt-5.1` |
+| `CLASSIFICATION_MAX_TOKENS` | Output budget for LLM memory classification | `50` | Positive integer |
+| `MEMORY_SUMMARY_MAX_TOKENS` | Output budget for write-time auto-summarization on single and batch writes | One token per three target characters, minimum 1 and maximum 150 | Positive integer |
 | `CLASSIFICATION_BASE_URL` | Optional OpenAI-compatible endpoint for `scripts/reclassify_with_llm.py` | _(unset → OpenAI)_ | e.g. `https://openrouter.ai/api/v1` |
 | `CLASSIFICATION_API_KEY` | API key paired with `CLASSIFICATION_BASE_URL` (never falls back across providers) | _(unset)_ | provider key |
 | `OPENROUTER_API_KEY` | API key consumed when `scripts/reclassify_with_llm.py --provider openrouter` is selected | _(unset)_ | OpenRouter key |
+
+If the provider reports a length limit before finishing its response, AutoMem logs
+the affected setting and falls back to the default classification or keeps the
+original memory text. Increase only the affected budget. For example, setting
+`CLASSIFICATION_MAX_TOKENS=512` leaves the summary budget unchanged. Larger
+limits can increase cost and latency. Invalid limits use the defaults.
+`MEMORY_SUMMARY_TARGET_LENGTH` still controls the requested character count.
+Background tag and entity extraction do not use these completion budgets.
 
 **Embedding Provider Comparison:**
 
