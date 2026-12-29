@@ -11,6 +11,7 @@ from qdrant_client import QdrantClient
 from werkzeug.exceptions import HTTPException
 
 from automem.config import RECALL_EXCLUDED_TYPES
+from automem.search import recall_timing as timing
 from automem.utils.tags import _canonicalize_prefix_filters, _compute_tag_prefixes
 
 _parse_iso_datetime: Optional[Callable[[Any], Optional[Any]]] = None
@@ -507,7 +508,8 @@ def _format_graph_result(
         return None
 
     seen_ids.add(memory_id)
-    relations: List[Dict[str, Any]] = fetch_relations(graph, memory_id)
+    with timing.measure("keyword_relations"):
+        relations: List[Dict[str, Any]] = fetch_relations(graph, memory_id)
 
     numeric_score = float(score) if score is not None else 0.0
     return {
@@ -577,7 +579,8 @@ def _graph_trending_results(
             LIMIT $limit
         """
         result = graph.query(query, params)
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("keyword", exc)
         logger.exception("Failed to load trending memories")
         return []
 
@@ -594,6 +597,7 @@ def _graph_trending_results(
     return trending
 
 
+@timing.measure("keyword")
 def _graph_keyword_search(
     graph: Any,
     query_text: str,
@@ -710,7 +714,8 @@ def _graph_keyword_search(
                 tag_mode,
                 tag_match,
             )
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("keyword", exc)
         logger.exception("Graph keyword search failed")
         return []
 
@@ -832,7 +837,8 @@ def _original_text_search(
                 )
                 break
             params["batch"] = min(params["batch"], _ORIGINAL_TEXT_MAX_SCAN - params["offset"])
-            rows = getattr(graph.query(query, params), "result_set", []) or []
+            with timing.measure("original_scan"):
+                rows = getattr(graph.query(query, params), "result_set", []) or []
             if not rows:
                 break
             page: List[Dict[str, Any]] = []
@@ -895,7 +901,8 @@ def _original_text_search(
         # The current-state callback can reject recall when it cannot verify
         # supersession. Do not hide that failure behind the optional channel.
         raise
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("original_text", exc)
         _logger.exception(
             "Original-text full-text search failed; other recall channels remain available"
         )
@@ -977,14 +984,17 @@ def _metadata_rows(
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
-        result = graph.query(query, params)
-    except Exception:
+        with timing.measure("metadata_scan"):
+            result = graph.query(query, params)
+    except Exception as exc:
+        timing.graph_failure("metadata", exc)
         logger.exception("Graph metadata keyword search failed")
         return []
 
     return getattr(result, "result_set", []) or []
 
 
+@timing.measure("metadata_refresh")
 def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[Any]]:
     """Return fresh rows in scan order, or request a new scan if the set changed."""
     try:
@@ -1014,7 +1024,8 @@ def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[A
                 return None
             rows.append((node, score))
         return rows
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("metadata_refresh", exc)
         if _logger is not None:
             _logger.exception("Could not refresh metadata candidates, retrying serially")
         return None
@@ -1115,7 +1126,8 @@ def _metadata_keyword_search(
             metadata_only_count += 1
         # Relations are fetched only for kept records — candidates can number in
         # the hundreds while the trimmed result is at most `limit`.
-        record["relations"] = fetch_relations(graph, memory_id)
+        with timing.measure("metadata_relations"):
+            record["relations"] = fetch_relations(graph, memory_id)
         matches.append(record)
         if metadata_only_count >= limit or len(matches) >= max_matches:
             break
@@ -1286,9 +1298,13 @@ def _vector_search(
 
 
 def _hydrate_vector_relations(
-    graph: Any, results: List[Dict[str, Any]], logger: Any = None
+    graph: Any,
+    results: List[Dict[str, Any]],
+    logger: Any = None,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> None:
     fetch_relations = _fetch_relations
+    pending = []
     for result in results:
         original_text_match = result.pop("_hydrate_original_text_relations", False)
         vector_match = result.get("source") == "qdrant" and result.get("match_type") == "vector"
@@ -1306,8 +1322,24 @@ def _hydrate_vector_relations(
         if not memory_id:
             continue
 
+        pending.append((memory_id, result))
+
+    if len(pending) > 1 and batch_relations is not None:
         try:
-            result["relations"] = fetch_relations(graph, memory_id)
+            with timing.measure("final_relations"):
+                grouped = batch_relations(graph, list(dict.fromkeys(key for key, _ in pending)))
+            for key, result in pending:
+                result["relations"] = grouped[key]
+            return
+        except Exception as exc:
+            timing.graph_failure("final_relations", exc)
+            if logger is not None:
+                logger.warning("Batched relation read failed, retrying individually")
+
+    for memory_id, result in pending:
+        try:
+            with timing.measure("final_relations"):
+                result["relations"] = fetch_relations(graph, memory_id)
         except Exception:
             if logger is not None:
                 logger.exception("Failed to hydrate recall relations for %s", memory_id)

@@ -442,15 +442,22 @@ class FakeGraph:
         if (
             "MATCH (m:Memory)" in query
             and "WHERE m.id IN $ids" in query
-            and "RETURN m.id, m.summary" in query
+            and "RETURN collect([m.id, m.summary" in query
         ):
             rows = []
             for memory_id in params.get("ids") or []:
                 memory = self.memories.get(str(memory_id))
-                if memory is None or memory.get("summary") is None:
+                if memory is None:
                     continue
-                rows.append([str(memory_id), memory.get("summary")])
-            return FakeResult(rows)
+                rows.append(
+                    [
+                        str(memory_id),
+                        memory.get("summary"),
+                        memory.get("enriched"),
+                        memory.get("processed"),
+                    ]
+                )
+            return FakeResult([[rows]])
 
         if "RETURN m, collect(replacement) AS state_replacements" in query:
             rows = []
@@ -697,17 +704,13 @@ class FakeGraph:
             return FakeResult(rows[: int(params.get("limit") or len(rows) or 1)])
 
         if (
-            "MATCH (m:Memory)-[r]->(related:Memory)" in query
+            "MATCH (m:Memory)-[r:INVALIDATED_BY|EVOLVED_INTO]->(related:Memory)" in query
             and "m.id IN $ids" in query
-            and "RETURN source_id" in query
+            and "RETURN collect([source_id" in query
             and "related" in query
         ):
             source_ids = [str(memory_id) for memory_id in (params.get("ids") or [])]
-            requested_types = {
-                str(rel_type).strip()
-                for rel_type in (params.get("types") or [])
-                if str(rel_type).strip()
-            }
+            requested_types = {"INVALIDATED_BY", "EVOLVED_INTO"}
             rows = []
             for source_id in source_ids:
                 for rel in self.relationships:
@@ -727,9 +730,14 @@ class FakeGraph:
                             rel.get("strength", 0.5),
                             rel.get("kind"),
                             FakeNode(related),
+                            sum(
+                                edge.get("id1") == related_id
+                                and edge.get("type") in requested_types
+                                for edge in self.relationships
+                            ),
                         ]
                     )
-            return FakeResult(rows)
+            return FakeResult([[rows]])
 
         # Recall-style graph query over memories
         if (

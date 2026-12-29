@@ -16,7 +16,7 @@ def _recall(params, vector_search, **kwargs):
     logger = Mock()
     with app.app.test_request_context("/recall", query_string=params):
         response = recall.handle_recall(
-            get_memory_graph=FakeGraph,
+            get_memory_graph=kwargs.pop("get_memory_graph", FakeGraph),
             get_qdrant_client=object,
             normalize_tag_list=lambda value: value if isinstance(value, list) else [],
             normalize_timestamp=lambda value: value,
@@ -257,6 +257,8 @@ def test_metadata_overlap_does_not_return_deleted_or_edited_content(workers, mon
             captured.set()
         elif "WHERE id(m) = node_id" in statement:
             rows = list(enumerate(stored.values()))
+        elif "RETURN collect([source_id" in statement:
+            rows = [[[]]]
         else:
             rows = []
         return Mock(result_set=rows)
@@ -281,3 +283,184 @@ def test_metadata_overlap_does_not_return_deleted_or_edited_content(workers, mon
         {"query": "blue ocean"}, search, metadata_keyword_search=helpers._metadata_keyword_search
     )
     assert {row["memory"]["content"] for row in result["results"]} == {"new text", "new match"}
+
+
+def test_recall_timing_tracks_parallel_and_busy_batches(workers):
+    params = {"queries": ["red apple", "green pear"], "limit": 1}
+
+    def search(*args):
+        return [_hit("shared", 0.9)]
+
+    parallel, stats = _recall(params, search, original_text_search=lambda *a, **k: [])
+    assert "phase_ms" not in parallel and "work" not in parallel
+    work = stats["work"]
+    assert work["worker_wait_count"] == 2
+    assert 0 <= work["worker_wait_max_ms"] <= work["worker_wait_ms"]
+    assert work["candidate_count"] == work["score_count"] == work["original_text_count"] == 2
+    assert work["dedupe_count"] == 3
+    assert sum(stats["phase_ms"].values()) == pytest.approx(stats["latency_ms"], abs=0.07)
+    with recall._pool_available:
+        serial, stats = _recall(params, search, original_text_search=lambda *a, **k: [])
+    assert stats["work"]["busy_batches"] == 1
+    assert "worker_wait_count" not in stats["work"]
+    assert serial == parallel
+
+
+@pytest.mark.parametrize("queries", [["blue ocean"], ["blue ocean", "green forest"]])
+def test_recall_timing_counts_metadata_timeouts_inside_successful_requests(
+    workers, monkeypatch, queries
+):
+    from automem.search import runtime_recall_helpers as helpers
+
+    original = FakeGraph.query
+
+    def fail_scan(graph, statement, *args, **kwargs):
+        if "metadata_text" in statement:
+            raise RuntimeError("Query timed out: PRIVATE_VALUE")
+        return original(graph, statement, *args, **kwargs)
+
+    monkeypatch.setattr(FakeGraph, "query", fail_scan)
+    monkeypatch.setattr(helpers, "_logger", Mock())
+    monkeypatch.setattr(recall, "RECALL_METADATA_SEARCH_ENABLED", True)
+    params = {"query": queries[0]} if len(queries) == 1 else {"queries": queries}
+    result, stats = _recall(
+        params,
+        lambda *_: [_hit("vector", 0.9)],
+        metadata_keyword_search=helpers._metadata_keyword_search,
+    )
+    assert result["results"][0]["id"] == "vector"
+    assert "PRIVATE_VALUE" not in str(stats)
+    work = stats["work"]
+    assert work["metadata_scan_count"] == len(queries)
+    assert work["metadata_errors"] == work["metadata_timeouts"] == len(queries)
+    assert work.get("prefetch_wait_count", 0) == int(len(queries) == 1)
+    assert recall.timing.active() is None
+
+
+def test_recall_timing_isolated_after_error_and_during_concurrent_recall():
+    ready = Barrier(2, timeout=5)
+
+    def call(failing):
+        def read(*args):
+            if failing:
+                recall.timing.graph_failure("keyword", ValueError("unavailable"))
+            ready.wait()
+            return []
+
+        return _recall({"query": "parallel"}, read)[1]["work"]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first, second = pool.map(call, [True, False])
+    assert first["keyword_errors"] == 1 and "keyword_timeouts" not in first
+    assert "keyword_errors" not in second
+    with pytest.raises(RuntimeError):
+        _recall({"query": "failure"}, Mock(side_effect=RuntimeError()))
+    assert recall.timing.active() is None
+
+
+@pytest.mark.parametrize("query", ["*", "", "blue ocean"])
+def test_graph_timeout_counted_for_trending_and_keyword_reads(query, monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    graph = Mock()
+    graph.query.side_effect = TimeoutError()
+    monkeypatch.setattr(helpers, "_logger", Mock())
+    with app.app.test_request_context("/recall"), recall.timing.collect():
+        assert helpers._graph_keyword_search(graph, query, 5, set()) == []
+        work = recall.timing.current().fields()["work"]
+    graph.query.assert_called_once()
+    assert work["keyword_count"] == work["keyword_timeouts"] == work["keyword_errors"] == 1
+
+
+def test_primary_state_is_checked_after_pagination_and_score_filter(monkeypatch):
+    checks = []
+    replaced = False
+
+    def replacements(graph, ids, now, logger):
+        checks.append(set(ids))
+        if replaced and "old" in ids:
+            return {"old": {"id": "current", "content": "current"}}
+        return {}
+
+    def originals(*args, candidate_filter, **kwargs):
+        nonlocal replaced
+        page = candidate_filter([_hit("one", 0.6)])
+        # A concurrent write supersedes a pending hit during the final empty page.
+        replaced = True
+        return page
+
+    monkeypatch.setattr(recall, "_active_replacements_for_memories", replacements)
+    result, _ = _recall(
+        {"query": "blue ocean", "limit": 5, "min_score": 0.5, "adaptive_floor": "false"},
+        lambda *_: [_hit("old", 0.9), _hit("excluded", 0.1)],
+        original_text_search=originals,
+    )
+    assert {v["id"] for v in result["results"]} == {"current", "one"}
+    assert checks == [{"one"}, {"old"}]
+
+
+def test_enrichment_skip_requires_positive_graph_evidence(monkeypatch):
+    graph = FakeGraph()
+    for key in ("done", "enriched", "fresh"):
+        graph.memories[key] = {"id": key, "summary": "stored", key: True}
+    graph.memories["done"]["processed"] = True
+
+    def search(*args):
+        hits = [_hit(key, 0.9) for key in ("done", "enriched", "fresh", "missing")]
+        hits[0]["memory"]["summary"] = "keep this"
+        return hits
+
+    calls = []
+    result, stats = _recall(
+        {"query": "blue ocean", "state_mode": "history"},
+        search,
+        get_memory_graph=lambda: graph,
+        jit_enrich_fn=lambda key, _: calls.append(key),
+    )
+    assert sorted(calls) == ["fresh", "missing"]
+    memories = {r["id"]: r["memory"] for r in result["results"]}
+    assert memories["done"]["summary"] == "keep this"
+    assert memories["enriched"]["summary"] == "stored"
+    assert "processed" not in memories["done"]
+    assert stats["work"]["enrichment_skipped"] == 2
+    assert len([q for q, _ in graph.queries if "m.processed" in q]) == 1
+
+    monkeypatch.setattr(graph, "query", Mock(side_effect=TimeoutError()))
+    calls.clear()
+    _recall(
+        {"query": "blue ocean", "state_mode": "history"},
+        search,
+        get_memory_graph=lambda: graph,
+        jit_enrich_fn=lambda key, _: calls.append(key),
+    )
+    assert sorted(calls) == ["done", "enriched", "fresh", "missing"]
+
+
+def test_batch_relationships_preserve_sources_and_retry_failed_reads(monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+    from automem.search.runtime_relations import fetch_relations_batch
+
+    graph = Mock()
+    edges = [
+        ["two", "RELATES_TO", 0.3, None, {"id": "c"}],
+        ["one", "RELATES_TO", 0.8, None, {"id": "a"}],
+        ["one", "RELATES_TO", 0.6, None, {"id": "b"}],
+    ]
+    graph.query.return_value.result_set = [[edges]]
+    grouped = fetch_relations_batch(graph, ["one", "two", "zero"], 2, dict, dict)
+    assert graph.query.call_args.args[1] == {"ids": ["one", "two", "zero"], "limit": 2}
+    assert [r["memory"]["id"] for r in grouped["one"]] == ["a", "b"]
+    assert len(grouped["two"]) == 1
+    assert grouped["zero"] == []
+
+    rows = [
+        {"id": "one", "source": "qdrant", "match_type": "vector"},
+        {"id": "two", "_hydrate_original_text_relations": True},
+        {"id": "keep", "source": "qdrant", "match_type": "vector", "relations": ["existing"]},
+    ]
+    monkeypatch.setattr(helpers, "_fetch_relations", lambda graph, key: grouped[key])
+    batch = Mock(side_effect=TimeoutError())
+    helpers._hydrate_vector_relations(graph, rows, Mock(), batch)
+    batch.assert_called_once_with(graph, ["one", "two"])
+    assert [row["relations"] for row in rows] == [grouped["one"], grouped["two"], ["existing"]]
+    assert "_hydrate_original_text_relations" not in rows[1]

@@ -50,11 +50,18 @@ class FailingGraph:
                 return SimpleNamespace(
                     result_set=[
                         [
-                            "old",
-                            "INVALIDATED_BY",
-                            0.9,
-                            None,
-                            SimpleNamespace(properties={"id": "mid", "content": "outdated"}),
+                            [
+                                [
+                                    "old",
+                                    "INVALIDATED_BY",
+                                    0.9,
+                                    None,
+                                    SimpleNamespace(
+                                        properties={"id": "mid", "content": "outdated"}
+                                    ),
+                                    1,
+                                ]
+                            ]
                         ]
                     ]
                 )
@@ -156,7 +163,9 @@ def test_index_independent_query_follows_chain_and_ignores_missing_ids():
     )
     assert result["old"]["id"] == "current"
     assert "missing" not in result
-    replacement_queries = [query for query, _params in graph.queries if "RETURN source_id" in query]
+    replacement_queries = [
+        query for query, _params in graph.queries if "RETURN collect([source_id" in query
+    ]
     assert replacement_queries
     assert all("UNWIND" not in query and "m.id IN $ids" in query for query in replacement_queries)
 
@@ -188,7 +197,7 @@ def test_real_falkordb_replacement_query_scans_once_and_preserves_chain(monkeypa
                 "127.0.0.1::6379",
                 "--tmpfs",
                 "/data",
-                "falkordb/falkordb:latest",
+                os.environ.get("FALKORDB_TEST_IMAGE", "falkordb/falkordb:latest"),
             ],
             check=True,
             capture_output=True,
@@ -253,6 +262,25 @@ def test_real_falkordb_replacement_query_scans_once_and_preserves_chain(monkeypa
             "kind": "correction",
         }
         assert "missing" not in result
+        # A graph row cap must not omit either a second source or an
+        # active replacement ordered after an expired one.
+        from redis import Redis
+
+        from automem.search.runtime_relations import fetch_relations_batch
+
+        Redis(host="127.0.0.1", port=port).execute_command(
+            "GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 1
+        )
+        capped = _active_replacements_for_memories(
+            recorded, ["id-1", "mid"], datetime.now(timezone.utc), Mock()
+        )
+        assert {k: v["id"] for k, v in capped.items()} == {"id-1": "head", "mid": "head"}
+        grouped = fetch_relations_batch(
+            graph, ["id-1", "mid", "head"], 1, lambda node: node.properties, dict
+        )
+        assert grouped["id-1"][0]["memory"]["id"] == "expired"
+        assert grouped["mid"][0]["memory"]["id"] == "head"
+        assert grouped["head"] == []
         query, params = recorded.calls[0]
         assert params["ids"] == ["id-1", "missing"]
         plan = str(graph.explain(query, params))

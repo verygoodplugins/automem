@@ -404,3 +404,53 @@ python scripts/health_monitor.py --once | grep drift_percent
 - [Environment Variables](./ENVIRONMENT_VARIABLES.md)
 - [Railway Deployment](./RAILWAY_DEPLOYMENT.md)
 - [Post-Deploy Checklist](./RAILWAY_DEPLOYMENT.md#post-deploy-checklist)
+
+## Diagnosing slow recall
+
+The API adds numeric timings to the structured `recall_complete` log record.
+The new fields contain no query text, memory IDs or exception details.
+Start with `phase_ms`. Its values partition the reported server latency
+(up to rounding), ending before event delivery, access tracking, JSON encoding
+and network transfer.
+
+| Phase | Work included |
+| --- | --- |
+| setup | Request parsing, stores and query preparation |
+| load | Waiting for candidate retrieval across all batches |
+| rank | Ordered per-query work including original text, filtering, scoring and local ranking |
+| merge | Deduplication, sorting and priority selection across queries |
+| expand, select | Graph and entity expansion, then state, score and scope filters |
+| relations, summaries | Loading and filtering final relationships, then filling summaries |
+| enrich, identity, response | Inline enrichment, entity lookup and response assembly |
+
+Use `work` to investigate an expensive phase. Each measured operation reports
+its call count, cumulative milliseconds and longest call as `_count`, `_ms`
+and `_max_ms`. Missing operations have no samples. These measurements can
+overlap or nest, so adding them double-counts elapsed time.
+
+- `worker_wait` runs from submission to worker start. `busy_batches` counts
+  batches run serially because another request held the pool.
+  `candidate` covers an entire candidate load. `prefetch_wait` measures
+  dispatch of a speculative metadata scan for one query.
+- `keyword`, `metadata_scan`, `metadata_refresh`, `original_text` and
+  `original_scan` distinguish graph work. Original scans are a subset of
+  original-text search. Check `metadata_errors` and its subset
+  `metadata_timeouts` even on HTTP 200. Timeout classification uses the
+  exception type or a timeout message from the driver.
+- `score` measures each pass over the candidate set. `state`, `dedupe` and
+  `priority` include their work across calls.
+- `keyword_relations`, `metadata_relations` and `final_relations` show where
+  relationship reads occur. The top-level `jit_count` counts results updated
+  during inline enrichment.
+
+### Interpreting batched reads
+
+- `state_count` counts filtering passes. `state_read_count` counts actual
+  graph requests, including follow-up hops for replacement chains. A batched
+  check inspects successor edges in the same read and skips empty hops.
+- `final_relations_count` counts reads after selection. A successful batch
+  can return edges for several results. On a batch failure,
+  `final_relations_errors` increases and individual reads are retried.
+- The summaries phase also reads enrichment flags. `enrichment_skipped`
+  counts memories already processed in the graph. Missing or unavailable
+  flags leave the usual per-memory check in place before writing.
