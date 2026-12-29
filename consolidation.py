@@ -9,6 +9,7 @@ Implements biological memory consolidation patterns:
 - Controlled forgetting with archival
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Set
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 try:  # pragma: no cover - optional dependency in tests
     from qdrant_client.http import models as qdrant_models
@@ -99,6 +100,15 @@ def _load_embedding(raw: Any) -> Optional[List[float]]:
             return None
 
     return None
+
+
+def _cluster_identity(memory_ids: Sequence[str]) -> tuple[str, str]:
+    """Derive a deterministic (cluster_id, cluster_signature) from member IDs."""
+
+    canonical = "\x00".join(sorted({str(mid) for mid in memory_ids}))
+    signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    cluster_id = str(uuid5(NAMESPACE_URL, f"automem:cluster:{signature}"))
+    return cluster_id, signature
 
 
 def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> float:
@@ -588,13 +598,15 @@ class MemoryConsolidator:
                 components.append([memories[i] for i in sorted(component)])
 
         for cluster_mems in components:
+            ordered_mems = sorted(cluster_mems, key=lambda m: m.id)
+
             # Calculate cluster theme
-            types = [m.type or "Memory" for m in cluster_mems]
-            dominant_type = max(set(types), key=types.count)
+            types = [m.type or "Memory" for m in ordered_mems]
+            dominant_type = max(sorted(set(types)), key=types.count)
 
             # Find temporal range
             timestamps = []
-            for m in cluster_mems:
+            for m in ordered_mems:
                 parsed = _parse_iso_datetime(m.timestamp)
                 if parsed:
                     timestamps.append(parsed)
@@ -604,14 +616,18 @@ class MemoryConsolidator:
             else:
                 time_span_days = 0
 
+            memory_ids = [m.id for m in ordered_mems]
+            cluster_id, cluster_signature = _cluster_identity(memory_ids)
+
             clusters.append(
                 {
-                    "cluster_id": str(uuid4()),
-                    "memory_ids": [m.id for m in cluster_mems],
-                    "size": len(cluster_mems),
+                    "cluster_id": cluster_id,
+                    "cluster_signature": cluster_signature,
+                    "memory_ids": memory_ids,
+                    "size": len(ordered_mems),
                     "dominant_type": dominant_type,
                     "time_span_days": time_span_days,
-                    "sample_content": cluster_mems[0].content[:100],
+                    "sample_content": ordered_mems[0].content[:100],
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -936,41 +952,56 @@ class MemoryConsolidator:
                 logger.info("Clustering similar memories...")
                 clusters = self.cluster_similar_memories()
 
-                # Create cluster meta-memories if significant
+                # Upsert cluster meta-memories if significant so reruns are idempotent
                 meta_created = 0
+                meta_updated = 0
                 for cluster in clusters:
                     if cluster["size"] >= 5 and not dry_run:
-                        # Create a meta-memory representing the cluster
+                        # Create or update a meta-memory representing the cluster
                         meta_content = f"Meta-pattern: {cluster['dominant_type']} cluster with {cluster['size']} memories over {cluster['time_span_days']} days. Theme: {cluster['sample_content']}"
 
                         meta_query = """
-                            CREATE (m:Memory:MetaMemory {
-                                id: $id,
-                                content: $content,
-                                type: 'MetaPattern',
-                                confidence: 0.8,
-                                cluster_size: $size,
-                                timestamp: $timestamp,
-                                relevance_score: 0.9
-                            })
+                            MERGE (m:Memory {id: $id})
+                            ON CREATE SET
+                                m.content = $content,
+                                m.type = 'MetaPattern',
+                                m.confidence = 0.8,
+                                m.cluster_size = $size,
+                                m.cluster_signature = $signature,
+                                m.timestamp = $timestamp,
+                                m.updated_at = $timestamp,
+                                m.relevance_score = 0.9,
+                                m.consolidation_count = 1
+                            ON MATCH SET
+                                m.content = $content,
+                                m.cluster_size = $size,
+                                m.cluster_signature = $signature,
+                                m.updated_at = $timestamp,
+                                m.relevance_score = 0.9,
+                                m.consolidation_count = coalesce(m.consolidation_count, 1) + 1
+                            SET m:MetaMemory
+                            RETURN m.consolidation_count = 1 AS created
                         """
 
-                        self.graph.query(
+                        meta_result = self.graph.query(
                             meta_query,
                             {
                                 "id": cluster["cluster_id"],
+                                "signature": cluster.get("cluster_signature"),
                                 "content": meta_content,
                                 "size": cluster["size"],
                                 "timestamp": cluster["created_at"],
                             },
                         )
+                        rows = getattr(meta_result, "result_set", meta_result) or []
+                        was_created = bool(rows[0][0]) if rows and rows[0] else True
 
-                        # Link meta-memory to cluster members
+                        # Link meta-memory to cluster members idempotently
                         for mem_id in cluster["memory_ids"]:
                             link_query = """
                                 MATCH (meta:MetaMemory {id: $meta_id})
                                 MATCH (m:Memory {id: $mem_id})
-                                CREATE (meta)-[:SUMMARIZES]->(m)
+                                MERGE (meta)-[:SUMMARIZES]->(m)
                             """
                             try:
                                 self.graph.query(
@@ -980,14 +1011,18 @@ class MemoryConsolidator:
                                         "mem_id": mem_id,
                                     },
                                 )
-                            except:
+                            except Exception:
                                 pass
 
-                        meta_created += 1
+                        if was_created:
+                            meta_created += 1
+                        else:
+                            meta_updated += 1
 
                 results["steps"]["cluster"] = {
                     "clusters_found": len(clusters),
                     "meta_memories_created": meta_created,
+                    "meta_memories_updated": meta_updated,
                     "sample_clusters": clusters[:2] if clusters else [],
                 }
 
