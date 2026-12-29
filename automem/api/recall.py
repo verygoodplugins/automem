@@ -34,7 +34,11 @@ from automem.config import (
     expand_relation_query_types,
     normalize_relation_type,
 )
-from automem.search.runtime_recall_helpers import _hydrate_vector_relations
+from automem.search.runtime_recall_helpers import (
+    _hydrate_vector_relations,
+    _metadata_keyword_search,
+    _metadata_rows,
+)
 from automem.utils.graph import _serialize_node
 from automem.utils.scoring import active_score_weights
 from automem.utils.time import _parse_iso_datetime, query_has_temporal_intent, utc_now
@@ -1854,6 +1858,9 @@ def _expand_related_memories(
 # Share a bounded pool across requests. Threads start on the first multi-query call.
 _query_pool = ThreadPoolExecutor(max_workers=RECALL_QUERY_WORKERS, thread_name_prefix="recall")
 _pool_available = Lock()
+# A speculative scan must not take capacity from multi-query requests.
+_metadata_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recall-metadata")
+_metadata_slot = Lock()
 
 
 @dataclass
@@ -2172,7 +2179,7 @@ def handle_recall(
         mid = str(result.get("id") or mem.get("id") or mem.get("memory_id") or "")
         return (primary, secondary, mid)
 
-    def _load_candidates(query_str: str) -> _QueryCandidates:
+    def _load_primary(query_str: str) -> _QueryCandidates:
         """Independent reads only. Keep state replacements and ranking on the request thread."""
         language_hint = _detect_language_hint(
             language_hint_param, context_label, query_str, active_path
@@ -2189,7 +2196,7 @@ def handle_recall(
         local_results: List[Dict[str, Any]] = []
         vector_matches: List[Dict[str, Any]] = []
         vector_seen: set[str] = set()
-        vector_ms = metadata_ms = 0.0
+        vector_ms = 0.0
 
         if qdrant_client is not None:
             # Over-fetch vector candidates so the richer final scoring
@@ -2247,38 +2254,86 @@ def handle_recall(
             )
             local_results.extend(graph_matches[:remaining_slots])
 
+        return _QueryCandidates(
+            query_str, local_results, context_profile, len(vector_matches), vector_ms, 0.0
+        )
+
+    def _load_candidates(query_str: str) -> _QueryCandidates:
         if (
-            graph is not None
-            and metadata_keyword_search is not None
-            and query_str
-            and RECALL_METADATA_SEARCH_ENABLED
+            graph is None
+            or metadata_keyword_search is None
+            or not query_str
+            or not RECALL_METADATA_SEARCH_ENABLED
         ):
-            metadata_slots = max(1, min(per_query_limit, 10))
-            metadata_upgrade_ids = {
-                memory_id
-                for memory_id in (_result_memory_id(result) for result in local_results)
-                if memory_id
-            }
+            return _load_primary(query_str)
+
+        metadata_slots = max(1, min(per_query_limit, 10))
+
+        def scan() -> Tuple[List[Any], float]:
             started = time.perf_counter()
-            metadata_matches = metadata_keyword_search(
+            rows = _metadata_rows(
                 graph,
                 query_str,
                 metadata_slots,
-                set(metadata_upgrade_ids),
-                start_time=start_time,
-                end_time=end_time,
-                tag_filters=tag_filters,
-                tag_mode=tag_mode,
-                tag_match=tag_match,
-                exclude_tags=exclude_tags,
-                include_seen_ids=metadata_upgrade_ids,
+                start_time,
+                end_time,
+                tag_filters,
+                tag_mode,
+                tag_match,
+                prefetch=True,
             )
-            metadata_ms = (time.perf_counter() - started) * 1000
-            local_results.extend(metadata_matches)
+            return rows, (time.perf_counter() - started) * 1000
 
-        return _QueryCandidates(
-            query_str, local_results, context_profile, len(vector_matches), vector_ms, metadata_ms
+        # Only the built-in graph scan is independent. Wait for vector IDs
+        # before scoring upgrades, limiting the results or loading relations.
+        # Multi-query requests already use the worker pool, never nest jobs.
+        prepared = {}
+        if (
+            len(queries_to_run) == 1
+            and RECALL_QUERY_WORKERS > 1
+            and qdrant_client is not None
+            and not embedding_param
+            and query_str != "*"
+            and metadata_keyword_search is _metadata_keyword_search
+            and _metadata_slot.acquire(blocking=False)
+        ):
+            try:
+                future = _metadata_pool.submit(copy_context().run, scan)
+                try:
+                    candidates = _load_primary(query_str)
+                finally:
+                    wait([future])
+                prepared["prefetched_rows"], candidates.metadata_ms = future.result()
+            finally:
+                _metadata_slot.release()
+        else:
+            candidates = _load_primary(query_str)
+
+        local_results = candidates.results
+        metadata_upgrade_ids = {
+            memory_id
+            for memory_id in (_result_memory_id(result) for result in local_results)
+            if memory_id
+        }
+        started = time.perf_counter()
+        metadata_matches = metadata_keyword_search(
+            graph,
+            query_str,
+            metadata_slots,
+            set(metadata_upgrade_ids),
+            start_time=start_time,
+            end_time=end_time,
+            tag_filters=tag_filters,
+            tag_mode=tag_mode,
+            tag_match=tag_match,
+            exclude_tags=exclude_tags,
+            include_seen_ids=metadata_upgrade_ids,
+            **prepared,
         )
+        candidates.metadata_ms += (time.perf_counter() - started) * 1000
+        local_results.extend(metadata_matches)
+
+        return candidates
 
     def _rank_query(candidates: _QueryCandidates) -> Tuple[List[Dict[str, Any]], bool]:
         query_str = candidates.query

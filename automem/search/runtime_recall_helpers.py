@@ -913,31 +913,22 @@ def _original_text_search(
     return selected
 
 
-def _metadata_keyword_search(
+def _metadata_rows(
     graph: Any,
     query_text: str,
     limit: int,
-    seen_ids: set[str],
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
-    exclude_tags: Optional[List[str]] = None,
-    include_seen_ids: Optional[set[str]] = None,
-) -> List[Dict[str, Any]]:
+    *,
+    prefetch: bool = False,
+) -> List[Any]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
-    serialize_node = _serialize_node
-    fetch_relations = _fetch_relations
     logger = _logger
-    if (
-        prepare_tag_filters is None
-        or build_graph_tag_predicate is None
-        or serialize_node is None
-        or fetch_relations is None
-        or logger is None
-    ):
+    if prepare_tag_filters is None or build_graph_tag_predicate is None or logger is None:
         raise RuntimeError("recall helpers are not configured")
 
     normalized = query_text.strip().lower()
@@ -947,12 +938,6 @@ def _metadata_keyword_search(
     keywords = _metadata_prefilter_terms(normalized)
     if not keywords:
         return []
-    upgrade_seen_ids = {
-        str(memory_id).strip()
-        for memory_id in (include_seen_ids or set())
-        if str(memory_id).strip()
-    }
-
     try:
         base_where = ["m.metadata IS NOT NULL", "coalesce(m.archived, false) = false"]
         scan_limit = min(max(limit * 25, METADATA_SCAN_LIMIT_MIN), METADATA_SCAN_LIMIT_MAX)
@@ -983,7 +968,7 @@ def _metadata_keyword_search(
                  CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
             WITH m, SUM(kw_score) AS score
             WHERE score > 0
-            RETURN m, score
+            RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
@@ -992,8 +977,82 @@ def _metadata_keyword_search(
         logger.exception("Graph metadata keyword search failed")
         return []
 
+    return getattr(result, "result_set", []) or []
+
+
+def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[Any]]:
+    """Return fresh rows in scan order, or request a new scan if the set changed."""
+    try:
+        # UNWIND with an internal ID equality uses a direct FalkorDB node lookup
+        # even without a property index. Internal IDs can be reused after deletion.
+        current = graph.query(
+            """
+            UNWIND $ids AS node_id
+            MATCH (m:Memory) WHERE id(m) = node_id
+            RETURN id(m), m
+            """,
+            {"ids": [row[0] for row in candidates]},
+        )
+        by_id = dict(current.result_set)
+        rows = []
+        for node_id, memory_id, updated_at, metadata, score in candidates:
+            node = by_id.get(node_id)
+            if node is None:
+                return None
+            props = getattr(node, "properties", node)
+            if (
+                props.get("id") != memory_id
+                or props.get("updated_at") != updated_at
+                or props.get("metadata") != metadata
+                or props.get("archived")
+            ):
+                return None
+            rows.append((node, score))
+        return rows
+    except Exception:
+        if _logger is not None:
+            _logger.exception("Could not refresh metadata candidates, retrying serially")
+        return None
+
+
+def _metadata_keyword_search(
+    graph: Any,
+    query_text: str,
+    limit: int,
+    seen_ids: set[str],
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    tag_filters: Optional[List[str]] = None,
+    tag_mode: str = "any",
+    tag_match: str = "prefix",
+    exclude_tags: Optional[List[str]] = None,
+    include_seen_ids: Optional[set[str]] = None,
+    *,
+    prefetched_rows: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
+    serialize_node = _serialize_node
+    fetch_relations = _fetch_relations
+    if serialize_node is None or fetch_relations is None:
+        raise RuntimeError("recall helpers are not configured")
+
+    rows = None
+    if prefetched_rows is not None:
+        if not prefetched_rows:
+            return []
+        rows = _refresh_metadata_rows(graph, prefetched_rows)
+    if rows is None:
+        rows = _metadata_rows(
+            graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
+        )
+
+    upgrade_seen_ids = {
+        str(memory_id).strip()
+        for memory_id in (include_seen_ids or set())
+        if str(memory_id).strip()
+    }
+
     candidates: List[Dict[str, Any]] = []
-    for row in getattr(result, "result_set", []) or []:
+    for row in rows:
         node = row[0]
         data = serialize_node(node)
         memory_id = str(data.get("id")) if data.get("id") is not None else None
