@@ -76,6 +76,7 @@ AutoMem supports five embedding backends with automatic fallback.
 | `EMBEDDING_PROVIDER` | Embedding backend selection | `auto` | `auto`, `voyage`, `openai`, `local`, `ollama`, `placeholder` |
 | `VOYAGE_API_KEY` | Voyage API key (for Voyage provider) | - | `pa-...` |
 | `VOYAGE_MODEL` | Voyage embedding model | `voyage-4` | `voyage-4`, `voyage-4-large`, `voyage-4-lite` |
+| `VOYAGE_NANO_QUERIES` | Opt into local Voyage 4 Nano query embeddings at Docker build time and runtime. See the deployment notes below. | `0` | `0`, `1` |
 | `VOYAGE_INPUT_TYPES` | Voyage `input_type` roles. `query` (default) sends `input_type=query` on recall only and works on existing stores with no re-embed. `off` sends no `input_type`. `both` also embeds stored memories as `document`; switching an existing store to or from `both` requires a full re-embed (`scripts/reembed_embeddings.py`) | `query` | `query`, `off`, `both` |
 | `OPENAI_API_KEY` | API key (OpenAI or compatible provider) | - | `sk-proj-...` |
 | `OPENAI_BASE_URL` | Custom base URL for OpenAI-compatible APIs (embeddings and classification/enrichment LLM calls) | - | `https://openrouter.ai/api/v1` |
@@ -135,6 +136,9 @@ Set `OLLAMA_BASE_URL` when the Ollama server is not at `http://localhost:11434`.
 - Requires `VOYAGE_API_KEY`
 - Optional model override via `VOYAGE_MODEL` (default `voyage-4`)
 - Recall queries are embedded with `input_type=query` by default (`VOYAGE_INPUT_TYPES=query`); stored memories stay untyped, so existing stores need no re-embed. Set `VOYAGE_INPUT_TYPES=off` to restore untyped queries
+- For an existing 1,024-dimensional Voyage 4 collection, set `VOYAGE_NANO_QUERIES=1` both as a Docker build argument and as an environment variable. On Railway, set the service variable and rebuild. Keep `VOYAGE_MODEL=voyage-4`, `VOYAGE_INPUT_TYPES=query`, and the API key. Writes and backfills still use the hosted API and existing vectors stay in place. Local queries can change result order. Only enable this for an index known to use Voyage 4.
+- The opt-in image downloads about 1.4 GB of pinned [ONNX files](https://huggingface.co/onnx-community/voyage-4-nano-ONNX/tree/fb6f32cceb63b6eac92e1fdc08e00d03c41cdf5a), verifies their digests, and runs an inference check. Budget memory per worker process. No Hugging Face code or model download runs at request time.
+- The API logs local query duration and hosted fallback. Unavailable models, inference errors, inputs above 2,048 characters or 512 tokens including the [query prompt](https://huggingface.co/MongoDB/voyage-4-nano), and requests beyond three concurrent inferences use hosted Voyage. This setting does not guarantee offline operation. Set it to `0` and restart to restore hosted queries. Rebuild without the flag to remove the model from the image.
 - Voyage 4 family supports output dimensions `256`, `512`, `1024`, or `2048`
 - Set `VECTOR_SIZE` to one of the supported Voyage dimensions
 - Voyage's free tier covers typical AutoMem usage. See the maintained [Voyage pricing page](https://docs.voyageai.com/docs/pricing) for current limits and rates.
