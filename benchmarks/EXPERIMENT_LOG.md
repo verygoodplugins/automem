@@ -581,4 +581,21 @@ subset. This measures the metadata stage alone and uses no model or judge.
 
 There was no material speedup on this small, scoped workload. Keep the
 feature opt-in and measure larger collections and real query mixes in shadow
-mode. No end-to-end LoCoMo score was computed.
+mode.
+
+A separate HTTP recall check used the LoCoMo-mini snapshot (1,576 memories
+and 1,654 vectors in each arm), the conversation scope and local Voyage 4
+Nano query embeddings (1,024 dimensions). The evidence-assisted diagnostic
+skipped 69 questions without a model judge. It measures retrieved evidence
+and does not establish answer quality.
+
+| Revision | Scored hits | Diagnostic |
+|---|---:|---:|
+| main d8cdaa0, scan | 193/235 | 82.13% |
+| develop 4fc40d8, scan | 193/235 | 82.13% |
+| e075bd3, index enabled | 193/235 | 82.13% |
+
+Every per-question verdict and result count agreed with develop. The
+instrumented lookup returned indexed candidates 196 times and fell back to
+the scan on 169 ties. The harness can issue multiple requests per question.
+Concurrent runs share CPU, so wall times are unsuitable for speed comparisons.
