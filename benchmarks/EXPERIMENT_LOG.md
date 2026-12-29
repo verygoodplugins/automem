@@ -145,6 +145,21 @@ Detailed experiment history:
 | 2026-12-28 | Parallel recall (no judge) | main `d8cdaa0` / `perf/parallel-recall` based on `ac91e16` | **194/235 both** | -- | -- | -- | Voyage 4, isolated mini snapshots. Used `--scope-prefix conversation` to match legacy snapshot tags. All 304 verdicts and result counts agreed, including 69 skipped questions. On the candidate, 12 paired three-query requests with `limit=5` and 1 vs 3 workers had median server times of 832 vs 340 ms. All top-five IDs matched in order, and 11/12 were faster. |
 | 2026-12-28 | Overlap single-query metadata reads (no judge) | main `d8cdaa0` / `perf/overlap-metadata-recall` based on `c7466df` | **194/235 both** | -- | -- | -- | Voyage 4 and `--scope-prefix conversation` on isolated mini snapshots. All 304 verdicts and result counts agreed, including 69 skipped questions. Replaying six pairs of synthetic vector and metadata delays saved a median 334 ms. This optimistic estimate treats the entire metadata stage as parallelizable. Only the graph scan can actually overlap. |
 
+### 2026-12-29 Voyage 4 Nano query trial
+
+On the isolated LoCoMo-mini Voyage 4 snapshot, main `d8cdaa0` with replayed
+Nano query vectors and the live local Nano candidate with #355 both scored
+193/235. All 304 verdicts and result counts agreed, including 69 questions
+skipped without a judge. The candidate performed 456 local embeddings over
+520 recall requests, including tag-only reads. Hosted calls were disabled
+and there were no fallbacks. The earlier hosted Voyage 4 run scored 194/235.
+These evidence-assisted checks test integration and do not establish equal quality.
+
+In a separate 160-message public LoCoMo subset at limit five, switching from
+Voyage 4 query replay to live Nano queries against the same hosted document
+vectors dropped first-place hits from 35 to 32 and top-five hits from 49 to
+47 over 50 questions. Check retrieval on your workload before enabling.
+
 ### 2026-11-14 LoCoMo harness: evidence-assisted diagnostic, not QA accuracy
 
 No new run; this entry relabels existing results. For every category 1-4

@@ -14,6 +14,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
+# Only opt-in deployments download the pinned query model. Keep the weights
+# in a separate layer so unrelated application changes reuse the build cache.
+ARG VOYAGE_NANO_QUERIES=0
+COPY automem/embedding/voyage_nano.py /tmp/voyage_nano.py
+RUN if [ "$VOYAGE_NANO_QUERIES" = "1" ]; then python /tmp/voyage_nano.py; fi
+
 # Copy the full application source
 COPY . .
 

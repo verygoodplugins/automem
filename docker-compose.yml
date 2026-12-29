@@ -60,7 +60,10 @@ services:
     restart: unless-stopped
 
   flask-api:
-    build: .
+    build:
+      context: .
+      args:
+        VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
     ports:
       - "${AUTOMEM_API_HOST_PORT:-8001}:8001" # Flask API
     env_file:
@@ -87,6 +90,7 @@ services:
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
       VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-4}
       VOYAGE_INPUT_TYPES: ${VOYAGE_INPUT_TYPES:-query}
+      VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
