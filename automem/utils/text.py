@@ -161,7 +161,7 @@ def summarize_content(
         extra_params: dict = {}
         if model.startswith("gpt-6-luna"):
             extra_params["max_completion_tokens"] = token_limit
-            extra_params["reasoning_effort"] = "none"
+            extra_params["extra_body"] = {"reasoning_effort": "none"}
             extra_params["temperature"] = 0.3
         elif model.startswith(("o", "gpt-5", "gpt-6")):
             extra_params["max_completion_tokens"] = token_limit

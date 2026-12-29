@@ -248,7 +248,10 @@ def synthesize_identity(
         # max_completion_tokens=500 and keeps temperature supported); other reasoning models
         # reject temperature under default reasoning effort.
         if model.startswith("gpt-6-luna"):
-            extra_kwargs: dict[str, Any] = {"reasoning_effort": "none", "temperature": 0.3}
+            extra_kwargs: dict[str, Any] = {
+                "extra_body": {"reasoning_effort": "none"},
+                "temperature": 0.3,
+            }
             fallback_kwargs: dict[str, Any] = {"temperature": 0.3}
         elif model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
             extra_kwargs = {}
@@ -271,7 +274,7 @@ def synthesize_identity(
                 **extra_kwargs,
             )
         except TypeError:
-            # Older clients that don't support max_completion_tokens or reasoning_effort
+            # Older clients that don't support max_completion_tokens
             response = openai_client.chat.completions.create(
                 model=model,
                 messages=[

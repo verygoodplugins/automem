@@ -164,7 +164,7 @@ Return JSON with: {"type": "<type>", "confidence": <0.0-1.0>}"""
         if uses_max_completion_tokens:
             extra_params["max_completion_tokens"] = 50
             if self._classification_model.startswith("gpt-6-luna"):
-                extra_params["reasoning_effort"] = "none"
+                extra_params["extra_body"] = {"reasoning_effort": "none"}
         else:
             extra_params["max_tokens"] = 50
             extra_params["temperature"] = 0.3

@@ -97,7 +97,7 @@ class TestSummarizeContent:
         assert result == "Short summary."
         kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert kwargs["max_completion_tokens"] == 75
-        assert kwargs["reasoning_effort"] == "none"
+        assert kwargs["extra_body"] == {"reasoning_effort": "none"}
         assert kwargs["temperature"] == 0.3
         assert "max_tokens" not in kwargs
 
@@ -113,7 +113,7 @@ class TestSummarizeContent:
         assert result == "Short summary."
         kwargs = mock_client.chat.completions.create.call_args.kwargs
         assert kwargs["max_completion_tokens"] == 75
-        assert "reasoning_effort" not in kwargs
+        assert "extra_body" not in kwargs
         assert "temperature" not in kwargs
         assert "max_tokens" not in kwargs
 
