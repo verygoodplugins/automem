@@ -43,9 +43,9 @@ def test_unusable_index_rescans_including_tie_at_limit(monkeypatch, failure):
     graph = Mock()
     responses = {
         "absent": [result()],
-        "incomplete": [ready(), result([1])],
-        "tie": [ready(), result(), result(["a", 1, 0.7, "2025"], ["b", 1, 0.7, "2025"])],
-        "error": [ready(), result(), TimeoutError("test")],
+        "incomplete": [ready(), result(["gap", -1, None, None])],
+        "tie": [ready(), result(["a", 1, 0.7, "2025"], ["b", 1, 0.7, "2025"])],
+        "error": [ready(), TimeoutError("test")],
         "conflict": [result([["content"], {"content": ["FULLTEXT"]}, "OPERATIONAL"])],
     }
     graph.query.side_effect = responses[failure]
@@ -58,7 +58,7 @@ def test_unusable_index_rescans_including_tie_at_limit(monkeypatch, failure):
 def test_success_does_not_scan_even_when_empty(monkeypatch):
     monkeypatch.setattr(ix, "MODE", "on")
     graph = Mock()
-    graph.query.side_effect = [ready(), result(), result()]
+    graph.query.side_effect = [ready(), result()]
     scan = Mock()
     assert ix.search(graph, scan, "query", {"limit": 1}, ["abc"], False) == []
     scan.assert_not_called()
@@ -79,7 +79,7 @@ def test_shadow_returns_scan_and_never_logs_inputs(monkeypatch, caplog, path):
         "different": result(),
         "error": TimeoutError("private-error"),
     }
-    graph.query.side_effect = [ready(), result(), response[path]]
+    graph.query.side_effect = [ready(), response[path]]
 
     def search():
         return ix.search(graph, lambda: baseline, "private-query", {"limit": 5}, ["private"], True)
@@ -99,16 +99,18 @@ def test_backfill_retries_after_concurrent_edit(monkeypatch):
     graph = Mock()
     graph.query.side_effect = [
         ready(),
-        result(["id", "old"]),
+        result([18, 18]),
+        result([18, "old"]),
         result([0]),
-        result(["id", "new"]),
+        result([18, 18]),
+        result([18, "new"]),
         result([1]),
         result(),
     ]
     assert ix.backfill(graph) == 1
-    stmt, args = graph.query.call_args_list[4].args
+    stmt, args = graph.query.call_args_list[6].args
     assert "m.metadata = row.source" in stmt and "m.metadata_grams_v1 IS NULL" in stmt
-    assert args["rows"] == [{"id": "id", "source": "new", "grams": "znew"}]
+    assert args["rows"] == [{"id": 18, "source": "new", "grams": "znew"}]
 
 
 @pytest.mark.integration
@@ -171,8 +173,18 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
             {"grams": ix.projection("changed")},
         )
         assert ids(True, "changed") == [("1", 1)]
-        g.query("MATCH (m:Memory {id:'1'}) SET m.metadata='missing',m.metadata_grams_v1=null")
-        assert ids(True, "missing") == [("1", 1)]
+        with monkeypatch.context() as ctx:
+
+            def invalidate_before_lookup(stmt, *args, **kwargs):
+                if "db.idx.fulltext.queryNodes" in stmt:
+                    original(
+                        "MATCH (m:Memory {id:'1'}) SET m.metadata='missing',m.metadata_grams_v1=null"
+                    )
+                return original(stmt, *args, **kwargs)
+
+            ctx.setattr(g, "query", invalidate_before_lookup)
+            assert ids(True, "missing") == [("1", 1)]
+        assert ("1", 1) in ids(False, "missing skyhook")
         assert ix.backfill(g) == 1
         assert ids(True, "changed") == []
         g.query("MATCH (m:Memory {id:'1'}) SET m.archived=true")

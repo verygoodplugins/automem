@@ -104,6 +104,9 @@ on memories. It is intentionally a product/runtime spec, not an experiment note.
 Set `RECALL_METADATA_INDEX=shadow` and restart the API to evaluate indexed
 lookup while the scan still supplies all answers. Keep metadata search enabled.
 The default is `off`. Unrecognized values also use the scan.
+For the Compose development stack, put the setting in `.env.bench` and
+recreate the API container with `docker compose up -d --force-recreate flask-api`.
+Compose reads these overrides from the service's `env_file`.
 
 The index narrows candidates by overlapping three-character sequences in the
 serialized metadata. All sequences of any one search term must be present.

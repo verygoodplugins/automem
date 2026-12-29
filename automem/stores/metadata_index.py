@@ -68,8 +68,9 @@ _MISSING = """
 """
 _UPDATE = """
     UNWIND $rows AS row
-    MATCH (m:Memory {id: row.id})
-    WHERE m.metadata = row.source AND m.metadata_grams_v1 IS NULL
+    WITH row, row.id AS node_id
+    MATCH (m:Memory)
+    WHERE id(m) = node_id AND m.metadata = row.source AND m.metadata_grams_v1 IS NULL
     SET m.metadata_grams_v1 = row.grams
     RETURN count(m)
 """
@@ -87,20 +88,26 @@ def backfill(graph: Any) -> int:
             if _status(graph) in ("ABSENT", "CONFLICT"):
                 raise
     total = 0
-    stalled = 0
-    while True:
-        rows = graph.query(
-            _MISSING + " RETURN m.id, m.metadata LIMIT $size", {"size": _BATCH}
-        ).result_set
-        if not rows:
+    # Bound reads by internal ID so each new batch skips the completed prefix.
+    # Fresh passes repair holes left by concurrent edits or recycled node IDs.
+    for _ in range(3):
+        bounds = graph.query(_MISSING + " RETURN min(id(m)), max(id(m))").result_set
+        if not bounds or bounds[0][0] is None:
             return total
-        batch = [{"id": key, "source": raw, "grams": _grams(raw)} for key, raw in rows]
-        written = graph.query(_UPDATE, {"rows": batch}).result_set[0][0]
-        total += written
-        stalled = stalled + 1 if not written else 0
-        if stalled >= 3:
-            raise RuntimeError("No progress on metadata backfill")
-        time.sleep(0.05)
+        first, last = bounds[0]
+        for lo in range(first, last + 1, _BATCH):
+            rows = graph.query(
+                _MISSING + " AND id(m) >= $lo AND id(m) < $hi RETURN id(m), m.metadata",
+                {"lo": lo, "hi": lo + _BATCH},
+            ).result_set
+            if not rows:
+                continue
+            batch = [{"id": key, "source": raw, "grams": _grams(raw)} for key, raw in rows]
+            total += graph.query(_UPDATE, {"rows": batch}).result_set[0][0]
+            time.sleep(0.05)
+    if graph.query(_MISSING + " RETURN 1 LIMIT 1").result_set:
+        raise RuntimeError("Metadata backfill incomplete")
+    return total
 
 
 def start(graph: Any) -> None:
@@ -129,10 +136,10 @@ def start(graph: Any) -> None:
 def _lookup(graph: Any, query: str, params: dict, expression: str) -> tuple[str, list | None]:
     if _status(graph) != "OPERATIONAL":
         return "unavailable", None
-    if graph.query(_MISSING + " RETURN 1 LIMIT 1").result_set:
-        return "incomplete", None
     # Request one extra result to expose ties crossing the bounded cutoff.
     rows = graph.query(query, dict(params, needle=expression, limit=params["limit"] + 1)).result_set
+    if any(row[-3] == -1 for row in rows):
+        return "incomplete", None
     if any(x[-3:] == y[-3:] for x, y in zip(rows, rows[1:])):
         return "tie", None
     return "index", [row[:-2] for row in rows[: params["limit"]]]

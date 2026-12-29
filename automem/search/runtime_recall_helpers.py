@@ -976,12 +976,22 @@ def _metadata_rows(
                 params["tag_filters"] = normalized_filters
 
         def statement(indexed: bool) -> str:
-            source = (
-                "CALL db.idx.fulltext.queryNodes('Memory', $needle) YIELD node AS m"
-                if indexed
-                else "MATCH (m:Memory)"
-            )
-            order_fields = ", m.importance, m.timestamp" if indexed else ""
+            columns = "id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"
+            source = "MATCH (m:Memory)"
+            order_fields = ""
+            if indexed:
+                # A writer may invalidate its projection during a rolling rollback.
+                # Return a negative sentinel in the same graph read even when the
+                # index has no hits. Ordinary candidate scores are strictly positive.
+                order_fields = ", m.importance, m.timestamp"
+                source = f"""
+                    MATCH (gap:Memory)
+                    WHERE gap.metadata IS NOT NULL AND gap.metadata_grams_v1 IS NULL
+                    WITH gap AS m, -1 AS score
+                    RETURN {columns}, score{order_fields} LIMIT 1
+                    UNION ALL
+                    CALL db.idx.fulltext.queryNodes('Memory', $needle) YIELD node AS m
+                """
             return f"""
             {source}
             WHERE {' AND '.join(base_where)}
@@ -989,7 +999,7 @@ def _metadata_rows(
             WITH m, {score} AS hits
             WITH m, SUM(hits) AS score
             WHERE score > 0
-            RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score{order_fields}
+            RETURN {columns}, score{order_fields}
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
