@@ -99,16 +99,19 @@ def test_backfill_retries_after_concurrent_edit(monkeypatch):
     graph = Mock()
     graph.query.side_effect = [
         ready(),
-        result([18, 18]),
+        result([{"id": ["RANGE"]}, "OPERATIONAL"]),
+        result([{"id": ["RANGE"]}, "OPERATIONAL"]),
+        result([[18]]),
         result([18, "old"]),
         result([0]),
-        result([18, 18]),
+        result([[18]]),
         result([18, "new"]),
         result([1]),
+        result([[]]),
         result(),
     ]
     assert ix.backfill(graph) == 1
-    stmt, args = graph.query.call_args_list[6].args
+    stmt, args = graph.query.call_args_list[8].args
     assert "m.metadata = row.source" in stmt and "m.metadata_grams_v1 IS NULL" in stmt
     assert args["rows"] == [{"id": 18, "source": "new", "grams": "znew"}]
 
@@ -137,7 +140,7 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
             """UNWIND range(1,270) AS i CREATE (:Memory {id:toString(i),timestamp:'2024',tags:['blue'],
           importance:i, metadata:CASE WHEN i%2=0 THEN 'beaconlighthouse9' ELSE 'skyhook' END})"""
         )
-        g.query("CREATE INDEX FOR (m:Memory) ON (m.id)")
+        g.query("CREATE FULLTEXT INDEX FOR (m:Memory) ON (m.content)")
         monkeypatch.setattr(ix, "MODE", "on")
         assert ix.backfill(g) == 270
         assert ix.backfill(g) == 0

@@ -266,6 +266,8 @@ def _restore_node_batches(
         props = node.get("properties", {}).copy()
         if "Memory" in labels:
             props = _memory_restore_props(props, restore_time)
+            if "metadata_grams_v1" in props and "MemoryMetadata" not in labels:
+                labels += ("MemoryMetadata",)
 
         node_backup_id_to_props[node["id"]] = (":".join(labels), props)
         node_uuid = props.get("id")

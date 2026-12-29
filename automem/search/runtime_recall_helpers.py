@@ -986,11 +986,12 @@ def _metadata_rows(
                 order_fields = ", m.importance, m.timestamp"
                 source = f"""
                     MATCH (gap:Memory)
-                    WHERE gap.metadata IS NOT NULL AND gap.metadata_grams_v1 IS NULL
+                    WHERE gap.metadata IS NOT NULL AND (gap.metadata_grams_v1 IS NULL OR NOT gap:MemoryMetadata)
                     WITH gap AS m, -1 AS score
                     RETURN {columns}, score{order_fields} LIMIT 1
                     UNION ALL
-                    CALL db.idx.fulltext.queryNodes('Memory', $needle) YIELD node AS m
+                    CALL db.idx.fulltext.queryNodes('MemoryMetadata', $needle) YIELD node AS m
+                    WITH m WHERE m:Memory WITH m
                 """
             return f"""
             {source}

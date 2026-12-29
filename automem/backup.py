@@ -151,6 +151,7 @@ def _export_falkordb_nodes(
         rows = _backup_rows(graph, NODE_EXPORT_QUERY.format(lo=lo, hi=hi))
         for node_id, labels, properties in rows:
             if "Memory" in labels:
+                labels = [label for label in labels if label != "MemoryMetadata"]
                 properties = dict(properties)
                 properties.pop("metadata_grams_v1", None)
             nodes.append({"id": node_id, "labels": labels, "properties": properties})

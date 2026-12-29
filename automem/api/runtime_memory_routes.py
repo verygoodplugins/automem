@@ -4,7 +4,7 @@ import json
 import uuid
 from typing import Any, Dict, List
 
-from automem.stores.metadata_index import projection
+from automem.stores.metadata_index import label_clause, projection
 
 MEMORY_CONTENT_SOFT_LIMIT = 500
 MEMORY_CONTENT_HARD_LIMIT = 2000
@@ -285,6 +285,9 @@ def store_memory(
                 m.metadata = $metadata,
                 m.metadata_grams_v1 = $metadata_grams_v1,
                 m.processed = false
+            """
+            + label_clause("m")
+            + """
             RETURN m
             """,
             {
@@ -510,7 +513,8 @@ def update_memory(
         except ValueError as exc:
             abort_fn(400, description=f"Invalid last_accessed: {exc}")
 
-    update_query = """
+    update_query = (
+        """
         MATCH (m:Memory {id: $id})
         SET m.content = $content,
             m.tags = $tags,
@@ -525,8 +529,12 @@ def update_memory(
             m.metadata_grams_v1 = $metadata_grams_v1,
             m.updated_at = $updated_at,
             m.last_accessed = $last_accessed
+        """
+        + label_clause("m")
+        + """
         RETURN m
     """
+    )
 
     graph.query(
         update_query,

@@ -41,6 +41,13 @@ def projection(metadata: str) -> str | None:
     return _grams(metadata) if MODE in ("shadow", "on") else None
 
 
+def label_clause(alias: str) -> str:
+    """Only internal, fixed Cypher variable names may be supplied."""
+    if alias not in ("m", "node"):
+        raise ValueError("Invalid metadata alias")
+    return f" SET {alias}:MemoryMetadata " if MODE in ("shadow", "on") else ""
+
+
 def needle(terms: list[str]) -> str | None:
     if not terms or any(not re.fullmatch("[a-z0-9]{3,64}", term) for term in terms):
         return None
@@ -51,27 +58,27 @@ def _status(graph: Any) -> str:
     rows = graph.query(
         """
         CALL db.indexes() YIELD label, properties, types, status
-        WHERE label = 'Memory' RETURN properties, types, status
+        WHERE label = 'MemoryMetadata' RETURN properties, types, status
     """
     ).result_set
     for props, kinds, status in rows:
         fields = [p for p in props if "FULLTEXT" in kinds.get(p, [])]
         if fields:
-            # Never extend or search an operator's unrelated full-text index.
+            # Reject an unexpected index definition on the reserved label.
             return str(status).upper() if fields == [FIELD] else "CONFLICT"
     return "ABSENT"
 
 
 _MISSING = """
     MATCH (m:Memory)
-    WHERE m.metadata IS NOT NULL AND m.metadata_grams_v1 IS NULL
+    WHERE m.metadata IS NOT NULL AND (m.metadata_grams_v1 IS NULL OR NOT m:MemoryMetadata)
 """
 _UPDATE = """
     UNWIND $rows AS row
-    WITH row, row.id AS node_id
-    MATCH (m:Memory)
-    WHERE id(m) = node_id AND m.metadata = row.source AND m.metadata_grams_v1 IS NULL
+    MATCH (m:Memory {id: row.id})
+    WHERE m.metadata = row.source AND (m.metadata_grams_v1 IS NULL OR NOT m:MemoryMetadata)
     SET m.metadata_grams_v1 = row.grams
+    SET m:MemoryMetadata
     RETURN count(m)
 """
 
@@ -80,25 +87,52 @@ def backfill(graph: Any) -> int:
     """The versioned field is the checkpoint. Never overwrite a concurrent edit."""
     status = _status(graph)
     if status == "CONFLICT":
-        raise RuntimeError("Memory full-text index already in use")
+        raise RuntimeError("MemoryMetadata full-text index already in use")
     if status == "ABSENT":
         try:
-            graph.query("CREATE FULLTEXT INDEX FOR (m:Memory) ON (m.metadata_grams_v1)")
+            graph.query("CREATE FULLTEXT INDEX FOR (m:MemoryMetadata) ON (m.metadata_grams_v1)")
         except Exception:
             if _status(graph) in ("ABSENT", "CONFLICT"):
                 raise
     total = 0
-    # Bound reads by internal ID so each new batch skips the completed prefix.
-    # Fresh passes repair holes left by concurrent edits or recycled node IDs.
+
+    # FalkorDB 6 can turn internal-ID lookups into one full scan per row.
+    # Require indexed memory IDs for both the batch reads and conditional writes.
+    def id_status() -> str:
+        rows = graph.query(
+            """
+            CALL db.indexes() YIELD label, types, status
+            WHERE label = 'Memory' RETURN types, status
+        """
+        ).result_set
+        for types, state in rows:
+            if "RANGE" in types.get("id", []):
+                return str(state).upper()
+        return "ABSENT"
+
+    if id_status() == "ABSENT":
+        try:
+            graph.query("CREATE INDEX FOR (m:Memory) ON (m.id)")
+        except Exception:
+            if id_status() == "ABSENT":
+                raise
+    for _ in range(300):
+        if id_status() == "OPERATIONAL":
+            break
+        time.sleep(0.2)
+    else:
+        raise RuntimeError("Memory ID index not ready")
+
+    # Collect only keys in one pass. Fetch the large JSON values 64 at a time.
+    # Repeat to catch concurrent edits, with a bound on retries under churn.
     for _ in range(3):
-        bounds = graph.query(_MISSING + " RETURN min(id(m)), max(id(m))").result_set
-        if not bounds or bounds[0][0] is None:
-            return total
-        first, last = bounds[0]
-        for lo in range(first, last + 1, _BATCH):
+        keys = graph.query(_MISSING + " RETURN collect(m.id)").result_set[0][0]
+        if not keys:
+            break
+        for offset in range(0, len(keys), _BATCH):
             rows = graph.query(
-                _MISSING + " AND id(m) >= $lo AND id(m) < $hi RETURN id(m), m.metadata",
-                {"lo": lo, "hi": lo + _BATCH},
+                "MATCH (m:Memory) WHERE m.id IN $ids AND m.metadata IS NOT NULL RETURN m.id, m.metadata",
+                {"ids": keys[offset : offset + _BATCH]},
             ).result_set
             if not rows:
                 continue

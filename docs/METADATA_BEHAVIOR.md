@@ -121,8 +121,9 @@ the existing candidate cutoff, including the relevance limitations in
 1. Deploy compatible writers before enabling indexed reads. In `shadow` and
    `on`, the API starts a background backfill in batches of 64. Each batch
    checks the source metadata again before committing. A restart picks up
-   missing fields. A separate full-text index on the Memory label conflicts with
-   this feature and keeps the scan active.
+   missing fields. The backfill uses a range index on
+   `Memory.id` and creates it if needed. The full-text index uses the
+   dedicated `MemoryMetadata` label to isolate it from other searches.
 2. Watch for `metadata_index backfilled` or `backfill_error`. Compare graph
    memory, write latency and recall latency before and after the build.
    The derived property adds memory and write overhead. Size depends on

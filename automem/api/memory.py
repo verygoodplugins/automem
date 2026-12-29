@@ -17,7 +17,7 @@ from automem.config import (
     MEMORY_SUMMARY_TARGET_LENGTH,
     normalize_memory_type,
 )
-from automem.stores.metadata_index import projection
+from automem.stores.metadata_index import label_clause, projection
 from automem.stores.vector_payload import build_qdrant_payload, content_fingerprint
 from automem.utils.entity_extraction import _slugify
 from automem.utils.text import should_summarize_content, summarize_content
@@ -836,6 +836,9 @@ def create_memory_blueprint_full(
                     m.metadata_grams_v1 = $metadata_grams_v1,
                     m.processed = false
                 SET m:MemoryOriginalText
+                """
+                + label_clause("m")
+                + """
                 RETURN m
                 """,
                 {
@@ -1158,10 +1161,15 @@ def create_memory_blueprint_full(
                 "enriched_at": None,
                 "processed": False,
             }
-        update_query += """
+        update_query += (
+            """
             SET m:MemoryOriginalText
+                """
+            + label_clause("m")
+            + """
             RETURN m
         """
+        )
 
         graph.query(
             update_query,
@@ -1661,6 +1669,9 @@ def create_memory_blueprint_full(
                     node.metadata_grams_v1 = m.metadata_grams_v1,
                     node.processed = false
                 SET node:MemoryOriginalText
+                """
+                + label_clause("node")
+                + """
                 RETURN node.id
                 """,
                 {
