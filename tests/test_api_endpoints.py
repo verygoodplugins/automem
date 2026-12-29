@@ -5529,9 +5529,7 @@ def test_recall_current_only_supersession_chain_depth_bounded(client, mock_state
     assert data["results"][0]["state_replaces"] == source_id
 
 
-def test_recall_current_only_single_hop_needs_no_followup_query(
-    client, mock_state, auth_headers
-):
+def test_recall_current_only_single_hop_needs_no_followup_query(client, mock_state, auth_headers):
     """The first graph read confirms when a replacement has no successors."""
     mock_state.memory_graph.memories.clear()
     mock_state.memory_graph.relationships.clear()
@@ -5548,7 +5546,9 @@ def test_recall_current_only_single_hop_needs_no_followup_query(
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN collect([source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
     # The first hop verifies there are no successors in the same read.
     assert len(replacement_queries) == 1
@@ -5565,7 +5565,9 @@ def test_recall_current_only_no_replacements_fires_single_query(client, mock_sta
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN collect([source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
     assert len(replacement_queries) == 1
 

@@ -731,7 +731,8 @@ class FakeGraph:
                             rel.get("kind"),
                             FakeNode(related),
                             sum(
-                                edge.get("id1") == related_id and edge.get("type") in requested_types
+                                edge.get("id1") == related_id
+                                and edge.get("type") in requested_types
                                 for edge in self.relationships
                             ),
                         ]
