@@ -164,3 +164,49 @@ def test_access_log_redaction_does_not_mutate_the_original_record(log_output):
     assert "PRIVATE_RECORD_QUERY" not in log_output[1].getvalue()
     assert record.args is args
     assert "PRIVATE_RECORD_QUERY" in record.getMessage()
+
+
+def test_recall_vector_timings_separate_embedding_and_lookup(monkeypatch, log_output):
+    from types import SimpleNamespace
+
+    from automem.search import runtime_recall_helpers as helpers
+
+    now = 0.0
+
+    def embed(text, *, query):
+        nonlocal now
+        assert query and text == "PRIVATE_VECTOR_QUERY"
+        now += 0.125
+        return [0.1, 0.2]
+
+    def search(**kwargs):
+        nonlocal now
+        now += 0.025
+        return []
+
+    def fail(**kwargs):
+        nonlocal now
+        now += 0.050
+        raise TimeoutError
+
+    monkeypatch.setattr(helpers.timing, "perf_counter", lambda: now)
+    monkeypatch.setattr(helpers, "_logger", log_output[0])
+    monkeypatch.setattr(helpers, "_collection_name", "test-memories")
+    monkeypatch.setattr(helpers, "_build_qdrant_tag_filter", lambda *args, **kwargs: None)
+    monkeypatch.setattr(helpers, "_coerce_embedding", lambda value: [0.1, 0.2])
+    monkeypatch.setattr(helpers, "_generate_real_embedding", embed)
+    client = SimpleNamespace(search=search)
+    with helpers.timing.collect():
+        assert helpers._vector_search(client, None, "PRIVATE_VECTOR_QUERY", None, 5, set()) == []
+        client.search = fail
+        assert helpers._vector_search(client, None, "", "supplied", 5, set()) == []
+        work = helpers.timing.current().fields()["work"]
+    assert work == {
+        "query_embedding_count": 1,
+        "query_embedding_ms": 125,
+        "query_embedding_max_ms": 125,
+        "qdrant_search_count": 2,
+        "qdrant_search_ms": 75,
+        "qdrant_search_max_ms": 50,
+        "qdrant_search_errors": 1,
+    }

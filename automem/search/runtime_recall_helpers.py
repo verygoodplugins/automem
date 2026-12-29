@@ -1245,7 +1245,8 @@ def _vector_search(
             abort(400, description=str(exc))
     elif normalized:
         logger.debug("Generating embedding for recall query")
-        embedding = _embed_query(generate_real_embedding, normalized)
+        with timing.measure("query_embedding"):
+            embedding = _embed_query(generate_real_embedding, normalized)
 
     if not embedding:
         return []
@@ -1258,14 +1259,17 @@ def _vector_search(
     )
 
     try:
-        vector_results = qdrant_client.search(
-            collection_name=collection_name,
-            query_vector=embedding,
-            limit=limit,
-            with_payload=True,
-            query_filter=query_filter,
-        )
+        with timing.measure("qdrant_search"):
+            vector_results = qdrant_client.search(
+                collection_name=collection_name,
+                query_vector=embedding,
+                limit=limit,
+                with_payload=True,
+                query_filter=query_filter,
+            )
     except Exception:
+        if (trace := timing.active()) is not None:
+            trace.increment("qdrant_search_errors")
         logger.exception("Qdrant search failed")
         return []
 
