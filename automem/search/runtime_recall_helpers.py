@@ -941,7 +941,14 @@ def _metadata_rows(
     try:
         base_where = ["m.metadata IS NOT NULL", "coalesce(m.archived, false) = false"]
         scan_limit = min(max(limit * 25, METADATA_SCAN_LIMIT_MIN), METADATA_SCAN_LIMIT_MAX)
-        params: Dict[str, Any] = {"limit": scan_limit, "keywords": keywords}
+        # Score each memory once. Group before discarding misses to retain FalkorDB's
+        # tie behavior at the scan limit without expanding one row per keyword.
+        # Only the bounded term count changes the query shape. Values stay parameters.
+        terms = {f"term{i}": term for i, term in enumerate(keywords)}
+        score = " + ".join(
+            f"(CASE WHEN metadata_text CONTAINS ${name} THEN 1 ELSE 0 END)" for name in terms
+        )
+        params: Dict[str, Any] = {"limit": scan_limit, **terms}
         if RECALL_EXCLUDED_TYPES:
             base_where.append("NOT coalesce(m.type, '') IN $excluded_types")
             params["excluded_types"] = list(RECALL_EXCLUDED_TYPES)
@@ -963,10 +970,8 @@ def _metadata_rows(
             MATCH (m:Memory)
             WHERE {' AND '.join(base_where)}
             WITH m, toLower(m.metadata) AS metadata_text
-            UNWIND $keywords AS kw
-            WITH m, metadata_text, kw,
-                 CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
-            WITH m, SUM(kw_score) AS score
+            WITH m, {score} AS hits
+            WITH m, SUM(hits) AS score
             WHERE score > 0
             RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
