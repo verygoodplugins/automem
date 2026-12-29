@@ -25,6 +25,19 @@ def _serialize_node(node):
     return dict(getattr(node, "properties", node))
 
 
+@pytest.fixture(autouse=True)
+def restore_helpers(monkeypatch):
+    # These tests reconfigure process-wide callables, including the vector logger.
+    # Preserve the app bindings for API tests running after this module.
+    from inspect import signature
+
+    from automem.search import runtime_recall_helpers as helpers
+
+    for argument in signature(configure_recall_helpers).parameters:
+        name = f"_{argument}"
+        monkeypatch.setattr(helpers, name, getattr(helpers, name))
+
+
 def _configure_metadata_helpers(fetch_relations=None) -> None:
     configure_recall_helpers(
         parse_iso_datetime=lambda value: (

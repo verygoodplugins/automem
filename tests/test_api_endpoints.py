@@ -5644,3 +5644,31 @@ def test_recall_preference_explicit_invalidation_returns_replacement_only(
     data = response.get_json()
     assert [result["id"] for result in data["results"]] == [new_pref]
     assert data["state_filter"]["suppressed_count"] == 1
+
+
+def test_metadata_index_tracks_store_patch_and_batch(client, mock_state, auth_headers, monkeypatch):
+    from automem.stores import metadata_index as ix
+
+    monkeypatch.setattr(ix, "MODE", "shadow")
+    mock_state.embedding_provider = FakeEmbeddingProvider([[0.5] * config.VECTOR_SIZE])
+    payload = {"content": "index probe", "type": "Context", "metadata": {"project": "voyager"}}
+    created = client.post("/memory", json=payload, headers=auth_headers)
+    assert created.status_code == 201
+    memory_id = created.get_json()["memory_id"]
+    patched = client.patch(
+        f"/memory/{memory_id}", json={"metadata": {"project": "mercury"}}, headers=auth_headers
+    )
+    assert patched.status_code == 200
+    batch = client.post("/memory/batch", json={"memories": [payload]}, headers=auth_headers)
+    assert batch.status_code == 201
+    writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_grams_v1 =" in q]
+    assert len(writes) == 3
+    for _, params in writes:
+        row = params["memories"][0] if "memories" in params else params
+        assert row[ix.FIELD] == ix.projection(row["metadata"])
+        assert row[ix.FIELD]
+    assert writes[0][1][ix.FIELD] != writes[1][1][ix.FIELD]
+    for response in (created, patched, batch):
+        assert ix.FIELD not in response.get_data(as_text=True)
+    for point in mock_state.qdrant.points.values():
+        assert ix.FIELD not in point["payload"]

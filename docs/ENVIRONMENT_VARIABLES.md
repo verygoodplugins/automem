@@ -452,6 +452,7 @@ Background worker that checks FalkorDB ↔ Qdrant consistency.
 | `RECALL_EXPANSION_LIMIT` | Total max expansion results (relations + entities) | `25` |
 | `RECALL_QUERY_WORKERS` | Worker pool size per process and batch size for explicit and decomposed multi-query recall (1–3). Set to 1 for serial execution. With 2–3 workers, one separate background slot per process can overlap the metadata scan for a single text query with vector search. Busy requests fall back to serial reads. | `3` |
 | `RECALL_METADATA_SEARCH_ENABLED` | Enable bounded metadata sidecar recall candidates | `true` |
+| `RECALL_METADATA_INDEX` | [Metadata candidate lookup](METADATA_BEHAVIOR.md#optional-metadata-index) with `off`, `shadow` or `on`. Shadow samples 10% of scans and preserves their results. | `off` |
 | `RECALL_VECTOR_OVERFETCH` | Multiplier for semantic vector candidate fetch size before final recall re-ranking | `4` |
 | `RECALL_VECTOR_FETCH_CAP` | Absolute cap for over-fetched vector candidates, separate from response `RECALL_MAX_LIMIT` | `200` |
 | `RECALL_EXCLUDED_TYPES` | Comma-separated internal artifact memory types excluded from user-facing recall and vector sync accounting | `MetaPattern` |

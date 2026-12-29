@@ -98,3 +98,55 @@ on memories. It is intentionally a product/runtime spec, not an experiment note.
   replacement record, so there is no general-purpose memory-metadata merge policy
   yet. If future consolidation introduces memory merging, provenance fields such
   as `source_agents` should be merged intentionally rather than overwritten.
+
+## Optional metadata index
+
+Set `RECALL_METADATA_INDEX=shadow` and restart the API to evaluate indexed
+lookup while the scan still supplies all answers. Keep metadata search enabled.
+The default is `off`. Unrecognized values also use the scan.
+For the Compose development stack, put the setting in `.env.bench` and
+recreate the API container with `docker compose up -d --force-recreate flask-api`.
+Compose reads these overrides from the service's `env_file`.
+
+The index narrows candidates by overlapping three-character sequences in the
+serialized metadata. All sequences of any one search term must be present.
+AutoMem still verifies the original substrings on those candidates and applies
+the same ordering, limits, filters and field evidence rules. This preserves
+the existing candidate cutoff, including the relevance limitations in
+[#364](https://github.com/verygoodplugins/automem/issues/364). Records exceeding
+32,768 characters or 2,048 distinct sequences are always rechecked.
+
+### Rollout
+
+1. Deploy compatible writers before enabling indexed reads. In `shadow` and
+   `on`, the API starts a background backfill in batches of 64. Each batch
+   checks the source metadata again before committing. A restart picks up
+   missing fields. The backfill uses a range index on
+   `Memory.id` and creates it if needed. The full-text index uses the
+   dedicated `MemoryMetadata` label to isolate it from other searches.
+2. Watch for `metadata_index backfilled` or `backfill_error`. Compare graph
+   memory, write latency and recall latency before and after the build.
+   The derived property adds memory and write overhead. Size depends on
+   metadata variety and length.
+3. In `shadow`, each worker samples 10% of metadata searches and admits one
+   comparison at a time. Busy workers drop samples. Logs identify the path,
+   read mode, scan and index milliseconds and candidate count. They omit
+   queries, IDs and metadata. Compare `path=equal` and `path=different` for
+   ordered IDs and integer match counts. A write between reads can cause a
+   difference. Reproduce unexplained differences on an unchanged graph.
+4. Only consider `on` after measuring representative traffic, including broad
+   searches, and resolving any unexplained mismatches. The lookup checks index
+   status and missing fields on every attempt. A build in progress, an
+   unavailable or incomplete index, an error, a term outside 3–64 ASCII
+   alphanumeric characters or a tie in the ordered pool uses the scan.
+   Eligibility checks add latency. Selective searches benefit most.
+5. Roll back by setting `off` and restarting. The existing graph index and
+   stored projections remain in place. Writes while disabled clear the affected
+   projection. Restart in `shadow` to fill gaps after a restore or a failed build.
+
+API saves, patches, batch writes and enrichment update the internal
+`metadata_grams_v1` property with the metadata. Backups and public memory
+objects omit it. Run restore, recovery and repair tools with the same setting.
+Direct database writers and older binaries must clear the property in the same
+transaction as a metadata edit. The missing-field check cannot detect an
+out-of-band change that leaves an old nonempty projection intact.

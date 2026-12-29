@@ -12,6 +12,7 @@ from werkzeug.exceptions import HTTPException
 
 from automem.config import RECALL_EXCLUDED_TYPES
 from automem.search import recall_timing as timing
+from automem.stores import metadata_index
 from automem.utils.tags import _canonicalize_prefix_filters, _compute_tag_prefixes
 
 _parse_iso_datetime: Optional[Callable[[Any], Optional[Any]]] = None
@@ -852,6 +853,7 @@ def _original_text_search(
                 data = _serialize_node(node)
                 # Defend against alternate serializers leaking the index source.
                 data.pop("original_search_text", None)
+                data.pop(metadata_index.FIELD, None)
                 memory_id = str(data.get("id") or "")
                 if not memory_id or (memory_id in seen_ids and memory_id not in upgrades):
                     continue
@@ -973,25 +975,45 @@ def _metadata_rows(
                 base_where.append(build_graph_tag_predicate(tag_mode, tag_match))
                 params["tag_filters"] = normalized_filters
 
-        query = f"""
-            MATCH (m:Memory)
+        def statement(indexed: bool) -> str:
+            columns = "id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"
+            source = "MATCH (m:Memory)"
+            order_fields = ""
+            if indexed:
+                # A writer may invalidate its projection during a rolling rollback.
+                # Return a negative sentinel in the same graph read even when the
+                # index has no hits. Ordinary candidate scores are strictly positive.
+                order_fields = ", m.importance, m.timestamp"
+                source = f"""
+                    MATCH (gap:Memory)
+                    WHERE gap.metadata IS NOT NULL AND (gap.metadata_grams_v1 IS NULL OR NOT gap:MemoryMetadata)
+                    WITH gap AS m, -1 AS score
+                    RETURN {columns}, score{order_fields} LIMIT 1
+                    UNION ALL
+                    CALL db.idx.fulltext.queryNodes('MemoryMetadata', $needle) YIELD node AS m
+                    WITH m WHERE m:Memory WITH m
+                """
+            return f"""
+            {source}
             WHERE {' AND '.join(base_where)}
             WITH m, toLower(m.metadata) AS metadata_text
             WITH m, {score} AS hits
             WITH m, SUM(hits) AS score
             WHERE score > 0
-            RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
+            RETURN {columns}, score{order_fields}
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
-        with timing.measure("metadata_scan"):
-            result = graph.query(query, params)
+
+        def scan() -> List[Any]:
+            with timing.measure("metadata_scan"):
+                return getattr(graph.query(statement(False), params), "result_set", []) or []
+
+        return metadata_index.search(graph, scan, statement(True), params, keywords, prefetch)
     except Exception as exc:
         timing.graph_failure("metadata", exc)
         logger.exception("Graph metadata keyword search failed")
         return []
-
-    return getattr(result, "result_set", []) or []
 
 
 @timing.measure("metadata_refresh")

@@ -4,6 +4,8 @@ import json
 import uuid
 from typing import Any, Dict, List
 
+from automem.stores.metadata_index import label_clause, projection
+
 MEMORY_CONTENT_SOFT_LIMIT = 500
 MEMORY_CONTENT_HARD_LIMIT = 2000
 
@@ -281,7 +283,11 @@ def store_memory(
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed,
                 m.metadata = $metadata,
+                m.metadata_grams_v1 = $metadata_grams_v1,
                 m.processed = false
+            """
+            + label_clause("m")
+            + """
             RETURN m
             """,
             {
@@ -298,6 +304,7 @@ def store_memory(
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
                 "metadata": metadata_json,
+                "metadata_grams_v1": projection(metadata_json),
             },
         )
     except Exception:  # pragma: no cover - log full stack trace in production
@@ -506,7 +513,8 @@ def update_memory(
         except ValueError as exc:
             abort_fn(400, description=f"Invalid last_accessed: {exc}")
 
-    update_query = """
+    update_query = (
+        """
         MATCH (m:Memory {id: $id})
         SET m.content = $content,
             m.tags = $tags,
@@ -518,10 +526,15 @@ def update_memory(
             m.t_valid = $t_valid,
             m.t_invalid = $t_invalid,
             m.metadata = $metadata,
+            m.metadata_grams_v1 = $metadata_grams_v1,
             m.updated_at = $updated_at,
             m.last_accessed = $last_accessed
+        """
+        + label_clause("m")
+        + """
         RETURN m
     """
+    )
 
     graph.query(
         update_query,
@@ -537,6 +550,7 @@ def update_memory(
             "t_valid": t_valid,
             "t_invalid": t_invalid,
             "metadata": metadata_json,
+            "metadata_grams_v1": projection(metadata_json),
             "updated_at": updated_at,
             "last_accessed": last_accessed,
         },
