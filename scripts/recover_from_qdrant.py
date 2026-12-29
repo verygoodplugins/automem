@@ -121,6 +121,11 @@ def memory_properties(memory: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "processed": False,
     }
+    from automem.stores.metadata_index import projection
+
+    grams = projection(properties["metadata"])
+    if grams is not None:
+        properties["metadata_grams_v1"] = grams
     for name in ("importance", "confidence", "relevance_score"):
         value = properties[name]
         if (

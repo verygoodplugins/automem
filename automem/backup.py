@@ -149,7 +149,11 @@ def _export_falkordb_nodes(
     while lo <= max_node_id:
         hi = min(lo + chunk, max_node_id + 1)
         rows = _backup_rows(graph, NODE_EXPORT_QUERY.format(lo=lo, hi=hi))
-        nodes.extend({"id": row[0], "labels": row[1], "properties": row[2]} for row in rows)
+        for node_id, labels, properties in rows:
+            if "Memory" in labels:
+                properties = dict(properties)
+                properties.pop("metadata_grams_v1", None)
+            nodes.append({"id": node_id, "labels": labels, "properties": properties})
 
         if logger and rows:
             logger.info(

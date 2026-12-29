@@ -777,6 +777,10 @@ def apply_repair_plan(
             if item.tag_changed or item.tag_prefix_changed or item.metadata_changed
         ]
         if rows:
+            from automem.stores.metadata_index import projection
+
+            for row in rows:
+                row["metadata_grams_v1"] = projection(row["metadata"])
             try:
                 with _graph_update_deadline(graph_timeout_seconds, rows=len(rows)):
                     graph.query(
@@ -785,7 +789,8 @@ def apply_repair_plan(
                         MATCH (m:Memory {id: row.id})
                         SET m.tags = row.tags,
                             m.tag_prefixes = row.tag_prefixes,
-                            m.metadata = row.metadata
+                            m.metadata = row.metadata,
+                            m.metadata_grams_v1 = row.metadata_grams_v1
                         """,
                         {"rows": rows},
                     )

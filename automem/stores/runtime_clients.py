@@ -56,6 +56,12 @@ def init_falkordb(
         except Exception:
             state.original_text_index_status = "unavailable"
             logger.exception("Original-text full-text index unavailable")
+        from automem.stores import metadata_index
+
+        try:
+            metadata_index.start(state.memory_graph)
+        except Exception as exc:
+            logger.warning("metadata_index startup_error=%s", type(exc).__name__)
     except Exception:  # pragma: no cover
         logger.exception("Failed to initialize FalkorDB connection")
         state.falkordb = None

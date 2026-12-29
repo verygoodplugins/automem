@@ -564,3 +564,21 @@ no-judge regression checks, not judged answer-quality or graph-value scores.
 The concurrent benchmark workloads make elapsed times unsuitable for latency
 comparisons. Scoped graph behavior was tested separately in the combined
 [graph diagnostic](https://github.com/verygoodplugins/automem-evals/pull/99).
+
+### 2026-12-29 · Metadata candidate index
+
+Local retrieval check using the LoCoMo graph snapshot on FalkorDB 4.20.7.
+Compared the scan and the guarded index on the same 5,882 memory nodes.
+Called the prefetch form of `_metadata_rows` with each original question,
+limit 10 and its conversation tag. Compared candidate IDs in order and hit
+counts, including scan fallbacks. The first two conversations form the mini
+subset. This measures the metadata stage alone and uses no model or judge.
+
+| Questions | Indexed path | Fallback | Different candidate lists | Scan median | Candidate median |
+|---|---:|---:|---:|---:|---:|
+| Mini (304) | 188 | 116 | 0 | 6.08 ms | 5.99 ms |
+| Full (1,986) | 1,225 | 761 | 0 | 6.71 ms | 6.80 ms |
+
+There was no material speedup on this small, scoped workload. Keep the
+feature opt-in and measure larger collections and real query mixes in shadow
+mode. No end-to-end LoCoMo score was computed.

@@ -25,6 +25,19 @@ def _serialize_node(node):
     return dict(getattr(node, "properties", node))
 
 
+@pytest.fixture(autouse=True)
+def restore_helpers(monkeypatch):
+    # These tests reconfigure process-wide callables, including the vector logger.
+    # Preserve the app bindings for API tests running after this module.
+    from inspect import signature
+
+    from automem.search import runtime_recall_helpers as helpers
+
+    for argument in signature(configure_recall_helpers).parameters:
+        name = f"_{argument}"
+        monkeypatch.setattr(helpers, name, getattr(helpers, name))
+
+
 def _configure_metadata_helpers(fetch_relations=None) -> None:
     configure_recall_helpers(
         parse_iso_datetime=lambda value: (
@@ -468,11 +481,13 @@ def test_metadata_scan_preserves_tied_cutoff_on_falkordb(monkeypatch) -> None:
         host="127.0.0.1", port=int(os.environ["AUTOMEM_TEST_FALKORDB_PORT"])
     ).select_graph("metadata_ties_" + uuid.uuid4().hex)
     try:
-        graph.query("""UNWIND range(1,3700) AS i
+        graph.query(
+            """UNWIND range(1,3700) AS i
             CREATE (:Memory {id: toString(i), timestamp: '2026-01-01', importance: 1.0,
                     metadata: CASE WHEN i % 4 = 0 THEN 'none'
                                    WHEN i % 3 = 0 THEN 'alpha beta'
-                                   WHEN i % 2 = 0 THEN 'alpha' ELSE 'beta' END})""")
+                                   WHEN i % 2 = 0 THEN 'alpha' ELSE 'beta' END})"""
+        )
         # Match the old projection in each mode. Even a different RETURN clause
         # can change which tied rows reach the cutoff on FalkorDB 6.
         for prefetch in (False, True):

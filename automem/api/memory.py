@@ -17,6 +17,7 @@ from automem.config import (
     MEMORY_SUMMARY_TARGET_LENGTH,
     normalize_memory_type,
 )
+from automem.stores.metadata_index import projection
 from automem.stores.vector_payload import build_qdrant_payload, content_fingerprint
 from automem.utils.entity_extraction import _slugify
 from automem.utils.text import should_summarize_content, summarize_content
@@ -38,6 +39,7 @@ _BATCH_GRAPH_FIELDS = (
     "updated_at",
     "last_accessed",
     "metadata",
+    "metadata_grams_v1",
     "t_valid",
     "t_invalid",
 )
@@ -816,6 +818,7 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
+                    m.metadata_grams_v1 = $metadata_grams_v1,
                     m.processed = false
                 SET m.content = $content,
                     m.original_search_text = $original_search_text,
@@ -830,6 +833,7 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
+                    m.metadata_grams_v1 = $metadata_grams_v1,
                     m.processed = false
                 SET m:MemoryOriginalText
                 RETURN m
@@ -849,6 +853,7 @@ def create_memory_blueprint_full(
                     "updated_at": updated_at,
                     "last_accessed": last_accessed,
                     "metadata": metadata_json,
+                    "metadata_grams_v1": projection(metadata_json),
                 },
             )
         except Exception:
@@ -1133,6 +1138,7 @@ def create_memory_blueprint_full(
                 m.t_valid = $t_valid,
                 m.t_invalid = $t_invalid,
                 m.metadata = $metadata,
+                m.metadata_grams_v1 = $metadata_grams_v1,
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed
         """
@@ -1173,6 +1179,7 @@ def create_memory_blueprint_full(
                 "t_valid": t_valid,
                 "t_invalid": t_invalid,
                 "metadata": metadata_json,
+                "metadata_grams_v1": projection(metadata_json),
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
             },
@@ -1588,6 +1595,7 @@ def create_memory_blueprint_full(
                     "updated_at": created_at,
                     "last_accessed": created_at,
                     "metadata": metadata_json,
+                    "metadata_grams_v1": projection(metadata_json),
                     "metadata_dict": metadata,
                     # t_valid/t_invalid: not accepted in batch endpoint.
                     # Optimised for benchmark ingestion; use POST /memory for full support.
@@ -1650,6 +1658,7 @@ def create_memory_blueprint_full(
                     node.updated_at = m.updated_at,
                     node.last_accessed = m.last_accessed,
                     node.metadata = m.metadata,
+                    node.metadata_grams_v1 = m.metadata_grams_v1,
                     node.processed = false
                 SET node:MemoryOriginalText
                 RETURN node.id

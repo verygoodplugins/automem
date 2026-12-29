@@ -483,3 +483,16 @@ def test_late_content_change_suppresses_effects_and_remains_eligible():
     assert graph.pattern_calls == []
     assert graph.memories["memory"]["processed"] is False
     assert graph.memories["memory"].get("enriched", False) is False
+
+
+@pytest.mark.parametrize("jit", [False, True])
+def test_enrichment_projects_the_final_serialized_metadata(monkeypatch, jit):
+    from automem.stores import metadata_index as ix
+
+    monkeypatch.setattr(ix, "MODE", "shadow")
+    graph = InterleavingGraph()
+    perform_enrichment(graph, jit=jit)
+    [(statement, params)] = [(q, p) for q, p in graph.queries if "SET m.metadata" in q]
+    assert "m.metadata_grams_v1 = $metadata_grams_v1" in statement
+    assert params[ix.FIELD] == ix.projection(params["metadata"])
+    assert "zlau" in params[ix.FIELD].split()

@@ -4,6 +4,8 @@ import json
 import uuid
 from typing import Any, Dict, List
 
+from automem.stores.metadata_index import projection
+
 MEMORY_CONTENT_SOFT_LIMIT = 500
 MEMORY_CONTENT_HARD_LIMIT = 2000
 
@@ -281,6 +283,7 @@ def store_memory(
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed,
                 m.metadata = $metadata,
+                m.metadata_grams_v1 = $metadata_grams_v1,
                 m.processed = false
             RETURN m
             """,
@@ -298,6 +301,7 @@ def store_memory(
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
                 "metadata": metadata_json,
+                "metadata_grams_v1": projection(metadata_json),
             },
         )
     except Exception:  # pragma: no cover - log full stack trace in production
@@ -518,6 +522,7 @@ def update_memory(
             m.t_valid = $t_valid,
             m.t_invalid = $t_invalid,
             m.metadata = $metadata,
+            m.metadata_grams_v1 = $metadata_grams_v1,
             m.updated_at = $updated_at,
             m.last_accessed = $last_accessed
         RETURN m
@@ -537,6 +542,7 @@ def update_memory(
             "t_valid": t_valid,
             "t_invalid": t_invalid,
             "metadata": metadata_json,
+            "metadata_grams_v1": projection(metadata_json),
             "updated_at": updated_at,
             "last_accessed": last_accessed,
         },
