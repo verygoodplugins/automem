@@ -11,6 +11,7 @@ _SMALL_MODEL_MAX_DIM = 1536
 
 _PROVIDER_DIMENSION_CONSTRAINTS: dict[str, set[int]] = {
     "voyage": {256, 512, 1024, 2048},
+    "assetfeed": {256, 512, 1024},
 }
 
 
@@ -94,6 +95,7 @@ def init_embedding_provider(
     Can be controlled via EMBEDDING_PROVIDER env var:
     - "auto" (default): Try Voyage, then OpenAI, then Ollama, then fastembed, then placeholder
     - "voyage": Use Voyage only, fail if unavailable
+    - "assetfeed": Use AssetFeed only, fail if unavailable (never auto-selected)
     - "openai": Use OpenAI only, fail if unavailable
     - "local": Use fastembed only, fail if unavailable
     - "ollama": Use Ollama only, fail if unavailable
@@ -129,6 +131,24 @@ def init_embedding_provider(
             return
         except Exception as e:
             raise RuntimeError(f"Failed to initialize Voyage provider: {e}") from e
+
+    elif provider_config == "assetfeed":
+        api_key = os.getenv("ASSETFEED_API_KEY")
+        if not api_key:
+            raise RuntimeError("EMBEDDING_PROVIDER=assetfeed but ASSETFEED_API_KEY not set")
+        _validate_provider_dimension("assetfeed", vector_size, logger)
+        try:
+            from automem.embedding.assetfeed import AssetFeedEmbeddingProvider
+
+            state.embedding_provider = AssetFeedEmbeddingProvider(
+                api_key=api_key,
+                model=os.getenv("ASSETFEED_MODEL", "assetfeed/assetfeed-embed-v1"),
+                dimension=vector_size,
+            )
+            logger.info("Embedding provider: %s", state.embedding_provider.provider_name())
+            return
+        except Exception as e:
+            raise RuntimeError(f"Failed to initialize AssetFeed provider: {e}") from e
 
     elif provider_config == "openai":
         api_key = os.getenv("OPENAI_API_KEY")
@@ -298,5 +318,5 @@ def init_embedding_provider(
     # Invalid config
     raise ValueError(
         f"Invalid EMBEDDING_PROVIDER={provider_config}. "
-        f"Valid options: auto, voyage, openai, local, ollama, placeholder"
+        f"Valid options: auto, voyage, assetfeed, openai, local, ollama, placeholder"
     )
