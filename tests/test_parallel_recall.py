@@ -142,7 +142,7 @@ def test_metadata_scan_overlaps_vector_search_but_upgrades_in_order(workers, mon
     owner = get_ident()
     calls = []
 
-    def scan(_graph, query, *_, ids_only=False):
+    def scan(_graph, query, *_, prefetch=False):
         assert request.args["query"] == query == "blue ocean"
         calls.append(query)
         if recall.RECALL_QUERY_WORKERS > 1:
@@ -154,9 +154,12 @@ def test_metadata_scan_overlaps_vector_search_but_upgrades_in_order(workers, mon
             ({"id": key, "content": key, "metadata": {"project": "blue-ocean"}},)
             for key in ["shared", "extra"]
         ]
-        if ids_only:
+        if prefetch:
             _graph.memories.update({r[0]["id"]: r[0] for r in rows})
-            return [(key, 1) for key in _graph.memories]
+            return [
+                (i, key, None, data["metadata"], 1)
+                for i, (key, data) in enumerate(_graph.memories.items())
+            ]
         return rows
 
     def search(*args):
@@ -243,18 +246,28 @@ def test_metadata_overlap_does_not_return_deleted_or_edited_content(workers, mon
     def query(graph, statement, params=None, **kwargs):
         if "metadata_text" in statement:
             rows = [
-                (key if "RETURN m.id, score" in statement else dict(data), 1)
-                for key, data in stored.items()
+                (
+                    (i, key, None, data["metadata"], 1)
+                    if "RETURN id(m)" in statement
+                    else (dict(data), 1)
+                )
+                for i, (key, data) in enumerate(stored.items())
+                if data["metadata"]["project"] == "blue-ocean"
             ]
             captured.set()
-        elif "RETURN m.id, m" in statement and "WHERE m.id IN $ids" in statement:
-            rows = [(key, stored[key]) for key in params["ids"] if key in stored]
+        elif "WHERE id(m) = node_id" in statement:
+            rows = list(enumerate(stored.values()))
         else:
             rows = []
         return Mock(result_set=rows)
 
     def search(*args):
         assert captured.wait(5)
+        stored["replacement"] = {
+            "id": "replacement",
+            "content": "new match",
+            "metadata": {"project": "blue-ocean"},
+        }
         del stored["deleted"]
         stored["edited"]["content"] = "new text"
         stored["retagged"]["metadata"] = {"project": "forest"}
@@ -267,4 +280,4 @@ def test_metadata_overlap_does_not_return_deleted_or_edited_content(workers, mon
     result, _ = _recall(
         {"query": "blue ocean"}, search, metadata_keyword_search=helpers._metadata_keyword_search
     )
-    assert [row["memory"]["content"] for row in result["results"]] == ["new text"]
+    assert {row["memory"]["content"] for row in result["results"]} == {"new text", "new match"}

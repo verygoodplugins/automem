@@ -923,7 +923,7 @@ def _metadata_rows(
     tag_mode: str = "any",
     tag_match: str = "prefix",
     *,
-    ids_only: bool = False,
+    prefetch: bool = False,
 ) -> List[Any]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
@@ -968,7 +968,7 @@ def _metadata_rows(
                  CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
             WITH m, SUM(kw_score) AS score
             WHERE score > 0
-            RETURN {"m.id" if ids_only else "m"}, score
+            RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
@@ -978,6 +978,41 @@ def _metadata_rows(
         return []
 
     return getattr(result, "result_set", []) or []
+
+
+def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[Any]]:
+    """Return fresh rows in scan order, or request a new scan if the set changed."""
+    try:
+        # UNWIND with an internal ID equality uses a direct FalkorDB node lookup
+        # even without a property index. Internal IDs can be reused after deletion.
+        current = graph.query(
+            """
+            UNWIND $ids AS node_id
+            MATCH (m:Memory) WHERE id(m) = node_id
+            RETURN id(m), m
+            """,
+            {"ids": [row[0] for row in candidates]},
+        )
+        by_id = dict(current.result_set)
+        rows = []
+        for node_id, memory_id, updated_at, metadata, score in candidates:
+            node = by_id.get(node_id)
+            if node is None:
+                return None
+            props = getattr(node, "properties", node)
+            if (
+                props.get("id") != memory_id
+                or props.get("updated_at") != updated_at
+                or props.get("metadata") != metadata
+                or props.get("archived")
+            ):
+                return None
+            rows.append((node, score))
+        return rows
+    except Exception:
+        if _logger is not None:
+            _logger.exception("Could not refresh metadata candidates, retrying serially")
+        return None
 
 
 def _metadata_keyword_search(
@@ -993,33 +1028,22 @@ def _metadata_keyword_search(
     exclude_tags: Optional[List[str]] = None,
     include_seen_ids: Optional[set[str]] = None,
     *,
-    prefetched_ids: Optional[List[str]] = None,
+    prefetched_rows: Optional[List[Any]] = None,
 ) -> List[Dict[str, Any]]:
     serialize_node = _serialize_node
     fetch_relations = _fetch_relations
     if serialize_node is None or fetch_relations is None:
         raise RuntimeError("recall helpers are not configured")
 
-    if prefetched_ids is None:
+    rows = None
+    if prefetched_rows is not None:
+        if not prefetched_rows:
+            return []
+        rows = _refresh_metadata_rows(graph, prefetched_rows)
+    if rows is None:
         rows = _metadata_rows(
             graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
         )
-    elif prefetched_ids:
-        # A concurrent edit or deletion may have invalidated the early scan.
-        # Hydrate in one read, preserving scan order for equal-scoring hits.
-        try:
-            current = graph.query(
-                "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m",
-                {"ids": prefetched_ids},
-            )
-            by_id = {str(key): node for key, node in current.result_set}
-            rows = [(by_id[key],) for key in prefetched_ids if key in by_id]
-        except Exception:
-            if _logger is not None:
-                _logger.exception("Could not load current metadata matches")
-            return []
-    else:
-        return []
 
     upgrade_seen_ids = {
         str(memory_id).strip()

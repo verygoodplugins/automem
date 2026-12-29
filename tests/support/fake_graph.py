@@ -424,10 +424,9 @@ class FakeGraph:
                 return FakeResult([["deleted"]])
             return FakeResult([])
 
-        if "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m" == query.strip():
-            return FakeResult(
-                [[key, self.memories[key]] for key in params["ids"] if key in self.memories]
-            )
+        if "WHERE id(m) = node_id" in query and "RETURN id(m), m" in query:
+            nodes = list(self.memories.values())
+            return FakeResult([[i, nodes[i]] for i in params["ids"] if i < len(nodes)])
 
         if "MATCH (m:Memory) WHERE m.id IN $ids DETACH DELETE m" in query:
             deleted = []
