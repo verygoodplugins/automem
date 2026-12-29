@@ -5,19 +5,24 @@ All timing goes through a fake clock and sleep; no real network or sleeping.
 
 from __future__ import annotations
 
+import logging
 import threading
+from queue import Queue
 from typing import Dict, List, Optional
 from unittest.mock import Mock, patch
 
 import httpx
 import pytest
 
+from automem.embedding.runtime_helpers import generate_real_embeddings_batch
+from automem.embedding.runtime_pipeline import process_embedding_batch
 from automem.embedding.voyage import (
     VoyageEmbeddingProvider,
     VoyageRateLimiter,
     VoyageRateLimitError,
     parse_retry_after,
 )
+from automem.service_state import ServiceState
 
 DIM = 1024
 URL = "https://api.voyageai.com/v1/embeddings"
@@ -67,11 +72,11 @@ def status_response(status: int, headers: Optional[Dict[str, str]] = None) -> Mo
     return response
 
 
-def ok_response() -> Mock:
+def ok_response(count: int = 1) -> Mock:
     response = Mock()
     response.raise_for_status.return_value = None
     response.status_code = 200
-    response.json.return_value = {"data": [{"embedding": [0.1] * DIM}]}
+    response.json.return_value = {"data": [{"embedding": [0.1] * DIM}] * count}
     return response
 
 
@@ -331,3 +336,57 @@ def test_cooldown_wait_adds_bounded_jitter():
     limiter.acquire(deadline=clock.monotonic() + 10.0)
     # 2s cooldown + 0.5 * min(1.0, 2.0 * 0.25)
     assert clock.sleeps == [pytest.approx(2.25)]
+
+
+# ---------------------------------------------------------------- background worker
+
+
+@pytest.mark.parametrize("status", [429, 503], ids=["rate_limited", "server_error"])
+def test_background_worker_waits_out_retry_after_longer_than_call_budget(status):
+    """A Retry-After beyond the per-call budget must not use up every worker attempt."""
+    clock = FakeClock()
+    # A 5xx sets no shared cooldown, so the batch, its first text and the check all call Voyage
+    failed_calls = 1 if status == 429 else 3
+    provider, client = make_provider(
+        make_limiter(clock),
+        [status_response(status, {"Retry-After": "30"})] * failed_calls + [ok_response(2)],
+        max_retry_wait=20,
+        max_retry_delay=30,
+    )
+    state = ServiceState()
+    state.embedding_provider = provider
+    state.effective_vector_size = DIM
+    state.embedding_queue = Queue()
+    state.embedding_queue.put(("a", "alpha"))
+    state.embedding_queue.put(("b", "bravo"))
+    stored: List[str] = []
+    logger = logging.getLogger(__name__)
+
+    def generate(contents: List[str]) -> List[Optional[List[float]]]:
+        # The flags that app.py passes for the worker
+        return generate_real_embeddings_batch(
+            contents,
+            init_embedding_provider=lambda: None,
+            state=state,
+            logger=logger,
+            placeholder_embedding=lambda _: [],
+            allow_placeholder_fallback=False,
+            allow_placeholder_provider=True,
+            allow_missing=True,
+        )
+
+    process_embedding_batch(
+        state=state,
+        batch=[state.embedding_queue.get(), state.embedding_queue.get()],
+        logger=logger,
+        generate_real_embeddings_batch_fn=generate,
+        store_embedding_in_qdrant_fn=lambda memory_id, *_: stored.append(memory_id),
+        max_attempts=3,
+        retry_backoff_seconds=1.0,
+        sleep_fn=clock.sleep,
+    )
+
+    assert stored == ["a", "b"]
+    assert client.post.call_count == failed_calls + 1
+    assert clock.sleeps == [30.0]
+    assert state.embedding_stats["exhausted"] == 0

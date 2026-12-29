@@ -103,11 +103,22 @@ class VoyageRateLimiter:
         self._lock = threading.Lock()
         self._cooldown_until = 0.0
         self._next_slot = 0.0
+        # End of a backoff that a caller gave up on. Only retry_after() reports it.
+        self._backoff_until = 0.0
 
     def cooldown_remaining(self) -> float:
         """Return the seconds left in the shared cooldown (0 when none)."""
         with self._lock:
             return max(0.0, self._cooldown_until - self.clock())
+
+    def retry_after(self) -> float:
+        """Return the seconds until another request is worth making (0 when now).
+
+        Covers the shared cooldown, request pacing and a backoff a caller gave up on.
+        """
+        with self._lock:
+            ready_at = max(self._cooldown_until, self._next_slot, self._backoff_until)
+            return max(0.0, ready_at - self.clock())
 
     def note_rate_limited(self, delay: float) -> None:
         """Start or extend the shared cooldown to at least ``delay`` seconds from now."""
@@ -149,6 +160,8 @@ class VoyageRateLimiter:
             VoyageRateLimitError: If the sleep would run past ``deadline``.
         """
         if self.clock() + delay > deadline:
+            with self._lock:
+                self._backoff_until = max(self._backoff_until, self.clock() + delay)
             raise VoyageRateLimitError(
                 f"Voyage retry backoff of {delay:.2f}s exceeds the remaining wait budget"
             )
@@ -276,6 +289,10 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             timeout,
             self.max_retries,
         )
+
+    def retry_after(self) -> float:
+        """Return the seconds until Voyage can take another request."""
+        return self.rate_limiter.retry_after()
 
     def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
         """Return the wait before the next attempt: Retry-After or jittered backoff."""

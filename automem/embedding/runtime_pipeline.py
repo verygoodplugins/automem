@@ -109,6 +109,17 @@ def embedding_worker(
             batch_deadline = time_fn() + batch_timeout_seconds
 
 
+def _provider_retry_after(state: Any) -> float:
+    """Return the seconds until the embedding provider can take another request.
+
+    The provider is asked instead of its error, because the batch helper reports a text
+    that the provider failed on as a missing vector and not as an exception.
+    """
+    retry_after = getattr(state.embedding_provider, "retry_after", None)
+    seconds = retry_after() if callable(retry_after) else 0.0
+    return max(0.0, float(seconds)) if isinstance(seconds, (int, float)) else 0.0
+
+
 def process_embedding_batch(
     *,
     state: Any,
@@ -126,7 +137,9 @@ def process_embedding_batch(
     The provider can fail on single texts. Their vectors are None, and the others are stored.
     Generated vectors are cached during storage retries, unless a late Qdrant connection
     changes the vector size. Queue task accounting and duplicate suppression cover all
-    attempts, including backoff. An exhausted memory must not keep the vector of an older
+    attempts, including backoff. When texts still lack a vector, the next attempt waits at
+    least as long as the provider asks (its ``retry_after()``), so a rate-limit cooldown
+    cannot use up every attempt. An exhausted memory must not keep the vector of an older
     text: recall would use it until the sync check finds it and the provider works again.
     """
     if not batch:
@@ -151,7 +164,10 @@ def process_embedding_batch(
         for attempt in range(max(1, max_attempts)):
             if attempt:
                 count("retries", len(remaining))
-                sleep(max(0, retry_backoff_seconds) * (2 ** (attempt - 1)))
+                wait = max(0, retry_backoff_seconds) * (2 ** (attempt - 1))
+                if any(memory_id not in vectors for memory_id, _ in remaining):
+                    wait = max(wait, _provider_retry_after(state))
+                sleep(wait)
             if state.effective_vector_size != vector_size:
                 vectors.clear()
                 vector_size = state.effective_vector_size
