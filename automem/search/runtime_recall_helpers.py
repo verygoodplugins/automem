@@ -922,6 +922,8 @@ def _metadata_rows(
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
+    *,
+    ids_only: bool = False,
 ) -> List[Any]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
@@ -966,7 +968,7 @@ def _metadata_rows(
                  CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
             WITH m, SUM(kw_score) AS score
             WHERE score > 0
-            RETURN m, score
+            RETURN {"m.id" if ids_only else "m"}, score
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
@@ -991,17 +993,33 @@ def _metadata_keyword_search(
     exclude_tags: Optional[List[str]] = None,
     include_seen_ids: Optional[set[str]] = None,
     *,
-    prefetched_rows: Optional[List[Any]] = None,
+    prefetched_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     serialize_node = _serialize_node
     fetch_relations = _fetch_relations
     if serialize_node is None or fetch_relations is None:
         raise RuntimeError("recall helpers are not configured")
 
-    if prefetched_rows is None:
-        prefetched_rows = _metadata_rows(
+    if prefetched_ids is None:
+        rows = _metadata_rows(
             graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
         )
+    elif prefetched_ids:
+        # A concurrent edit or deletion may have invalidated the early scan.
+        # Hydrate in one read, preserving scan order for equal-scoring hits.
+        try:
+            current = graph.query(
+                "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id, m",
+                {"ids": prefetched_ids},
+            )
+            by_id = {str(key): node for key, node in current.result_set}
+            rows = [(by_id[key],) for key in prefetched_ids if key in by_id]
+        except Exception:
+            if _logger is not None:
+                _logger.exception("Could not load current metadata matches")
+            return []
+    else:
+        return []
 
     upgrade_seen_ids = {
         str(memory_id).strip()
@@ -1010,7 +1028,7 @@ def _metadata_keyword_search(
     }
 
     candidates: List[Dict[str, Any]] = []
-    for row in prefetched_rows:
+    for row in rows:
         node = row[0]
         data = serialize_node(node)
         memory_id = str(data.get("id")) if data.get("id") is not None else None

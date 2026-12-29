@@ -2269,7 +2269,7 @@ def handle_recall(
 
         metadata_slots = max(1, min(per_query_limit, 10))
 
-        def scan() -> Tuple[List[Any], float]:
+        def scan() -> Tuple[List[str], float]:
             started = time.perf_counter()
             rows = _metadata_rows(
                 graph,
@@ -2280,8 +2280,10 @@ def handle_recall(
                 tag_filters,
                 tag_mode,
                 tag_match,
+                ids_only=True,
             )
-            return rows, (time.perf_counter() - started) * 1000
+            ids = [str(row[0]) for row in rows if row[0] is not None]
+            return ids, (time.perf_counter() - started) * 1000
 
         # Only the built-in graph scan is independent. Wait for vector IDs
         # before scoring upgrades, limiting the results or loading relations.
@@ -2302,7 +2304,7 @@ def handle_recall(
                     candidates = _load_primary(query_str)
                 finally:
                     wait([future])
-                prepared["prefetched_rows"], candidates.metadata_ms = future.result()
+                prepared["prefetched_ids"], candidates.metadata_ms = future.result()
             finally:
                 _metadata_slot.release()
         else:

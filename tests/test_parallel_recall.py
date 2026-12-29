@@ -142,7 +142,7 @@ def test_metadata_scan_overlaps_vector_search_but_upgrades_in_order(workers, mon
     owner = get_ident()
     calls = []
 
-    def scan(_graph, query, *_):
+    def scan(_graph, query, *_, ids_only=False):
         assert request.args["query"] == query == "blue ocean"
         calls.append(query)
         if recall.RECALL_QUERY_WORKERS > 1:
@@ -150,10 +150,14 @@ def test_metadata_scan_overlaps_vector_search_but_upgrades_in_order(workers, mon
             overlap.wait()
         else:
             assert get_ident() == owner
-        return [
+        rows = [
             ({"id": key, "content": key, "metadata": {"project": "blue-ocean"}},)
             for key in ["shared", "extra"]
         ]
+        if ids_only:
+            _graph.memories.update({r[0]["id"]: r[0] for r in rows})
+            return [(key, 1) for key in _graph.memories]
+        return rows
 
     def search(*args):
         assert get_ident() == owner
@@ -186,7 +190,7 @@ def test_failed_search_releases_metadata_slot(workers, monkeypatch):
     started = Event()
     finished = Event()
 
-    def scan(*args):
+    def scan(*args, **kwargs):
         started.set()
         finished.set()
         return []
@@ -211,7 +215,7 @@ def test_busy_metadata_slot_uses_inline_scan_once(workers, monkeypatch):
     owner = get_ident()
     calls = []
 
-    def scan(*args):
+    def scan(*args, **kwargs):
         calls.append(get_ident())
         return []
 
@@ -225,3 +229,42 @@ def test_busy_metadata_slot_uses_inline_scan_once(workers, monkeypatch):
             metadata_keyword_search=helpers._metadata_keyword_search,
         )
     assert calls == [owner]
+
+
+def test_metadata_overlap_does_not_return_deleted_or_edited_content(workers, monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    captured = Event()
+    stored = {
+        key: {"id": key, "content": "old " + key, "metadata": {"project": "blue-ocean"}}
+        for key in ["deleted", "edited", "retagged"]
+    }
+
+    def query(graph, statement, params=None, **kwargs):
+        if "metadata_text" in statement:
+            rows = [
+                (key if "RETURN m.id, score" in statement else dict(data), 1)
+                for key, data in stored.items()
+            ]
+            captured.set()
+        elif "RETURN m.id, m" in statement and "WHERE m.id IN $ids" in statement:
+            rows = [(key, stored[key]) for key in params["ids"] if key in stored]
+        else:
+            rows = []
+        return Mock(result_set=rows)
+
+    def search(*args):
+        assert captured.wait(5)
+        del stored["deleted"]
+        stored["edited"]["content"] = "new text"
+        stored["retagged"]["metadata"] = {"project": "forest"}
+        return []
+
+    monkeypatch.setattr(FakeGraph, "query", query)
+    monkeypatch.setattr(recall, "RECALL_METADATA_SEARCH_ENABLED", True)
+    monkeypatch.setattr(helpers, "_serialize_node", dict)
+    monkeypatch.setattr(helpers, "_fetch_relations", lambda *_: [])
+    result, _ = _recall(
+        {"query": "blue ocean"}, search, metadata_keyword_search=helpers._metadata_keyword_search
+    )
+    assert [row["memory"]["content"] for row in result["results"]] == ["new text"]
