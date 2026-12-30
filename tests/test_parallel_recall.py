@@ -24,7 +24,7 @@ def _recall(params, vector_search, **kwargs):
             extract_keywords=lambda text: text.split(),
             compute_metadata_score=lambda row, *_: (row["score"], {}),
             result_passes_filters=lambda *_: True,
-            graph_keyword_search=lambda *_args, **_kwargs: [],
+            graph_keyword_search=kwargs.pop("graph_keyword_search", lambda *_args, **_kwargs: []),
             vector_search=vector_search,
             vector_filter_only_tag_search=lambda *_args, **_kwargs: [],
             recall_max_limit=50,
@@ -464,3 +464,57 @@ def test_batch_relationships_preserve_sources_and_retry_failed_reads(monkeypatch
     batch.assert_called_once_with(graph, ["one", "two"])
     assert [row["relations"] for row in rows] == [grouped["one"], grouped["two"], ["existing"]]
     assert "_hydrate_original_text_relations" not in rows[1]
+
+
+@pytest.mark.parametrize("query", ["*", "falcon", "a"])
+def test_graph_candidate_relations_loaded_once_before_ranking(monkeypatch, query):
+    from automem.search import runtime_recall_helpers as helpers
+
+    graph = FakeGraph()
+    original = graph.query
+
+    def read(statement, params=None):
+        if "ORDER BY m.importance DESC" in statement or "RETURN m, score" in statement:
+            return Mock(
+                result_set=[
+                    [{"id": key, "content": f"falcon {key}", "importance": 0.6}, 3]
+                    for key in ["one", "one", None, "two"]
+                ]
+            )
+        return original(statement, params)
+
+    monkeypatch.setattr(graph, "query", read)
+    monkeypatch.setattr(helpers, "_serialize_node", dict)
+    monkeypatch.setattr(helpers, "_extract_keywords", lambda text: [text] if len(text) > 1 else [])
+    single = Mock(return_value=[])
+    monkeypatch.setattr(helpers, "_fetch_relations", single)
+    batch = Mock(return_value={"two": [], "one": []})
+    result, _ = _recall(
+        {"query": query, "limit": 5, "current_only": "false"},
+        lambda *args: [],
+        get_memory_graph=lambda: graph,
+        graph_keyword_search=helpers._graph_keyword_search,
+        batch_relations=batch,
+    )
+    batch.assert_called_once_with(graph, ["one", "two"])
+    single.assert_not_called()
+    assert {row["id"] for row in result["results"]} == {"one", "two"}
+
+
+@pytest.mark.parametrize("failed", [True, False])
+def test_keyword_batch_keeps_seen_ids_and_order_on_fallback(monkeypatch, failed):
+    from automem.search import runtime_recall_helpers as helpers
+
+    graph = Mock()
+    graph.query.return_value.result_set = [[{"id": key}, 3] for key in ("skip", "b", "a")]
+    expected = {"a": [], "b": [{"strength": 0.8}, {"strength": 0.6}]}
+    single = Mock(side_effect=lambda graph, key: expected[key])
+    batch = Mock(return_value=expected, side_effect=TimeoutError() if failed else None)
+    monkeypatch.setattr(helpers, "_serialize_node", dict)
+    monkeypatch.setattr(helpers, "_fetch_relations", single)
+    seen = {"skip"}
+    rows = helpers._graph_keyword_search(graph, "falcon", 5, seen, batch_relations=batch)
+    batch.assert_called_once_with(graph, ["b", "a"])
+    assert single.call_count == (2 if failed else 0)
+    assert seen == {"skip", "a", "b"}
+    assert [(row["id"], row["relations"]) for row in rows] == [("b", expected["b"]), ("a", [])]

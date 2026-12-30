@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -36,6 +37,7 @@ from automem.config import (
 )
 from automem.search import recall_timing as timing
 from automem.search.runtime_recall_helpers import (
+    _graph_keyword_search,
     _hydrate_vector_relations,
     _metadata_keyword_search,
     _metadata_rows,
@@ -1958,6 +1960,11 @@ def handle_recall(
     original_text_search: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     batch_relations: Optional[Callable[..., Any]] = None,
 ):
+    # Bind once for both primary and priority lookups. Custom search functions
+    # retain their existing signature and own their relationship loading.
+    if graph_keyword_search is _graph_keyword_search and batch_relations is not None:
+        graph_keyword_search = partial(graph_keyword_search, batch_relations=batch_relations)
+
     trace = timing.current()
     query_start = trace.cursor
     query_text = (request.args.get("query") or "").strip()
