@@ -10,8 +10,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
-import { connectBothTransports } from '../parity/clients.js';
-import { normalizeKeys, redact, stripErrorFraming } from '../parity/normalize.js';
+import { connectBothTransports, waitForBackgroundWork } from '../parity/clients.js';
+import {
+  maskTemporalLinks,
+  maskTemporalLinksInText,
+  normalizeKeys,
+  redact,
+  stripErrorFraming,
+} from '../parity/normalize.js';
 import { buildScenarios } from '../parity/scenarios.js';
 
 const require = createRequire(import.meta.url);
@@ -33,10 +39,9 @@ function resolveArgs(args, prior) {
  * What a recall_memory call returned, independent of how it was rendered: the
  * error message, or the mode, paging, and which of this scenario's fixtures
  * came back in what order. Rendering is pinned without a live stack by
- * test/recall-parity.test.js. Against a live AutoMem, byte-level recall output
- * also picks up background work that lands on one transport's fixtures before
- * the other's (enrichment summaries, JIT enrichment, temporal edges) and the
- * time-dependent recency score.
+ * test/recall-parity.test.js. The matrix waits for background work before each
+ * recall, but other clients of the same AutoMem can still change byte-level
+ * recall output between the two runs. This comparison is not affected by that.
  */
 function recallOutcome(res, text, fixtureIds, tag) {
   if (res.isError) return { error: stripErrorFraming(redact(text, tag)) };
@@ -62,6 +67,7 @@ async function runScenarios(client, tag) {
     const rendered = [];
     const recalls = [];
     for (const call of scenario.calls) {
+      if (call.tool === 'recall_memory') await waitForBackgroundWork();
       const res = await client
         .callTool({ name: call.tool, arguments: resolveArgs(call.args, ids) })
         .catch((e) => ({
@@ -80,9 +86,9 @@ async function runScenarios(client, tag) {
       // deliberately not valid JSON. Key order is normalized first so the
       // string comparison stays meaningful.
       const structured = res.structuredContent
-        ? redact(JSON.stringify(normalizeKeys(res.structuredContent)), tag)
+        ? redact(JSON.stringify(normalizeKeys(maskTemporalLinks(res.structuredContent))), tag)
         : null;
-      rendered.push({ isError: Boolean(res.isError), text: redact(text, tag), structured });
+      rendered.push({ isError: Boolean(res.isError), text: redact(maskTemporalLinksInText(text), tag), structured });
     }
     out.push({ name: scenario.name, rendered, recalls });
   }
@@ -199,7 +205,8 @@ test('tools/call renders identically across transports', { skip: GATE }, async (
 // Recall text can differ on a live service without a fault in the bridge (see
 // recallOutcome), so recall is also compared here by outcome alone: the same
 // arguments must bring back the same fixtures, pages and errors. If the matrix
-// above fails on a recall and this passes, suspect enrichment timing first.
+// above fails on a recall and this passes, check whether anything else was
+// writing to the same AutoMem.
 test('recall_memory returns the same memories across transports', { skip: GATE }, async () => {
   const { a, b } = await runMatrix();
   const recalls = (runs) =>

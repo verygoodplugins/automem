@@ -170,7 +170,8 @@ It lives in `mcp-sse-server/parity/` with its entry point at
    to differ.
 3. A 29-scenario `tools/call` matrix renders identical text on both, after
    redacting values that legitimately vary per run (UUIDs, timestamps, scores,
-   `query_time_ms`, and the per-transport tag namespace).
+   `query_time_ms`, the per-transport tag namespace, and which earlier memories
+   the automatic `PRECEDED_BY` links point at).
 4. The `recall_memory` entry in `tools/list` is identical, and every
    `recall_memory` call in that matrix gets the same outcome on both
    transports. An outcome is the error message, or the mode, the paging, and
@@ -182,18 +183,17 @@ It lives in `mcp-sse-server/parity/` with its entry point at
    - the state and score params.
 
    This check exists because check 3 can fail on recall without a fault in the
-   bridge. Against a live service the rendered text also picks up background
-   work that reaches one transport's fixtures before the other's: enrichment
-   summaries, JIT enrichment, temporal edges, and the clock-driven recency
-   score. `test/recall-parity.test.js` compares the rendering byte for byte
-   without that noise.
+   bridge. The rendered text shows the results of background work: enrichment
+   summaries, JIT enrichment and temporal edges. The harness waits for that work
+   to finish before each recall, by reading the queue counts in `/health`, but
+   another client writing to the same service can still change the text.
+   `test/recall-parity.test.js` compares the rendering byte for byte without a
+   live service.
 
 The harness is gated on `AUTOMEM_RUN_PARITY_TESTS=1` because it needs a live
 service. Without the gate only the live audit skips; the deterministic contract
-tests still run in CI's `node-test` job. Expect checks 1, 2 and 4 to pass. Check 3
-often fails on a few recall scenarios, a different set on each run, for the
-reasons above, and `make test-parity` then exits with an error. That is why it
-does not run on PRs.
+tests still run in CI's `node-test` job. Expect all four checks to pass on a stack
+that nothing else uses. The audit does not run on PRs because it needs that stack.
 
 To run it in GitHub Actions, manually dispatch **MCP Transport Parity Audit**
 (`.github/workflows/mcp-parity.yml`) on the branch to audit:
@@ -203,9 +203,9 @@ gh workflow run mcp-parity.yml --ref develop
 ```
 
 The manual workflow starts its own stack and reports test failures as failures.
-A difference in recall text alone, with check 4 passing, is most likely timing;
-run it again. A difference in any other tool is a bug. It is not a PR readiness
-gate.
+A difference in recall text alone, with check 4 passing, can come from another
+client of the same service; run it again on a stack of its own. If it stays, or
+is in any other tool, it is a bug. It is not a PR readiness gate.
 
 It brings its own stack up on port **8011**, not the usual 8001. The harness
 writes fixtures and bulk-deletes by tag, and a developer running a local
