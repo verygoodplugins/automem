@@ -114,7 +114,7 @@ def _persist_enrichment(
             "expected_summary": current.get("summary") or "",
             "expected_timestamp": current.get("timestamp") or "",
         }
-        update_payload["metadata_grams_v1"] = projection(update_payload["metadata"])
+        update_payload["metadata_values_v2"] = projection(update_payload["metadata"])
         processed_clause = ", m.processed = true" if processed else ""
         result = graph.query(
             """
@@ -128,7 +128,8 @@ def _persist_enrichment(
             + write_clauses
             + """
             SET m.metadata = $metadata,
-                m.metadata_grams_v1 = $metadata_grams_v1,
+                m.metadata_grams_v1 = null,
+                m.metadata_values_v2 = $metadata_values_v2,
                 m.tags = $tags,
                 m.tag_prefixes = $tag_prefixes,
                 m.summary = $summary,

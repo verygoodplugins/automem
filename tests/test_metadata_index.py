@@ -1,3 +1,4 @@
+import json
 import logging
 import os
 import sys
@@ -26,15 +27,30 @@ def test_any_unrepresentable_term_forces_scan(term):
     assert ix.needle(["orchid", term]) is None
 
 
-def test_index_uses_distinct_grams_and_always_rechecks_large_values(monkeypatch):
+def test_only_searchable_values_are_indexed(monkeypatch):
     monkeypatch.setattr(ix, "MODE", "on")
-    assert ix.projection("Foobar-FOO") == "zbar zfoo zoba zoob"
-    assert ix.needle(["aaa", "novel"]) == "(zaaa) | (znov zove zvel) | zoverflow"
-    assert ix.projection("x" * 33000 + "foo") == "zoverflow"
-    assert ix.projection("{}") == "zempty"
-    assert ix.FIELD not in _serialize_node({"id": "a", ix.FIELD: "hidden"})
+    raw = json.dumps(
+        {
+            "project": "Foobar-FOO Café",
+            "source_agents": ["Foobar", "Team", 987],
+            "entities": {"people": ["hidden"], "projects": ["Launchpad"], "deep": {"x": "inner"}},
+            "semantic_neighbors": ["secret"],
+            "enrichment": {"tool": "private"},
+            "original_content": "hidden",
+            "unknown": "ignored",
+            "tool": ["ignored"] * 13,
+            "repo": "long" * 100,
+            "surface": True,
+        }
+    )
+    assert ix.projection(raw) == "v9870 vcafe0 vfoo0 vfoobar0 vlaunchpad0 vteam0"
+    assert ix.needle(["aaa", "novel"]) == "vaaa0 | vnovel0 | zoverflow"
+    assert ix.needle(["abc"] * 65) is None
+    assert ix.projection("x" * 33000) == "zoverflow"
+    assert ix.projection("{}") == ix.projection("invalid") == "zempty"
+    assert _serialize_node({"id": "a", ix.FIELD: "new", "metadata_grams_v1": "old"}) == {"id": "a"}
     monkeypatch.setattr(ix, "MODE", "off")
-    assert ix.projection("Foobar") is None
+    assert ix.projection(raw) is None
 
 
 @pytest.mark.parametrize("failure", ["absent", "incomplete", "tie", "error", "conflict"])
@@ -62,7 +78,7 @@ def test_success_does_not_scan_even_when_empty(monkeypatch):
     scan = Mock()
     assert ix.search(graph, scan, "query", {"limit": 1}, ["abc"], False) == []
     scan.assert_not_called()
-    assert graph.query.call_args.args[1] == {"limit": 2, "needle": "(zabc) | zoverflow"}
+    assert graph.query.call_args.args[1] == {"limit": 2, "needle": "vabc0 | zoverflow"}
 
 
 @pytest.mark.parametrize("path", ["equal", "different", "error"])
@@ -82,11 +98,17 @@ def test_shadow_returns_scan_and_never_logs_inputs(monkeypatch, caplog, path):
     graph.query.side_effect = [ready(), response[path]]
 
     def search():
-        return ix.search(graph, lambda: baseline, "private-query", {"limit": 5}, ["private"], True)
+        rows = ix.search(graph, lambda: baseline, "private-query", {"limit": 5}, ["private"], True)
+
+        def rank(raw):
+            return [{"id": x[1], "match_score": 0.8} for x in raw]
+
+        ix.compare_ranked(rows, rank(rows), rank)
+        return rows
 
     with caplog.at_level(logging.INFO, logger=ix.__name__):
-        assert search() is baseline
-        assert search() is baseline
+        assert search() == baseline
+        assert search() == baseline
         assert len(queued) == 1
         graph.query.assert_not_called()
         queued.pop()()
@@ -105,15 +127,15 @@ def test_backfill_retries_after_concurrent_edit(monkeypatch):
         result([18, "old"]),
         result([0]),
         result([[18]]),
-        result([18, "new"]),
+        result([18, '{"tool":"new"}']),
         result([1]),
         result([[]]),
         result(),
     ]
     assert ix.backfill(graph) == 1
     stmt, args = graph.query.call_args_list[8].args
-    assert "m.metadata = row.source" in stmt and "m.metadata_grams_v1 IS NULL" in stmt
-    assert args["rows"] == [{"id": 18, "source": "new", "grams": "znew"}]
+    assert "m.metadata = row.source" in stmt and "m.metadata_values_v2 IS NULL" in stmt
+    assert args["rows"] == [{"id": 18, "source": '{"tool":"new"}', "tokens": "vnew0"}]
 
 
 @pytest.mark.integration
@@ -138,7 +160,7 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
     try:
         g.query(
             """UNWIND range(1,270) AS i CREATE (:Memory {id:toString(i),timestamp:'2024',tags:['blue'],
-          importance:i, metadata:CASE WHEN i%2=0 THEN 'beaconlighthouse9' ELSE 'skyhook' END})"""
+          importance:i, metadata_grams_v1:'legacy', metadata:CASE WHEN i%2=0 THEN '{"project":"lighthouse"}' ELSE '{"tool":"skyhook"}' END})"""
         )
         g.query("CREATE FULLTEXT INDEX FOR (m:Memory) ON (m.content)")
         monkeypatch.setattr(ix, "MODE", "on")
@@ -154,7 +176,7 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
             rows = helpers._metadata_rows(
                 g, term, 5, tag_filters=["blue"], tag_match="exact", prefetch=pre
             )
-            return ix._signature(rows, pre)
+            return [(r[1] if pre else r[0].properties["id"], r[-1]) for r in rows]
 
         for pre in (True, False):
             monkeypatch.setattr(ix, "MODE", "off")
@@ -171,17 +193,26 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
                 ctx.setattr(g, "query", no_scan)
                 assert ids(pre, "lighthouse skyhook") == expected
                 assert len(ids(pre, "lighthouse")) == 135
+        assert g.query(
+            "MATCH (m:Memory) WHERE m.metadata_grams_v1 IS NOT NULL RETURN count(m)"
+        ).result_set == [[0]]
+        raw = json.dumps({"tool": "changed", "detail": "randomalpha"})
         g.query(
-            "MATCH (m:Memory {id:'1'}) SET m.metadata='changed',m.metadata_grams_v1=$grams",
-            {"grams": ix.projection("changed")},
+            "MATCH (m:Memory {id:'1'}) SET m.metadata=$raw,m.metadata_values_v2=$tokens",
+            {"tokens": ix.projection(raw), "raw": raw},
         )
         assert ids(True, "changed") == [("1", 1)]
+        query = "randomalpha " + " ".join(f"extra{i}" for i in range(11)) + " changed"
+        with monkeypatch.context() as ctx:
+            ctx.setattr(g, "query", no_scan)
+            assert ids(True, query) == [("1", 1)]
         with monkeypatch.context() as ctx:
 
             def invalidate_before_lookup(stmt, *args, **kwargs):
                 if "db.idx.fulltext.queryNodes" in stmt:
                     original(
-                        "MATCH (m:Memory {id:'1'}) SET m.metadata='missing',m.metadata_grams_v1=null"
+                        "MATCH (m:Memory {id:'1'}) SET m.metadata=$raw,m.metadata_values_v2=null",
+                        {"raw": json.dumps({"project": "missing"})},
                     )
                 return original(stmt, *args, **kwargs)
 
@@ -191,7 +222,7 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
         assert ix.backfill(g) == 1
         assert ids(True, "changed") == []
         # An older writer can leave the projection intact but omit its index label.
-        g.query("MATCH (m:Memory {id:'1'}) REMOVE m:MemoryMetadata")
+        g.query("MATCH (m:Memory {id:'1'}) REMOVE m:MemoryMetadataValuesV2")
         assert ids(True, "missing") == [("1", 1)]
         assert ids(False, "missing") == [("1", 1)]
         assert ix.backfill(g) == 1
@@ -225,6 +256,55 @@ def test_shadow_executor_refusal_cannot_change_results(monkeypatch):
     monkeypatch.setattr(ix, "MODE", "shadow")
     monkeypatch.setattr(ix.random, "random", lambda: 0)
     monkeypatch.setattr(ix._pool, "submit", Mock(side_effect=RuntimeError("closed")))
-    assert ix.search(Mock(), lambda: ["scan"], "query", {}, ["abc"], False) == ["scan"]
+    rows = ix.search(Mock(), lambda: ["scan"], "query", {}, ["abc"], False)
+    assert rows == ["scan"]
+    ix.compare_ranked(rows, [], list)
     assert ix._slot.acquire(blocking=False)
     ix._slot.release()
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+@pytest.mark.parametrize("lost", [False, True])
+def test_shadow_compares_ranked_matches_with_primary_ids(monkeypatch, caplog, prefetch, lost):
+    monkeypatch.setattr(helpers, "_serialize_node", _serialize_node)
+    fetch = Mock(return_value=[])
+    monkeypatch.setattr(helpers, "_fetch_relations", fetch)
+    monkeypatch.setattr(helpers, "_prepare_tag_filters", lambda tags: tags)
+    monkeypatch.setattr(helpers, "_parse_iso_datetime", lambda date: date)
+    queued = []
+    monkeypatch.setattr(ix._pool, "submit", queued.append)
+    docs = [
+        {"id": "ignored", "metadata": '{"detail":"starfish"}'},
+        {"id": "existing", "metadata": '{"tool":"starfish"}', "importance": 0.9},
+        {"id": "target", "metadata": '{"tool":"starfish"}', "importance": 0.6},
+    ]
+
+    def row(i):
+        d = docs[i]
+        return [i, d["id"], None, d["metadata"], 1] if prefetch else [d, 1]
+
+    def lookup():
+        return "index", [row(1)] if lost else [row(1), row(2)]
+
+    sample = ix.ShadowRows([row(i) for i in range(3)], lookup, 1.5, prefetch)
+    monkeypatch.setattr(helpers, "_metadata_rows", lambda *a, **k: sample)
+    graph = Mock()
+    graph.query.return_value = result(*enumerate(docs))
+    seen = {"existing"}
+    hits = helpers._metadata_keyword_search(
+        graph,
+        "starfish",
+        1,
+        seen,
+        include_seen_ids={"existing"},
+        prefetched_rows=sample if prefetch else None,
+    )
+    assert [item["id"] for item in hits] == ["existing", "target"]
+    # Later fusion can mutate the records before the shadow runs.
+    hits[-1]["match_score"] = 0
+    with caplog.at_level(logging.INFO, logger=ix.__name__):
+        queued.pop()()
+    assert ("path=different" if lost else "path=equal") in caplog.text
+    assert f"added=0 lost={int(lost)}" in caplog.text
+    assert "starfish" not in caplog.text and "target" not in caplog.text
+    assert fetch.call_count == 2 and seen == {"existing", "target"}

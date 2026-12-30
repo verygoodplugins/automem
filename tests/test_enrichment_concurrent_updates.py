@@ -493,6 +493,6 @@ def test_enrichment_projects_the_final_serialized_metadata(monkeypatch, jit):
     graph = InterleavingGraph()
     perform_enrichment(graph, jit=jit)
     [(statement, params)] = [(q, p) for q, p in graph.queries if "SET m.metadata" in q]
-    assert "m.metadata_grams_v1 = $metadata_grams_v1" in statement
+    assert "m.metadata_values_v2 = $metadata_values_v2" in statement
     assert params[ix.FIELD] == ix.projection(params["metadata"])
-    assert "zlau" in params[ix.FIELD].split()
+    assert "vlaunchpad0" in params[ix.FIELD].split()

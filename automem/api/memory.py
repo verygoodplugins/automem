@@ -39,7 +39,7 @@ _BATCH_GRAPH_FIELDS = (
     "updated_at",
     "last_accessed",
     "metadata",
-    "metadata_grams_v1",
+    "metadata_values_v2",
     "t_valid",
     "t_invalid",
 )
@@ -818,7 +818,8 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
-                    m.metadata_grams_v1 = $metadata_grams_v1,
+                    m.metadata_grams_v1 = null,
+                    m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
                 SET m.content = $content,
                     m.original_search_text = $original_search_text,
@@ -833,7 +834,8 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
-                    m.metadata_grams_v1 = $metadata_grams_v1,
+                    m.metadata_grams_v1 = null,
+                    m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
                 SET m:MemoryOriginalText
                 """
@@ -856,7 +858,7 @@ def create_memory_blueprint_full(
                     "updated_at": updated_at,
                     "last_accessed": last_accessed,
                     "metadata": metadata_json,
-                    "metadata_grams_v1": projection(metadata_json),
+                    "metadata_values_v2": projection(metadata_json),
                 },
             )
         except Exception:
@@ -1141,7 +1143,8 @@ def create_memory_blueprint_full(
                 m.t_valid = $t_valid,
                 m.t_invalid = $t_invalid,
                 m.metadata = $metadata,
-                m.metadata_grams_v1 = $metadata_grams_v1,
+                m.metadata_grams_v1 = null,
+                m.metadata_values_v2 = $metadata_values_v2,
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed
         """
@@ -1187,7 +1190,7 @@ def create_memory_blueprint_full(
                 "t_valid": t_valid,
                 "t_invalid": t_invalid,
                 "metadata": metadata_json,
-                "metadata_grams_v1": projection(metadata_json),
+                "metadata_values_v2": projection(metadata_json),
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
             },
@@ -1603,7 +1606,7 @@ def create_memory_blueprint_full(
                     "updated_at": created_at,
                     "last_accessed": created_at,
                     "metadata": metadata_json,
-                    "metadata_grams_v1": projection(metadata_json),
+                    "metadata_values_v2": projection(metadata_json),
                     "metadata_dict": metadata,
                     # t_valid/t_invalid: not accepted in batch endpoint.
                     # Optimised for benchmark ingestion; use POST /memory for full support.
@@ -1666,7 +1669,8 @@ def create_memory_blueprint_full(
                     node.updated_at = m.updated_at,
                     node.last_accessed = m.last_accessed,
                     node.metadata = m.metadata,
-                    node.metadata_grams_v1 = m.metadata_grams_v1,
+                    node.metadata_grams_v1 = null,
+                    node.metadata_values_v2 = m.metadata_values_v2,
                     node.processed = false
                 SET node:MemoryOriginalText
                 """

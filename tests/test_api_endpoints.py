@@ -5661,9 +5661,10 @@ def test_metadata_index_tracks_store_patch_and_batch(client, mock_state, auth_he
     assert patched.status_code == 200
     batch = client.post("/memory/batch", json={"memories": [payload]}, headers=auth_headers)
     assert batch.status_code == 201
-    writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_grams_v1 =" in q]
+    writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_values_v2 =" in q]
     assert len(writes) == 3
-    for _, params in writes:
+    for stmt, params in writes:
+        assert "metadata_grams_v1 = null" in stmt
         row = params["memories"][0] if "memories" in params else params
         assert row[ix.FIELD] == ix.projection(row["metadata"])
         assert row[ix.FIELD]
