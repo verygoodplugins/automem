@@ -60,7 +60,10 @@ are not migrated by this change.
     replay returns 200 with its ID, confirmed links and `replayed: true`, leaving
     later edits intact. On replay, `qdrant` reports current point availability
     (`present`, `missing` or `unknown`). Indexing may still be pending.
-    Replays never write vectors. Changed requests or changed links return 409. Without
+    Replays never write vectors. Changed requests, missing links and changed strengths
+    return 409. Additional edge metadata is outside this check. While a supplied vector
+    is being written, replay returns 409 and can be retried with the same key. This
+    guard expires after two minutes if the writer crashes. Without
     a key, each successful POST creates a memory. Older servers can ignore
     `associations`, so check for the link results before assuming success.
 

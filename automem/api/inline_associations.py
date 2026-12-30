@@ -49,6 +49,9 @@ class InlineStore:
         if not rows[0][1]:
             abort(409, description="Original associations have changed")
 
+        if rows[0][2]:
+            abort(409, description="Original vector write in progress. Retry with the same key.")
+
         # Indexing can fail after commit. Report current presence without
         # ever upserting the old request's vector over later edits.
         status = "unknown"
@@ -133,7 +136,7 @@ def plan_inline_store(payload: dict, authorable: Collection[str]) -> InlineStore
         source, dest = ("m", alias) if direction == "out" else (alias, "m")
         pattern = f"({source})-[r{i}:{kind}]->({dest})"
         edges.append(
-            f"CREATE {pattern} SET r{i}.strength = $strength{i}, r{i}.updated_at = $updated_at"
+            f"CREATE {pattern} SET r{i}.strength = $strength{i}, r{i}.updated_at = $edge_time"
         )
         checks.append(
             f"OPTIONAL MATCH {pattern} WHERE {alias}.id = $target{i} AND r{i}.strength = $strength{i}"
@@ -153,15 +156,19 @@ def plan_inline_store(payload: dict, authorable: Collection[str]) -> InlineStore
     guard = ""
     if "digest" in params:
         params["attempt"] = str(uuid.uuid4())
+        # Do not expose a replay ID while the creator can still overwrite a
+        # subsequent PATCH with its supplied vector. Bound the wait on a crash.
+        pending = ", m.inline_pending = timestamp()" if payload.get("embedding") else ""
         guard = (
-            " , m.inline_digest = $digest, m.inline_attempt = $attempt "
+            f", m.inline_digest = $digest, m.inline_attempt = $attempt{pending} "
             f"WITH m, {', '.join(aliases)} WHERE m.inline_attempt = $attempt "
         )
     present = " AND ".join(f"r{i} IS NOT NULL" for i in range(len(items)))
     replay_query = (
         "MATCH (m:Memory {id:$id}) "
         + " ".join(checks)
-        + f" RETURN coalesce(m.inline_digest = $digest, false), {present}"
+        + f" RETURN coalesce(m.inline_digest = $digest, false), {present}, "
+        "coalesce(m.inline_pending > timestamp() - 120000, false)"
     )
     return InlineStore(
         memory_id, outcomes, params, " ".join(targets), guard, " ".join(edges), replay_query

@@ -54,13 +54,19 @@ def test_atomic_query_and_outcomes(client, auth_headers, mock_state):
         assert query.index("MATCH (t1:Memory") < query.index("MERGE (m:Memory")
         assert "CREATE (m)-[r0:PART_OF]->(t0)" in query
         assert "CREATE (t1)-[r1:LEADS_TO]->(m)" in query
+        assert "r0.updated_at = $edge_time" in query
+        assert params["edge_time"] != params["updated_at"]
         assert TARGET not in query
         assert params["strength0"] == 0.5 and params["strength1"] == 0
         return SimpleNamespace(result_set=[[params["id"]]])
 
     mock_state.memory_graph.query = Mock(side_effect=write)
     links = [LINK, dict(LINK, type="LEADS_TO", direction="in", strength=0)]
-    result = client.post("/memory", headers=auth_headers, json=dict(BODY, associations=links))
+    result = client.post(
+        "/memory",
+        headers=auth_headers,
+        json=dict(BODY, associations=links, timestamp="2020-01-01T00:00:00Z"),
+    )
     assert result.status_code == 201
     mock_state.memory_graph.query.assert_called_once()
     mid = result.json["memory_id"]
@@ -71,7 +77,14 @@ def test_atomic_query_and_outcomes(client, auth_headers, mock_state):
 
 
 @pytest.mark.parametrize(
-    "rows,code", [([], 404), ([[False, False]], 409), ([[True, False]], 409), ([[True, True]], 200)]
+    "rows,code",
+    [
+        ([], 404),
+        ([[False, False]], 409),
+        ([[True, False]], 409),
+        ([[True, True, False]], 200),
+        ([[True, True, True]], 409),
+    ],
 )
 def test_retry_no_secondary_writes(client, auth_headers, mock_state, rows, code):
     mock_state.memory_graph.query = Mock(
@@ -95,7 +108,9 @@ def test_replay_precedes_dimension_checks_and_reports_missing_vector(
     client, auth_headers, mock_state
 ):
     mock_state.effective_vector_size = 1024
-    mock_state.memory_graph.query = Mock(return_value=SimpleNamespace(result_set=[[True, True]]))
+    mock_state.memory_graph.query = Mock(
+        return_value=SimpleNamespace(result_set=[[True, True, False]])
+    )
     payload = dict(BODY, idempotency_key=str(uuid.uuid4()), embedding=[0.1] * 768)
     result = client.post("/memory", headers=auth_headers, json=payload)
     assert result.status_code == 200 and result.json["qdrant"] == "missing"

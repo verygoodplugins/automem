@@ -858,7 +858,7 @@ def create_memory_blueprint_full(
                 RETURN m
                 """,
                 {
-                    **(inline.params if inline else {}),
+                    **({**inline.params, "edge_time": utc_now()} if inline else {}),
                     "id": memory_id,
                     "content": content,
                     "original_search_text": original_search_text,
@@ -932,6 +932,15 @@ def create_memory_blueprint_full(
                         collection_name,
                     )
                     qdrant_result = "failed"
+            if inline and "digest" in inline.params:
+                try:
+                    graph.query(
+                        "MATCH (m:Memory {id:$id}) WHERE m.inline_attempt = $attempt "
+                        "REMOVE m.inline_pending",
+                        {"id": memory_id, "attempt": inline.params["attempt"]},
+                    )
+                except Exception:
+                    logger.exception("Could not clear pending vector write for %s", memory_id)
         elif qdrant_client is not None:
             enqueue_embedding(memory_id, content)
             embedding_status = "queued"
