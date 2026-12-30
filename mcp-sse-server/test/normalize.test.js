@@ -20,10 +20,18 @@ test('maskTemporalLinks keeps the number of links and every other relation', () 
   );
 });
 
-test('maskTemporalLinksInText masks JSON and leaves other text alone', () => {
-  assert.equal(
-    maskTemporalLinksInText(JSON.stringify(recall(earlier('b')), null, 2)),
-    JSON.stringify(recall({ type: 'PRECEDED_BY', strength: 1 }), null, 2)
-  );
-  assert.equal(maskTemporalLinksInText('Found 1 memories'), 'Found 1 memories');
+test('maskTemporalLinksInText masks JSON and keeps its indentation', () => {
+  const masked = recall({ type: 'PRECEDED_BY', strength: 1 });
+  for (const indent of [0, 2]) {
+    assert.equal(
+      maskTemporalLinksInText(JSON.stringify(recall(earlier('b')), null, indent)),
+      JSON.stringify(masked, null, indent)
+    );
+  }
+});
+
+test('maskTemporalLinksInText leaves other text alone', () => {
+  for (const text of ['Found 1 memories', '{ "count":1 }']) {
+    assert.equal(maskTemporalLinksInText(text), text);
+  }
 });

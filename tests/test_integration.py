@@ -226,6 +226,9 @@ def test_vector_search_real(api_client):
             ), f"Only {len(found)} of {len(ids)} memories were found by vector search"
             time.sleep(0.5)
 
+        if os.getenv("EMBEDDING_PROVIDER", "").strip().lower() == "placeholder":
+            pytest.skip("placeholder embeddings carry no meaning to search by")
+
         for content, query in queries.items():
             top = recall(query)[0]
             assert top["match_type"] == "vector"

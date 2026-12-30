@@ -69,13 +69,20 @@ export function maskTemporalLinks(value) {
   return value;
 }
 
-/** maskTemporalLinks() for a text block; anything that is not JSON is unchanged. */
+/**
+ * maskTemporalLinks() for a text block. Everything else in the text, including
+ * its indentation, stays as it was, so a difference there is still caught. Text
+ * that this cannot write back exactly is left unchanged.
+ */
 export function maskTemporalLinksInText(text) {
+  let value;
   try {
-    return JSON.stringify(maskTemporalLinks(JSON.parse(text)), null, 2);
+    value = JSON.parse(text);
   } catch {
     return text;
   }
+  const indent = [2, 0].find((spaces) => JSON.stringify(value, null, spaces) === text);
+  return indent === undefined ? text : JSON.stringify(maskTemporalLinks(value), null, indent);
 }
 
 /**

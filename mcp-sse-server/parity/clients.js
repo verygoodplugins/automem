@@ -31,7 +31,9 @@ export const API_TOKEN = process.env.AUTOMEM_PARITY_API_TOKEN || 'test-token';
 export async function waitForBackgroundWork({ timeoutMs = 60_000, intervalMs = 100 } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const response = await fetch(`${API_URL}/health`);
+    // The signal also covers a response that stalls half way.
+    const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+    const response = await fetch(`${API_URL}/health`, { signal });
     if (!response.ok) throw new Error(`GET /health returned ${response.status}`);
     const { enrichment, embedding } = await response.json();
     const left = [enrichment, embedding].reduce(
