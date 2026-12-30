@@ -58,6 +58,12 @@ on memories. It is intentionally a product/runtime spec, not an experiment note.
 - Metadata candidates expose `match_type: "metadata"` and populate
   `score_components.metadata`.
 
+When a metadata scan runs alongside vector search, AutoMem scores the
+prefetched metadata before loading full records. It rechecks every candidate
+in one read, including misses that could have changed during vector search.
+If a candidate disappeared, changed identity or metadata, was updated or
+archived, or the read failed, AutoMem repeats the search on current data.
+
 ## Update
 
 - `PATCH /memory/{id}` preserves existing metadata when the request omits the

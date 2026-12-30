@@ -190,6 +190,11 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
         assert ("1", 1) in ids(False, "missing skyhook")
         assert ix.backfill(g) == 1
         assert ids(True, "changed") == []
+        # An older writer can leave the projection intact but omit its index label.
+        g.query("MATCH (m:Memory {id:'1'}) REMOVE m:MemoryMetadata")
+        assert ids(True, "missing") == [("1", 1)]
+        assert ids(False, "missing") == [("1", 1)]
+        assert ix.backfill(g) == 1
         g.query("MATCH (m:Memory {id:'1'}) SET m.archived=true")
         assert ids(True, "missing") == []
     finally:
