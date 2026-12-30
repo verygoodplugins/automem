@@ -673,6 +673,14 @@ def create_memory_blueprint_full(
             abort(400, description="'content' is required")
 
         inline = plan_inline_store(payload, authorable_relations)
+        graph = None
+        if inline:
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
 
         # The retrieval sidecar indexes the original request body, even when the
         # stored content is subsequently summarized.
@@ -771,9 +779,10 @@ def create_memory_blueprint_full(
         except ValueError as exc:
             abort(400, description=str(exc))
 
-        graph = get_memory_graph()
         if graph is None:
-            abort(503, description="FalkorDB is unavailable")
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
 
         created_at = payload.get("timestamp")
         if created_at:
@@ -872,7 +881,11 @@ def create_memory_blueprint_full(
             abort(500, description="Failed to store memory in FalkorDB")
 
         if inline and getattr(graph_result, "result_set", None) == []:
-            return jsonify(inline.replay(graph)), 200
+            # A concurrent request may have won the key since our first read.
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
+            abort(404, description="One or more association targets do not exist")
 
         if not _memory_write_confirmed(graph_result, memory_id):
             logger.error("FalkorDB store returned no memory row for %s", memory_id)

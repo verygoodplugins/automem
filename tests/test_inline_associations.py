@@ -75,7 +75,11 @@ def test_atomic_query_and_outcomes(client, auth_headers, mock_state):
 )
 def test_retry_no_secondary_writes(client, auth_headers, mock_state, rows, code):
     mock_state.memory_graph.query = Mock(
-        side_effect=[SimpleNamespace(result_set=[]), SimpleNamespace(result_set=rows)]
+        side_effect=[
+            SimpleNamespace(result_set=[]),
+            SimpleNamespace(result_set=[]),
+            SimpleNamespace(result_set=rows),
+        ]
     )
     payload = dict(BODY, idempotency_key=str(uuid.uuid4()), embedding=[0.1] * 768)
     mock_state.effective_vector_size = 768
@@ -85,3 +89,15 @@ def test_retry_no_secondary_writes(client, auth_headers, mock_state, rows, code)
     if code == 200:
         assert result.json["replayed"]
         assert result.json["memory_id"] == result.json["associations"][0]["memory1_id"]
+
+
+def test_replay_precedes_dimension_checks_and_reports_missing_vector(
+    client, auth_headers, mock_state
+):
+    mock_state.effective_vector_size = 1024
+    mock_state.memory_graph.query = Mock(return_value=SimpleNamespace(result_set=[[True, True]]))
+    payload = dict(BODY, idempotency_key=str(uuid.uuid4()), embedding=[0.1] * 768)
+    result = client.post("/memory", headers=auth_headers, json=payload)
+    assert result.status_code == 200 and result.json["qdrant"] == "missing"
+    mock_state.memory_graph.query.assert_called_once()
+    assert not mock_state.qdrant.points

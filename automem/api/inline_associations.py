@@ -34,22 +34,43 @@ class InlineStore:
     edges: str
     replay_query: str
 
-    def replay(self, graph: Any) -> dict:
-        """A missing target or a key already in use prevented creation."""
-        if "digest" in self.params:
+    def replay(self, graph: Any, get_qdrant: Any, collection: str) -> dict | None:
+        """Check the graph receipt without repeating any writes or inference."""
+        if "digest" not in self.params:
+            return None
+        try:
             rows = graph.query(self.replay_query, self.params).result_set
-            if rows:
-                if not rows[0][0]:
-                    abort(409, description="idempotency_key already used for a different request")
-                if not rows[0][1]:
-                    abort(409, description="Original associations have changed")
-                return dict(
-                    status="success",
-                    memory_id=self.memory_id,
-                    replayed=True,
-                    associations=self.outcomes,
+        except Exception:
+            abort(503, description="Failed to check the original graph write")
+        if not rows:
+            return None
+        if not rows[0][0]:
+            abort(409, description="idempotency_key already used for a different request")
+        if not rows[0][1]:
+            abort(409, description="Original associations have changed")
+
+        # Indexing can fail after commit. Report current presence without
+        # ever upserting the old request's vector over later edits.
+        status = "unknown"
+        try:
+            client = get_qdrant()
+            if client is not None:
+                points = client.retrieve(
+                    collection_name=collection,
+                    ids=[self.memory_id],
+                    with_payload=False,
+                    with_vectors=False,
                 )
-        abort(404, description="One or more association targets do not exist")
+                status = "present" if points else "missing"
+        except Exception:
+            status = "unknown"
+        return dict(
+            status="success",
+            memory_id=self.memory_id,
+            replayed=True,
+            associations=self.outcomes,
+            qdrant=status,
+        )
 
 
 def plan_inline_store(payload: dict, authorable: Collection[str]) -> InlineStore | None:

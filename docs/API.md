@@ -58,7 +58,9 @@ are not migrated by this change.
     To retry after losing a response, supply a fresh UUID `idempotency_key` on
     the first linked store and resend the same body. While the memory exists,
     replay returns 200 with its ID, confirmed links and `replayed: true`, leaving
-    later edits intact. Changed requests or changed links return 409. Without
+    later edits intact. On replay, `qdrant` reports current point availability
+    (`present`, `missing` or `unknown`). Indexing may still be pending.
+    Replays never write vectors. Changed requests or changed links return 409. Without
     a key, each successful POST creates a memory. Older servers can ignore
     `associations`, so check for the link results before assuming success.
 
