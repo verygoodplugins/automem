@@ -158,6 +158,59 @@ def test_metadata_match_type_uses_metadata_score_component() -> None:
     assert score > 0
 
 
+def test_prefetched_metadata_validates_misses_and_only_loads_matches(monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    hit = json.dumps({"source_agent": "hub-developer"})
+    miss = json.dumps({"original_content": "hub-developer"})
+    graph.memories["a"] = {"id": "a", "metadata": miss}
+    graph.memories["b"] = {"id": "b", "metadata": hit, "tags": ["current"]}
+    graph.query = Mock(wraps=graph.query)
+    rescan = Mock(return_value=[])
+    monkeypatch.setattr(helpers, "_metadata_rows", rescan)
+    rows = [(0, "a", None, miss, 1), (1, "b", None, hit, 1)]
+    found = _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=rows, tag_filters=["current"]
+    )
+    assert [row["id"] for row in found] == ["b"]
+    assert found[0]["memory"]["metadata"] == {"source_agent": "hub-developer"}
+    assert graph.memories["b"]["metadata"] == hit
+    assert graph.query.call_args.args[1] == {"ids": [0, 1], "keep": [1]}
+    graph.memories["b"]["tags"] = ["excluded"]
+    assert not _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=rows, exclude_tags=["excluded"]
+    )
+    rescan.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["metadata", "updated_at", "archived", "reused", "deleted"])
+def test_changed_prefetched_miss_rechecks_serial_search(monkeypatch, change):
+    from automem.search import runtime_recall_helpers as helpers
+
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    old = json.dumps({"original_content": "hub-developer"})
+    hit = json.dumps({"source_agent": "hub-developer"})
+    current = {"id": "a", "metadata": old}
+    if change == "metadata":
+        current["metadata"] = hit
+    elif change == "reused":
+        current["id"] = "b"
+    elif change != "deleted":
+        current[change] = True
+    if change != "deleted":
+        graph.memories[current["id"]] = current
+    rescan = Mock(return_value=[(current, 1)] if change == "metadata" else [])
+    monkeypatch.setattr(helpers, "_metadata_rows", rescan)
+    found = _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=[(0, "a", None, old, 1)]
+    )
+    rescan.assert_called_once()
+    assert [row["id"] for row in found] == (["a"] if change == "metadata" else [])
+
+
 def test_metadata_keyword_search_matches_whitelisted_hidden_metadata() -> None:
     _configure_metadata_helpers()
     graph = FakeGraph()
@@ -463,6 +516,45 @@ def test_metadata_scan_bounds_terms_and_skips_empty_queries() -> None:
     assert statement.count("metadata_text CONTAINS") == 12
     assert params["term11"] == "item11" and "term12" not in params
     assert "RETURN m, score" in statement
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not os.getenv("AUTOMEM_TEST_FALKORDB_PORT"),
+    reason="set AUTOMEM_TEST_FALKORDB_PORT to a local test instance",
+)
+def test_prefetched_refresh_returns_only_full_matches_on_falkordb(monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    if not hasattr(sys.modules.get("falkordb"), "__path__"):
+        monkeypatch.delitem(sys.modules, "falkordb", raising=False)
+    from falkordb import FalkorDB
+
+    _configure_metadata_helpers()
+    graph = FalkorDB(
+        host="127.0.0.1", port=int(os.environ["AUTOMEM_TEST_FALKORDB_PORT"])
+    ).select_graph("metadata_refresh_" + uuid.uuid4().hex)
+    try:
+        hit = json.dumps({"source_agent": "hub-developer"})
+        miss = json.dumps({"original_content": "hub-developer"})
+        graph.query(
+            """CREATE (:Memory {id:'a', content:'first', metadata:$hit}),
+                      (:Memory {id:'b', content:'second', metadata:$miss})""",
+            {"hit": hit, "miss": miss},
+        )
+        rows = _metadata_rows(graph, "hub developer", 5, prefetch=True)
+        assert len(rows) == 2
+        scan = Mock(wraps=_metadata_rows)
+        monkeypatch.setattr(helpers, "_metadata_rows", scan)
+        found = _metadata_keyword_search(graph, "hub developer", 5, set(), prefetched_rows=rows)
+        assert [x["memory"]["content"] for x in found] == ["first"]
+        scan.assert_not_called()
+        graph.query("MATCH (m:Memory {id:'b'}) SET m.metadata=$hit", {"hit": hit})
+        found = _metadata_keyword_search(graph, "hub developer", 5, set(), prefetched_rows=rows)
+        assert {x["id"] for x in found} == {"a", "b"}
+        scan.assert_called_once()
+    finally:
+        graph.delete()
 
 
 @pytest.mark.integration

@@ -983,10 +983,12 @@ def _metadata_rows(
                 # A writer may invalidate its projection during a rolling rollback.
                 # Return a negative sentinel in the same graph read even when the
                 # index has no hits. Ordinary candidate scores are strictly positive.
+                # Check the projection first so a complete index can skip
+                # reading the potentially large metadata value on every node.
                 order_fields = ", m.importance, m.timestamp"
                 source = f"""
                     MATCH (gap:Memory)
-                    WHERE gap.metadata IS NOT NULL AND (gap.metadata_grams_v1 IS NULL OR NOT gap:MemoryMetadata)
+                    WHERE (gap.metadata_grams_v1 IS NULL OR NOT gap:MemoryMetadata) AND gap.metadata IS NOT NULL
                     WITH gap AS m, -1 AS score
                     RETURN {columns}, score{order_fields} LIMIT 1
                     UNION ALL
@@ -1017,22 +1019,28 @@ def _metadata_rows(
 
 
 @timing.measure("metadata_refresh")
-def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[Any]]:
+def _refresh_metadata_rows(
+    graph: Any, candidates: List[Any], hits: Dict[int, tuple[float, Dict[str, Any]]]
+) -> Optional[List[Any]]:
     """Return fresh rows in scan order, or request a new scan if the set changed."""
     try:
         # UNWIND with an internal ID equality uses a direct FalkorDB node lookup
         # even without a property index. Internal IDs can be reused after deletion.
+        # Revalidate misses as well. An edit during vector search can turn a
+        # miss into a hit. For hits the full node already contains these fields.
         current = graph.query(
             """
             UNWIND $ids AS node_id
             MATCH (m:Memory) WHERE id(m) = node_id
-            RETURN id(m), m
+            RETURN id(m), CASE WHEN node_id IN $keep THEN m ELSE {
+                id: m.id, updated_at: m.updated_at, metadata: m.metadata, archived: m.archived
+            } END
             """,
-            {"ids": [row[0] for row in candidates]},
+            {"ids": [row[0] for row in candidates], "keep": list(hits)},
         )
         by_id = dict(current.result_set)
         rows = []
-        for node_id, memory_id, updated_at, metadata, score in candidates:
+        for node_id, memory_id, updated_at, metadata, _ in candidates:
             node = by_id.get(node_id)
             if node is None:
                 return None
@@ -1044,7 +1052,11 @@ def _refresh_metadata_rows(graph: Any, candidates: List[Any]) -> Optional[List[A
                 or props.get("archived")
             ):
                 return None
-            rows.append((node, score))
+            if node_id in hits:
+                # The raw metadata is unchanged. Reuse its decoded value without
+                # mutating the graph node or bypassing serialization.
+                score, decoded = hits[node_id]
+                rows.append(({**props, "metadata": decoded}, score))
         return rows
     except Exception as exc:
         timing.graph_failure("metadata_refresh", exc)
@@ -1077,7 +1089,14 @@ def _metadata_keyword_search(
     if prefetched_rows is not None:
         if not prefetched_rows:
             return []
-        rows = _refresh_metadata_rows(graph, prefetched_rows)
+        hits = {}
+        for node_id, _, _, raw, _ in prefetched_rows:
+            decoded = _parse_metadata_for_search(raw)
+            score, _ = _metadata_match_score(query_text, decoded)
+            if score > 0:
+                hits[node_id] = (score, decoded)
+        rows = _refresh_metadata_rows(graph, prefetched_rows, hits)
+    prescored = rows is not None
     if rows is None:
         rows = _metadata_rows(
             graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
@@ -1099,8 +1118,11 @@ def _metadata_keyword_search(
             continue
         if data.get("archived"):
             continue
-        metadata = _parse_metadata_for_search(data.get("metadata"))
-        match_score, _ = _metadata_match_score(query_text, metadata)
+        if prescored:
+            match_score = row[1]
+        else:
+            metadata = _parse_metadata_for_search(data.get("metadata"))
+            match_score, _ = _metadata_match_score(query_text, metadata)
         if match_score <= 0:
             continue
 
