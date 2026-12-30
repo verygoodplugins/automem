@@ -130,7 +130,8 @@ def _parse_metadata_for_search(value: Any) -> Dict[str, Any]:
     if isinstance(value, str) and value.strip():
         try:
             decoded = json.loads(value)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # Also skip legacy JSON over the interpreter's integer or nesting limits.
             return {}
         return decoded if isinstance(decoded, dict) else {}
     return {}

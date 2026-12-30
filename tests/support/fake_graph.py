@@ -211,7 +211,7 @@ class FakeGraph:
                 return FakeResult([])
             return FakeResult([[bool(memory.get("enriched")), bool(memory.get("processed"))]])
 
-        if "SET m.metadata" in query and (
+        if "SET m.metadata = " in query and (
             "m.enriched = true" in query or "m.enriched = $enriched" in query
         ):
             memory_id = str(params.get("id") or "")

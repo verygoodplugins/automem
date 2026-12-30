@@ -130,7 +130,9 @@ or 2,048 distinct indexed words are always rechecked.
 
 ### Rollout
 
-1. Deploy compatible writers before enabling indexed reads. In `shadow` and
+1. For a rolling upgrade, first set `RECALL_METADATA_INDEX=off`. Deploy v2
+   to all readers and writers and drain older processes before starting
+   `shadow`. A v1 reader does not hide the v2 property. In `shadow` and
    `on`, the API starts a background backfill in batches of 64. Each batch
    checks the source metadata again before committing. A restart picks up
    missing fields. The backfill uses a range index on
@@ -161,7 +163,7 @@ or 2,048 distinct indexed words are always rechecked.
    a term outside 3–64 ASCII alphanumeric characters or a tie in the ordered
    pool uses the scan.
    Eligibility checks add latency. Selective searches benefit most.
-5. Roll back by setting `off` and restarting. The existing graph index and
+5. Roll back indexed reads by setting `off` and restarting the current binary. The existing graph index and
    stored projections remain in place. Writes while disabled clear the affected
    projection. Restart in `shadow` to fill gaps after a restore or a failed build.
 
@@ -169,6 +171,7 @@ API saves, patches, batch writes and enrichment update the internal
 `metadata_values_v2` property with the metadata. Backups and public memory
 objects omit both versions. Run restore, recovery and repair tools with the same setting.
 Direct database writers and older binaries must clear both properties in
-the same transaction as a metadata edit. If rolling back to a binary unaware
-of v2, rebuild v2 before using it again. The missing-field check cannot detect an
+the same transaction as a metadata edit. Before rolling back to a v1 binary,
+stop v2 writers and remove the v2 property and marker from all memories
+before serving traffic on v1. Rebuild in shadow after upgrading again. The missing-field check cannot detect an
 out-of-band change that leaves an old nonempty projection intact.

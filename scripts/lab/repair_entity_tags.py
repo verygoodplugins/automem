@@ -791,8 +791,7 @@ def apply_repair_plan(
                             m.tag_prefixes = row.tag_prefixes,
                             m.metadata = row.metadata,
                             m.metadata_values_v2 = row.metadata_values_v2
-                        """
-                        + label_clause("m"),
+                        """ + label_clause("m"),
                         {"rows": rows},
                     )
                 graph_updates += len(rows)

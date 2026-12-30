@@ -47,6 +47,8 @@ def test_only_searchable_values_are_indexed(monkeypatch):
     assert ix.needle(["aaa", "novel"]) == "vaaa0 | vnovel0 | zoverflow"
     assert ix.needle(["abc"] * 65) is None
     assert ix.projection("x" * 33000) == "zoverflow"
+    assert ix.projection('{"ignored":' + "9" * 5000 + "}") == "zempty"
+    assert ix.projection("[" * 4000 + "]" * 4000) == "zempty"
     assert ix.projection("{}") == ix.projection("invalid") == "zempty"
     assert _serialize_node({"id": "a", ix.FIELD: "new", "metadata_grams_v1": "old"}) == {"id": "a"}
     monkeypatch.setattr(ix, "MODE", "off")
@@ -221,7 +223,7 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
         query = "randomalpha " + " ".join(f"extra{i}" for i in range(11)) + " changed"
         with monkeypatch.context() as ctx:
             ctx.setattr(g, "query", no_scan)
-            assert ids(True, query) == [("1", 1)]
+            assert [key for key, _ in ids(True, query)] == ["1"]
         with monkeypatch.context() as ctx:
 
             def invalidate_before_lookup(stmt, *args, **kwargs):

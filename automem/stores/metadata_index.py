@@ -81,12 +81,10 @@ def needle(terms: list[str]) -> str | None:
 
 
 def _status(graph: Any) -> str:
-    rows = graph.query(
-        """
+    rows = graph.query("""
         CALL db.indexes() YIELD label, properties, types, status
         WHERE label = 'MemoryMetadataValuesV2' RETURN properties, types, status
-    """
-    ).result_set
+    """).result_set
     for props, kinds, status in rows:
         fields = [p for p in props if "FULLTEXT" in kinds.get(p, [])]
         if fields:
@@ -127,12 +125,10 @@ def backfill(graph: Any) -> int:
     # FalkorDB 6 can turn internal-ID lookups into one full scan per row.
     # Require indexed memory IDs for both the batch reads and conditional writes.
     def id_status() -> str:
-        rows = graph.query(
-            """
+        rows = graph.query("""
             CALL db.indexes() YIELD label, types, status
             WHERE label = 'Memory' RETURN types, status
-        """
-        ).result_set
+        """).result_set
         for types, state in rows:
             if "RANGE" in types.get("id", []):
                 return str(state).upper()
