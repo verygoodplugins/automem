@@ -641,3 +641,35 @@ def test_error_handling_real(api_client):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_inline_store_real(api_client):
+    url = f"{api_client.base_url}/memory"
+    tag = f"inline-{uuid.uuid4()}"
+    target = api_client.post(url, json={"content": "Parser bug", "tags": [tag]}).json()["memory_id"]
+    try:
+        link = {"target_id": target, "type": "LEADS_TO", "direction": "in"}
+        body = {
+            "content": "Fix parser",
+            "tags": [tag],
+            "idempotency_key": str(uuid.uuid4()),
+            "associations": [link, dict(link, target_id=str(uuid.uuid4()))],
+        }
+        assert api_client.post(url, json=body).status_code == 404
+        assert len(api_client.get(f"{url}/by-tag", params={"tags": tag}).json()["memories"]) == 1
+        body["associations"][1] = {"target_id": target, "type": "PART_OF", "strength": 0.3}
+        created = api_client.post(url, json=body)
+        assert created.status_code == 201
+        mid = created.json()["memory_id"]
+        assert api_client.patch(f"{url}/{mid}", json={"importance": 0.7}).status_code == 200
+        replay = api_client.post(url, json=body)
+        assert replay.status_code == 200 and replay.json()["replayed"]
+        assert replay.json()["associations"] == created.json()["associations"]
+        assert replay.json()["memory_id"] == mid
+        memory = api_client.get(f"{url}/{mid}").json()["memory"]
+        assert memory["importance"] == pytest.approx(0.7)
+        assert "inline_digest" not in memory and "inline_attempt" not in memory
+        assert api_client.post(url, json=dict(body, content="different")).status_code == 409
+        assert len(api_client.get(f"{url}/by-tag", params={"tags": tag}).json()["memories"]) == 2
+    finally:
+        api_client.delete(f"{url}/by-tag", params={"tags": tag})

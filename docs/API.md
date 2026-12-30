@@ -30,6 +30,38 @@ are not migrated by this change.
   - Body: `{ "content": "...", "tags": ["tag"], "importance": 0.7, "metadata": {} }`
   - Response: `{ "status": "success", "memory_id": "...", ... }`
 
+  - To link an explicitly stated relationship in the same graph write, include
+    `associations` on a single store. For example, an existing bug led to this fix.
+
+    ```json
+    {
+      "content": "The parser fix rejects empty keys.",
+      "associations": [
+        {"target_id": "b032490b-13f1-41e6-a349-2c2d7bdabe4d", "type": "LEADS_TO", "direction": "in"}
+      ],
+      "idempotency_key": "432adeae-7ddc-4c48-b66b-bfbf47040261"
+    }
+    ```
+
+    Each of 1–10 links requires an existing memory UUID and an authorable
+    `type`. Direction defaults to `out` (new → existing). Use `in` for existing
+    → new. Optional `strength` ranges from 0 to 1 and defaults to 0.5.
+    Use the separate supersede workflow for `INVALIDATED_BY` and `EVOLVED_INTO`.
+    Use `/associate` for additional edge properties or links between existing memories.
+    Batch stores do not accept inline links.
+
+    A 201 response includes `associations` in request order with zero-based
+    `index`, `memory1_id` (source), `memory2_id` (destination), `relation_type`
+    and `strength`. Invalid or duplicate links (400) and missing targets (404)
+    leave the graph unchanged. Vector indexing and enrichment follow the graph write.
+
+    To retry after losing a response, supply a fresh UUID `idempotency_key` on
+    the first linked store and resend the same body. While the memory exists,
+    replay returns 200 with its ID, confirmed links and `replayed: true`, leaving
+    later edits intact. Changed requests or changed links return 409. Without
+    a key, each successful POST creates a memory. Older servers can ignore
+    `associations`, so check for the link results before assuming success.
+
 - GET `/memory/{id}`
   - Response: `{ "status": "success", "memory": { ... } }`
   - Errors: `404` if memory is missing, `500` on query failure, `503` if graph database is unavailable.

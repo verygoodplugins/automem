@@ -15,6 +15,8 @@ def _serialize_node(node: Any) -> Dict[str, Any]:
         return {"value": node}
 
     # Internal derived index fields are never part of the public memory object.
+    data.pop("inline_attempt", None)
+    data.pop("inline_digest", None)
     data.pop("original_search_text", None)
     data.pop("metadata_grams_v1", None)
     data.pop("metadata_values_v2", None)
