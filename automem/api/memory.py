@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from flask import Blueprint, abort, jsonify, request
 from flask.typing import ResponseReturnValue
 
+from automem.api.inline_associations import plan_inline_store
 from automem.api.stream import emit_event, preview_text
 from automem.config import (
     CLASSIFICATION_MODEL,
@@ -671,6 +672,16 @@ def create_memory_blueprint_full(
         if not content:
             abort(400, description="'content' is required")
 
+        inline = plan_inline_store(payload, authorable_relations)
+        graph = None
+        if inline:
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
+
         # The retrieval sidecar indexes the original request body, even when the
         # stored content is subsequently summarized.
         original_search_text = content
@@ -721,8 +732,7 @@ def create_memory_blueprint_full(
         tags_lower = [t.strip().lower() for t in tags if isinstance(t, str) and t.strip()]
         tag_prefixes = compute_tag_prefixes(tags_lower)
         importance = coerce_importance(payload.get("importance"))
-        # Always generate server-side UUID to prevent collision/overwrite attacks
-        memory_id = str(uuid.uuid4())
+        memory_id = inline.memory_id if inline else str(uuid.uuid4())
 
         metadata_raw = payload.get("metadata")
         if metadata_raw is None:
@@ -769,9 +779,10 @@ def create_memory_blueprint_full(
         except ValueError as exc:
             abort(400, description=str(exc))
 
-        graph = get_memory_graph()
         if graph is None:
-            abort(503, description="FalkorDB is unavailable")
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
 
         created_at = payload.get("timestamp")
         if created_at:
@@ -802,7 +813,8 @@ def create_memory_blueprint_full(
 
         try:
             graph_result = graph.query(
-                """
+                (inline.targets if inline else "")
+                + """
                 MERGE (m:Memory {id: $id})
                 ON CREATE SET
                     m.content = $content,
@@ -820,6 +832,9 @@ def create_memory_blueprint_full(
                     m.metadata = $metadata,
                     m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
+                """
+                + (inline.guard if inline else "")
+                + """
                 SET m.content = $content,
                     m.original_search_text = $original_search_text,
                     m.timestamp = $timestamp,
@@ -838,10 +853,12 @@ def create_memory_blueprint_full(
                 SET m:MemoryOriginalText
                 """
                 + label_clause("m")
+                + (inline.edges if inline else "")
                 + """
                 RETURN m
                 """,
                 {
+                    **({**inline.params, "edge_time": utc_now()} if inline else {}),
                     "id": memory_id,
                     "content": content,
                     "original_search_text": original_search_text,
@@ -862,6 +879,13 @@ def create_memory_blueprint_full(
         except Exception:
             logger.exception("Failed to persist memory in FalkorDB")
             abort(500, description="Failed to store memory in FalkorDB")
+
+        if inline and getattr(graph_result, "result_set", None) == []:
+            # A concurrent request may have won the key since our first read.
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
+            abort(404, description="One or more association targets do not exist")
 
         if not _memory_write_confirmed(graph_result, memory_id):
             logger.error("FalkorDB store returned no memory row for %s", memory_id)
@@ -908,6 +932,15 @@ def create_memory_blueprint_full(
                         collection_name,
                     )
                     qdrant_result = "failed"
+            if inline and "digest" in inline.params:
+                try:
+                    graph.query(
+                        "MATCH (m:Memory {id:$id}) WHERE m.inline_attempt = $attempt "
+                        "REMOVE m.inline_pending",
+                        {"id": memory_id, "attempt": inline.params["attempt"]},
+                    )
+                except Exception:
+                    logger.exception("Could not clear pending vector write for %s", memory_id)
         elif qdrant_client is not None:
             enqueue_embedding(memory_id, content)
             embedding_status = "queued"
@@ -930,6 +963,9 @@ def create_memory_blueprint_full(
             "last_accessed": last_accessed,
             "query_time_ms": round((time.perf_counter() - query_start) * 1000, 2),
         }
+
+        if inline:
+            response["associations"] = inline.outcomes
 
         # Include summarization info in response
         if original_content:
@@ -1505,6 +1541,9 @@ def create_memory_blueprint_full(
         if not isinstance(payload, dict):
             abort(400, description="JSON body with 'memories' array required")
 
+        single_only = {"associations", "idempotency_key"}
+        if single_only.intersection(payload):
+            abort(400, description="Inline associations require POST /memory")
         memories_input = payload.get("memories", [])
         if not isinstance(memories_input, list) or len(memories_input) == 0:
             abort(400, description="'memories' must be a non-empty array")
@@ -1517,6 +1556,8 @@ def create_memory_blueprint_full(
             if not isinstance(mem, dict):
                 abort(400, description=f"Memory at index {i} must be an object")
 
+            if single_only.intersection(mem):
+                abort(400, description="Inline associations require POST /memory")
             content = (mem.get("content") or "").strip()
             if not content:
                 abort(400, description=f"Memory at index {i} missing 'content'")
