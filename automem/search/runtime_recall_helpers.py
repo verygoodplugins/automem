@@ -130,7 +130,8 @@ def _parse_metadata_for_search(value: Any) -> Dict[str, Any]:
     if isinstance(value, str) and value.strip():
         try:
             decoded = json.loads(value)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # Also skip legacy JSON over the interpreter's integer or nesting limits.
             return {}
         return decoded if isinstance(decoded, dict) else {}
     return {}
@@ -204,14 +205,14 @@ def _iter_metadata_search_values(metadata: Dict[str, Any]) -> Iterable[tuple[str
             yield field, item
 
 
-def _metadata_prefilter_terms(query_text: str) -> list[str]:
+def _metadata_value_terms(query_text: str) -> list[str]:
     terms = _ordered_search_tokens(query_text)
     value_terms = [
         term
         for term in terms
         if term not in METADATA_FIELD_TOKENS and term not in METADATA_QUERY_STOPWORDS
     ]
-    return value_terms[:METADATA_PREFILTER_MAX_TERMS]
+    return value_terms
 
 
 def _requested_metadata_fields(query_text: str) -> set[str]:
@@ -854,6 +855,7 @@ def _original_text_search(
                 # Defend against alternate serializers leaking the index source.
                 data.pop("original_search_text", None)
                 data.pop(metadata_index.FIELD, None)
+                data.pop("metadata_grams_v1", None)
                 memory_id = str(data.get("id") or "")
                 if not memory_id or (memory_id in seen_ids and memory_id not in upgrades):
                     continue
@@ -944,7 +946,10 @@ def _metadata_rows(
     if not normalized or normalized == "*" or limit <= 0:
         return []
 
-    keywords = _metadata_prefilter_terms(normalized)
+    # The scorer can use a value outside the first 12 substring checks. A row
+    # can pass one of those checks on ignored metadata and match a later value.
+    index_terms = _metadata_value_terms(normalized)
+    keywords = index_terms[:METADATA_PREFILTER_MAX_TERMS]
     if not keywords:
         return []
     try:
@@ -988,11 +993,11 @@ def _metadata_rows(
                 order_fields = ", m.importance, m.timestamp"
                 source = f"""
                     MATCH (gap:Memory)
-                    WHERE (gap.metadata_grams_v1 IS NULL OR NOT gap:MemoryMetadata) AND gap.metadata IS NOT NULL
+                    WHERE {metadata_index.incomplete('gap')} AND gap.metadata IS NOT NULL
                     WITH gap AS m, -1 AS score
                     RETURN {columns}, score{order_fields} LIMIT 1
                     UNION ALL
-                    CALL db.idx.fulltext.queryNodes('MemoryMetadata', $needle) YIELD node AS m
+                    CALL db.idx.fulltext.queryNodes('MemoryMetadataValuesV2', $needle) YIELD node AS m
                     WITH m WHERE m:Memory WITH m
                 """
             return f"""
@@ -1011,7 +1016,7 @@ def _metadata_rows(
             with timing.measure("metadata_scan"):
                 return getattr(graph.query(statement(False), params), "result_set", []) or []
 
-        return metadata_index.search(graph, scan, statement(True), params, keywords, prefetch)
+        return metadata_index.search(graph, scan, statement(True), params, index_terms, prefetch)
     except Exception as exc:
         timing.graph_failure("metadata", exc)
         logger.exception("Graph metadata keyword search failed")
@@ -1020,7 +1025,11 @@ def _metadata_rows(
 
 @timing.measure("metadata_refresh")
 def _refresh_metadata_rows(
-    graph: Any, candidates: List[Any], hits: Dict[int, tuple[float, Dict[str, Any]]]
+    graph: Any,
+    candidates: List[Any],
+    hits: Dict[int, tuple[float, Dict[str, Any]]],
+    *,
+    shadow: bool = False,
 ) -> Optional[List[Any]]:
     """Return fresh rows in scan order, or request a new scan if the set changed."""
     try:
@@ -1059,6 +1068,8 @@ def _refresh_metadata_rows(
                 rows.append(({**props, "metadata": decoded}, score))
         return rows
     except Exception as exc:
+        if shadow:
+            raise
         timing.graph_failure("metadata_refresh", exc)
         if _logger is not None:
             _logger.exception("Could not refresh metadata candidates, retrying serially")
@@ -1085,22 +1096,25 @@ def _metadata_keyword_search(
     if serialize_node is None or fetch_relations is None:
         raise RuntimeError("recall helpers are not configured")
 
-    rows = None
-    if prefetched_rows is not None:
-        if not prefetched_rows:
+    def refresh(raw_rows: list, *, shadow: bool = False) -> Optional[list]:
+        if not raw_rows:
             return []
         hits = {}
-        for node_id, _, _, raw, _ in prefetched_rows:
+        for node_id, _, _, raw, _ in raw_rows:
             decoded = _parse_metadata_for_search(raw)
             score, _ = _metadata_match_score(query_text, decoded)
             if score > 0:
                 hits[node_id] = (score, decoded)
-        rows = _refresh_metadata_rows(graph, prefetched_rows, hits)
+        return _refresh_metadata_rows(graph, raw_rows, hits, shadow=shadow)
+
+    rows = refresh(prefetched_rows) if prefetched_rows is not None else None
     prescored = rows is not None
+    sample = prefetched_rows
     if rows is None:
         rows = _metadata_rows(
             graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
         )
+        sample = rows
 
     upgrade_seen_ids = {
         str(memory_id).strip()
@@ -1108,6 +1122,59 @@ def _metadata_keyword_search(
         if str(memory_id).strip()
     }
 
+    def rank(source: list, seen: set[str]) -> list:
+        return _rank_metadata_rows(
+            source,
+            serialize_node,
+            query_text,
+            limit,
+            seen,
+            upgrade_seen_ids,
+            prescored,
+            start_time,
+            end_time,
+            tag_filters,
+            tag_mode,
+            tag_match,
+            exclude_tags,
+        )
+
+    if isinstance(sample, metadata_index.ShadowRows):
+        # Capture primary IDs before ranking adds the scan's matches. The worker
+        # must neither mutate request state nor load relations for discarded hits.
+        primary = seen_ids.copy()
+
+        def compare_rows(index_rows: list) -> list:
+            current = refresh(index_rows, shadow=True) if prescored else index_rows
+            if current is None:
+                raise RuntimeError("metadata changed during shadow refresh")
+            return rank(current, primary)
+
+        matches = rank(rows, seen_ids)
+        metadata_index.compare_ranked(sample, matches, compare_rows)
+    else:
+        matches = rank(rows, seen_ids)
+    for record in matches:
+        with timing.measure("metadata_relations"):
+            record["relations"] = fetch_relations(graph, record["id"])
+    return matches
+
+
+def _rank_metadata_rows(
+    rows: list,
+    serialize_node: Callable,
+    query_text: str,
+    limit: int,
+    seen_ids: set[str],
+    upgrade_seen_ids: set[str],
+    prescored: bool,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    tag_filters: Optional[List[str]],
+    tag_mode: str,
+    tag_match: str,
+    exclude_tags: Optional[List[str]],
+) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
     for row in rows:
         node = row[0]
@@ -1168,10 +1235,6 @@ def _metadata_keyword_search(
         if not already_seen:
             seen_ids.add(memory_id)
             metadata_only_count += 1
-        # Relations are fetched only for kept records — candidates can number in
-        # the hundreds while the trimmed result is at most `limit`.
-        with timing.measure("metadata_relations"):
-            record["relations"] = fetch_relations(graph, memory_id)
         matches.append(record)
         if metadata_only_count >= limit or len(matches) >= max_matches:
             break

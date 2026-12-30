@@ -121,11 +121,12 @@ def memory_properties(memory: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "processed": False,
     }
-    from automem.stores.metadata_index import projection
+    from automem.stores.metadata_index import LEGACY_MARKER, projection
 
-    grams = projection(properties["metadata"])
-    if grams is not None:
-        properties["metadata_grams_v1"] = grams
+    tokens = projection(properties["metadata"])
+    if tokens is not None:
+        properties["metadata_values_v2"] = tokens
+        properties["metadata_grams_v1"] = LEGACY_MARKER
     for name in ("importance", "confidence", "relevance_score"):
         value = properties[name]
         if (
@@ -146,7 +147,7 @@ def restore_memory_to_graph_only(memory: Dict[str, Any], client: FalkorDB) -> bo
     try:
         properties = memory_properties(memory)
         graph = client.select_graph(FALKORDB_GRAPH)
-        label = ", m:MemoryMetadata" if "metadata_grams_v1" in properties else ""
+        label = ", m:MemoryMetadataValuesV2" if "metadata_values_v2" in properties else ""
         result = graph.query(
             """
             MERGE (m:Memory {id: $id})

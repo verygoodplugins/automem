@@ -15,49 +15,75 @@ from automem.search import recall_timing as timing
 
 log = logging.getLogger(__name__)
 MODE = os.getenv("RECALL_METADATA_INDEX", "off").strip().lower()
-FIELD = "metadata_grams_v1"
+FIELD = "metadata_values_v2"
+# All v1 API writers replace this field with trigrams or null, even when off.
+# v1 readers always recheck zoverflow. The two-word marker cannot be generated
+# by v1, so a rolling rollback invalidates v2 without duplicating source JSON.
+LEGACY_MARKER = "zoverflow v2"
 _BATCH = 64
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="metadata-index")
 _slot = threading.BoundedSemaphore(1)
 _building = threading.Lock()
 
 
-# Any term the existing ASCII prefilter can match occurs in one of these runs.
-# Cap expansion of long original_content values. Always recheck overflow records.
-def _grams(text: str) -> str:
-    if len(text) > 32768:
+def _values(raw: str) -> str:
+    """Use exactly the scorer's field, list, entity and normalization rules."""
+    from automem.search.runtime_recall_helpers import (
+        _iter_metadata_search_values,
+        _parse_metadata_for_search,
+        _search_tokens,
+    )
+
+    if len(raw) > 32768:
         return "zoverflow"
     tokens = set()
-    for word in re.findall("[a-z0-9]{3,}", text.lower()):
-        for i in range(len(word) - 2):
-            tokens.add("z" + word[i : i + 3])
-            if len(tokens) > 2048:
-                return "zoverflow"
+    for _, value in _iter_metadata_search_values(_parse_metadata_for_search(raw)):
+        for term in _search_tokens(value):
+            if 3 <= len(term) <= 64:
+                # Wrap tokens so stopwords are indexed and sentinels cannot collide.
+                tokens.add("v" + term + "0")
+                if len(tokens) > 2048:
+                    return "zoverflow"
     return " ".join(sorted(tokens)) or "zempty"
 
 
 def projection(metadata: str) -> str | None:
     # Writes while disabled invalidate old projections for a later backfill.
-    return _grams(metadata) if MODE in ("shadow", "on") else None
+    return _values(metadata) if MODE in ("shadow", "on") else None
 
 
 def label_clause(alias: str) -> str:
     """Only internal, fixed Cypher variable names may be supplied."""
     if alias not in ("m", "node"):
         raise ValueError("Invalid metadata alias")
-    return f" SET {alias}:MemoryMetadata " if MODE in ("shadow", "on") else ""
+    if MODE not in ("shadow", "on"):
+        return f" SET {alias}.metadata_grams_v1 = null "
+    return f" SET {alias}:MemoryMetadataValuesV2, {alias}.metadata_grams_v1 = '{LEGACY_MARKER}' "
+
+
+def incomplete(alias: str) -> str:
+    if alias not in ("m", "gap"):
+        raise ValueError("Invalid metadata alias")
+    return (
+        f"({alias}.metadata_values_v2 IS NULL OR NOT {alias}:MemoryMetadataValuesV2 "
+        f"OR coalesce({alias}.metadata_grams_v1, '') <> '{LEGACY_MARKER}')"
+    )
 
 
 def needle(terms: list[str]) -> str | None:
-    if not terms or any(not re.fullmatch("[a-z0-9]{3,64}", term) for term in terms):
+    if (
+        not terms
+        or len(terms) > 64
+        or any(not re.fullmatch("[a-z0-9]{3,64}", term) for term in terms)
+    ):
         return None
-    return " | ".join([f"({_grams(term)})" for term in terms] + ["zoverflow"])
+    return " | ".join([f"v{term}0" for term in terms] + ["zoverflow"])
 
 
 def _status(graph: Any) -> str:
     rows = graph.query("""
         CALL db.indexes() YIELD label, properties, types, status
-        WHERE label = 'MemoryMetadata' RETURN properties, types, status
+        WHERE label = 'MemoryMetadataValuesV2' RETURN properties, types, status
     """).result_set
     for props, kinds, status in rows:
         fields = [p for p in props if "FULLTEXT" in kinds.get(p, [])]
@@ -67,16 +93,16 @@ def _status(graph: Any) -> str:
     return "ABSENT"
 
 
-_MISSING = """
+_MISSING = f"""
     MATCH (m:Memory)
-    WHERE m.metadata IS NOT NULL AND (m.metadata_grams_v1 IS NULL OR NOT m:MemoryMetadata)
+    WHERE m.metadata IS NOT NULL AND {incomplete('m')}
 """
-_UPDATE = """
+_UPDATE = f"""
     UNWIND $rows AS row
-    MATCH (m:Memory {id: row.id})
-    WHERE m.metadata = row.source AND (m.metadata_grams_v1 IS NULL OR NOT m:MemoryMetadata)
-    SET m.metadata_grams_v1 = row.grams
-    SET m:MemoryMetadata
+    MATCH (m:Memory {{id: row.id}})
+    WHERE m.metadata = row.source AND {incomplete('m')}
+    SET m.metadata_values_v2 = row.tokens, m.metadata_grams_v1 = '{LEGACY_MARKER}'
+    SET m:MemoryMetadataValuesV2
     RETURN count(m)
 """
 
@@ -85,10 +111,12 @@ def backfill(graph: Any) -> int:
     """The versioned field is the checkpoint. Never overwrite a concurrent edit."""
     status = _status(graph)
     if status == "CONFLICT":
-        raise RuntimeError("MemoryMetadata full-text index already in use")
+        raise RuntimeError("MemoryMetadataValuesV2 full-text index already in use")
     if status == "ABSENT":
         try:
-            graph.query("CREATE FULLTEXT INDEX FOR (m:MemoryMetadata) ON (m.metadata_grams_v1)")
+            graph.query(
+                "CREATE FULLTEXT INDEX FOR (m:MemoryMetadataValuesV2) ON (m.metadata_values_v2)"
+            )
         except Exception:
             if _status(graph) in ("ABSENT", "CONFLICT"):
                 raise
@@ -132,7 +160,7 @@ def backfill(graph: Any) -> int:
             ).result_set
             if not rows:
                 continue
-            batch = [{"id": key, "source": raw, "grams": _grams(raw)} for key, raw in rows]
+            batch = [{"id": key, "source": raw, "tokens": _values(raw)} for key, raw in rows]
             total += graph.query(_UPDATE, {"rows": batch}).result_set[0][0]
             time.sleep(0.05)
     if graph.query(_MISSING + " RETURN 1 LIMIT 1").result_set:
@@ -175,8 +203,14 @@ def _lookup(graph: Any, query: str, params: dict, expression: str) -> tuple[str,
     return "index", [row[:-2] for row in rows[: params["limit"]]]
 
 
-def _signature(rows: list, prefetch: bool) -> list:
-    return [(row[1] if prefetch else row[0].properties["id"], row[-1]) for row in rows]
+class ShadowRows(list):
+    """Carry a sampled lookup from prefetch until the primary IDs are known."""
+
+    def __init__(self, rows, lookup, elapsed, prefetch):
+        super().__init__(rows)
+        self.lookup = lookup
+        self.elapsed = elapsed
+        self.prefetch = prefetch
 
 
 def search(
@@ -204,29 +238,39 @@ def search(
     before = time.perf_counter()
     actual = scan()
     elapsed = (time.perf_counter() - before) * 1000
-    # The answer always comes from the scan. Drop samples under load rather than
-    # queueing old queries and measuring drift from intervening writes.
+    return ShadowRows(actual, lambda: _lookup(graph, query, params, expression), elapsed, prefetch)
+
+
+def compare_ranked(actual: ShadowRows, matches: list, rank: Callable[[list], list]) -> None:
+    # Freeze results before fusion mutates them. No IDs or query text enter the logs.
+    def signature(records: list) -> list:
+        return [(record["id"], record["match_score"]) for record in records]
+
     if not _slot.acquire(blocking=False):
-        return actual
+        return
+    baseline = signature(matches)
 
     def compare() -> None:
         try:
             then = time.perf_counter()
-            path, rows = _lookup(graph, query, params, expression)
+            path, rows = actual.lookup()
             took = (time.perf_counter() - then) * 1000
+            counts = ""
             if rows is not None:
-                path = (
-                    "equal"
-                    if _signature(actual, prefetch) == _signature(rows, prefetch)
-                    else "different"
-                )
+                other = signature(rank(rows))
+                path = "equal" if baseline == other else "different"
+                old = {key for key, _ in baseline}
+                new = {key for key, _ in other}
+                counts = f" added={len(new-old)} lost={len(old-new)}"
             log.info(
-                "metadata_index mode=shadow path=%s prefetch=%d scan_ms=%.2f index_ms=%.2f count=%d",
+                "metadata_index mode=shadow version=2 stage=ranked path=%s prefetch=%d "
+                "scan_ms=%.2f index_ms=%.2f count=%d%s",
                 path,
-                prefetch,
-                elapsed,
+                actual.prefetch,
+                actual.elapsed,
                 took,
-                len(actual),
+                len(baseline),
+                counts,
             )
         except Exception as exc:
             log.warning("metadata_index shadow_error=%s", type(exc).__name__)
@@ -238,4 +282,3 @@ def search(
     except Exception as exc:
         _slot.release()
         log.warning("metadata_index submit_error=%s", type(exc).__name__)
-    return actual

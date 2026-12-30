@@ -227,12 +227,14 @@ def _memory_restore_props(props: dict[str, Any], restore_time: str) -> dict[str,
     restored = props.copy()
     # Do not trust derived search data in an imported backup.
     restored.pop("metadata_grams_v1", None)
+    restored.pop("metadata_values_v2", None)
     if isinstance(restored.get("metadata"), str):
-        from automem.stores.metadata_index import projection
+        from automem.stores.metadata_index import LEGACY_MARKER, projection
 
-        grams = projection(restored["metadata"])
-        if grams is not None:
-            restored["metadata_grams_v1"] = grams
+        tokens = projection(restored["metadata"])
+        if tokens is not None:
+            restored["metadata_values_v2"] = tokens
+            restored["metadata_grams_v1"] = LEGACY_MARKER
     restored["last_accessed"] = restore_time
     if "relevance_score" not in restored or restored.get("relevance_score") is None:
         importance = restored.get("importance", 0.5) or 0.5
@@ -266,8 +268,13 @@ def _restore_node_batches(
         props = node.get("properties", {}).copy()
         if "Memory" in labels:
             props = _memory_restore_props(props, restore_time)
-            if "metadata_grams_v1" in props and "MemoryMetadata" not in labels:
-                labels += ("MemoryMetadata",)
+            labels = tuple(
+                label
+                for label in labels
+                if label not in ("MemoryMetadata", "MemoryMetadataValuesV2")
+            )
+            if "metadata_values_v2" in props:
+                labels += ("MemoryMetadataValuesV2",)
 
         node_backup_id_to_props[node["id"]] = (":".join(labels), props)
         node_uuid = props.get("id")

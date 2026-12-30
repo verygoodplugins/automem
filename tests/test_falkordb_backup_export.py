@@ -155,3 +155,20 @@ def test_export_avoids_deep_skip_and_always_sets_a_timeout() -> None:
         if (match := re.search(r"\bSKIP\s+(\d+)", query))
     ]
     assert all(offset == 0 for offset in offsets), f"deep SKIP still in use: {offsets}"
+
+
+def test_metadata_projections_are_private_and_rebuilt_on_restore(monkeypatch):
+    from automem.stores import metadata_index as ix
+    from scripts.restore_from_backup import _memory_restore_props
+
+    graph = build_graph(1)
+    props = graph.memories["mem-00000"]
+    props.update(
+        metadata='{"project":"cobalt"}', metadata_grams_v1="old", metadata_values_v2="untrusted"
+    )
+    exported = export(graph)["nodes"][0]["properties"]
+    assert ix.FIELD not in exported and "metadata_grams_v1" not in exported
+    monkeypatch.setattr(ix, "MODE", "shadow")
+    restored = _memory_restore_props(props, "2026-01-01")
+    assert restored[ix.FIELD] == "vcobalt0"
+    assert restored["metadata_grams_v1"] == ix.LEGACY_MARKER

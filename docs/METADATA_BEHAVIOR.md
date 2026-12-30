@@ -114,45 +114,64 @@ For the Compose development stack, put the setting in `.env.bench` and
 recreate the API container with `docker compose up -d --force-recreate flask-api`.
 Compose reads these overrides from the service's `env_file`.
 
-The index narrows candidates by overlapping three-character sequences in the
-serialized metadata. All sequences of any one search term must be present.
-AutoMem still verifies the original substrings on those candidates and applies
-the same ordering, limits, filters and field evidence rules. This preserves
-the existing candidate cutoff, including the relevance limitations in
-[#364](https://github.com/verygoodplugins/automem/issues/364). Records exceeding
-32,768 characters or 2,048 distinct sequences are always rechecked.
+The index stores normalized whole words from the same metadata values that
+the scorer accepts. It skips keys, arbitrary fields, original content,
+enrichment, semantic neighbors and people extracted from content. Other entity
+values still require an explicit entity query to score. For example, searching
+for “semantic” can find a project named “semantic” without pulling every record
+that has a `semantic_neighbors` key into the candidate pool.
+
+The graph still checks substrings against the original JSON and applies the
+same filters, ordering and limit. The index can free up slots in the bounded
+pool for matches previously crowded out by ignored fields. It looks up all
+eligible query terms, including terms beyond the 12 used for substring
+checks. The scorer can use those later terms. Records over 32,768 characters
+or 2,048 distinct indexed words are always rechecked.
 
 ### Rollout
 
-1. Deploy compatible writers before enabling indexed reads. In `shadow` and
+1. For a rolling upgrade, first set `RECALL_METADATA_INDEX=off`. Deploy v2
+   to all readers and writers and drain older processes before starting
+   `shadow`. A v1 reader does not hide the v2 property. In `shadow` and
    `on`, the API starts a background backfill in batches of 64. Each batch
    checks the source metadata again before committing. A restart picks up
    missing fields. The backfill uses a range index on
    `Memory.id` and creates it if needed. The full-text index uses the
-   dedicated `MemoryMetadata` label to isolate it from other searches.
+   dedicated `MemoryMetadataValuesV2` label. The backfill replaces derived
+   `metadata_grams_v1` data with `metadata_values_v2` and leaves the original
+   JSON intact. The old index definition remains available for rollback.
+   A compatibility marker in the old field makes v1 readers recheck these
+   records. If a v1 API writer replaces or clears that marker, v2 scans until
+   the next backfill. Finish upgrading all writers before switching to `on`.
 2. Watch for `metadata_index backfilled` or `backfill_error`. Compare graph
    memory, write latency and recall latency before and after the build.
    The derived property adds memory and write overhead. Size depends on
    metadata variety and length.
 3. In `shadow`, each worker samples 10% of metadata searches and admits one
    comparison at a time. Busy workers drop samples. Logs identify the path,
-   read mode, scan and index milliseconds and candidate count. They omit
-   queries, IDs and metadata. Compare `path=equal` and `path=different` for
-   ordered IDs and integer match counts. A write between reads can cause a
+   read mode, scan and index lookup times in milliseconds, and match counts.
+   `stage=ranked` compares ordered metadata IDs and scores after filtering,
+   vector upgrades and limits, before fusion with other recall sources.
+   `path=different` with `lost=0` means the index retained every scan hit.
+   `added` counts new IDs. Both counts can be zero if order or scores change.
+   Logs omit queries, IDs and metadata. A write between reads can cause a
    difference. Reproduce unexplained differences on an unchanged graph.
 4. Only consider `on` after measuring representative traffic, including broad
    searches, and resolving any unexplained mismatches. The lookup checks index
    status and missing fields on every attempt. A build in progress, an
-   unavailable or incomplete index, an error, a term outside 3–64 ASCII
-   alphanumeric characters or a tie in the ordered pool uses the scan.
+   unavailable or incomplete index, an error, more than 64 value terms,
+   a term outside 3–64 ASCII alphanumeric characters or a tie in the ordered
+   pool uses the scan.
    Eligibility checks add latency. Selective searches benefit most.
-5. Roll back by setting `off` and restarting. The existing graph index and
+5. Roll back indexed reads by setting `off` and restarting the current binary. The existing graph index and
    stored projections remain in place. Writes while disabled clear the affected
    projection. Restart in `shadow` to fill gaps after a restore or a failed build.
 
 API saves, patches, batch writes and enrichment update the internal
-`metadata_grams_v1` property with the metadata. Backups and public memory
-objects omit it. Run restore, recovery and repair tools with the same setting.
-Direct database writers and older binaries must clear the property in the same
-transaction as a metadata edit. The missing-field check cannot detect an
+`metadata_values_v2` property with the metadata. Backups and public memory
+objects omit both versions. Run restore, recovery and repair tools with the same setting.
+Direct database writers and older binaries must clear both properties in
+the same transaction as a metadata edit. Before rolling back to a v1 binary,
+stop v2 writers and remove the v2 property and marker from all memories
+before serving traffic on v1. Rebuild in shadow after upgrading again. The missing-field check cannot detect an
 out-of-band change that leaves an old nonempty projection intact.

@@ -283,7 +283,7 @@ def store_memory(
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed,
                 m.metadata = $metadata,
-                m.metadata_grams_v1 = $metadata_grams_v1,
+                m.metadata_values_v2 = $metadata_values_v2,
                 m.processed = false
             """
             + label_clause("m")
@@ -304,7 +304,7 @@ def store_memory(
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
                 "metadata": metadata_json,
-                "metadata_grams_v1": projection(metadata_json),
+                "metadata_values_v2": projection(metadata_json),
             },
         )
     except Exception:  # pragma: no cover - log full stack trace in production
@@ -526,7 +526,7 @@ def update_memory(
             m.t_valid = $t_valid,
             m.t_invalid = $t_invalid,
             m.metadata = $metadata,
-            m.metadata_grams_v1 = $metadata_grams_v1,
+            m.metadata_values_v2 = $metadata_values_v2,
             m.updated_at = $updated_at,
             m.last_accessed = $last_accessed
         """
@@ -550,7 +550,7 @@ def update_memory(
             "t_valid": t_valid,
             "t_invalid": t_invalid,
             "metadata": metadata_json,
-            "metadata_grams_v1": projection(metadata_json),
+            "metadata_values_v2": projection(metadata_json),
             "updated_at": updated_at,
             "last_accessed": last_accessed,
         },

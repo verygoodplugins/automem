@@ -780,7 +780,7 @@ def apply_repair_plan(
             from automem.stores.metadata_index import label_clause, projection
 
             for row in rows:
-                row["metadata_grams_v1"] = projection(row["metadata"])
+                row["metadata_values_v2"] = projection(row["metadata"])
             try:
                 with _graph_update_deadline(graph_timeout_seconds, rows=len(rows)):
                     graph.query(
@@ -790,7 +790,7 @@ def apply_repair_plan(
                         SET m.tags = row.tags,
                             m.tag_prefixes = row.tag_prefixes,
                             m.metadata = row.metadata,
-                            m.metadata_grams_v1 = row.metadata_grams_v1
+                            m.metadata_values_v2 = row.metadata_values_v2
                         """ + label_clause("m"),
                         {"rows": rows},
                     )
