@@ -13,6 +13,7 @@ import automem.api.recall as recall_api
 from automem.api.recall import handle_recall
 from automem.search.runtime_recall_helpers import (
     _metadata_keyword_search,
+    _metadata_match_score,
     _metadata_rows,
     configure_recall_helpers,
 )
@@ -607,3 +608,193 @@ def test_metadata_scan_preserves_tied_cutoff_on_falkordb(monkeypatch) -> None:
             assert candidates(rows) == candidates(expected)
     finally:
         graph.delete()
+
+
+def test_metadata_recall_rewards_cross_field_coverage_over_single_field_importance() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["combined-target"] = {
+        "id": "combined-target",
+        "content": "Unrelated body text.",
+        "tags": ["automem"],
+        "metadata": {"project": "falcon", "tool": "harbor"},
+        "importance": 0.28,
+        "timestamp": ts,
+    }
+    for i in range(30):
+        graph.memories[f"proj-{i}"] = {
+            "id": f"proj-{i}",
+            "content": f"Unrelated project note {i}.",
+            "tags": ["automem"],
+            "metadata": {"project": "falcon"},
+            "importance": 0.85,
+            "timestamp": ts,
+        }
+    for i in range(25):
+        graph.memories[f"src-{i}"] = {
+            "id": f"src-{i}",
+            "content": f"Unrelated source note {i}.",
+            "tags": ["automem"],
+            "metadata": {"source": "harbor"},
+            "importance": 0.85,
+            "timestamp": ts,
+        }
+
+    results = _metadata_keyword_search(
+        graph,
+        "falcon harbor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert len(results) == 5
+    assert results[0]["id"] == "combined-target"
+
+
+def test_metadata_recall_cross_field_does_not_promote_unrequested_or_skipped_fields() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["requested-only"] = {
+        "id": "requested-only",
+        "content": "Body A.",
+        "tags": ["automem"],
+        "metadata": {"project": "falcon"},
+        "importance": 0.8,
+        "timestamp": ts,
+    }
+    graph.memories["with-unrequested-and-skipped"] = {
+        "id": "with-unrequested-and-skipped",
+        "content": "Body B.",
+        "tags": ["automem"],
+        "metadata": {
+            "project": "falcon",
+            "tool": "harbor",
+            "original_content": "harbor",
+            "entities": {"organizations": ["harbor"]},
+        },
+        "importance": 0.2,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "project falcon harbor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert [result["id"] for result in results] == [
+        "requested-only",
+        "with-unrequested-and-skipped",
+    ]
+
+
+def test_metadata_recall_accepts_complete_token_in_multiword_value_and_rejects_fragments() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["multiword-target"] = {
+        "id": "multiword-target",
+        "content": "Unrelated body A.",
+        "tags": ["automem"],
+        "metadata": {"project": "sailor beacon"},
+        "importance": 0.5,
+        "timestamp": ts,
+    }
+    graph.memories["fragment-distractor"] = {
+        "id": "fragment-distractor",
+        "content": "Unrelated body B.",
+        "tags": ["automem"],
+        "metadata": {"project": "sai ail ilo lor"},
+        "importance": 0.95,
+        "timestamp": ts,
+    }
+    graph.memories["entity-distractor"] = {
+        "id": "entity-distractor",
+        "content": "Unrelated body C.",
+        "tags": ["automem"],
+        "metadata": {"entities": {"organizations": ["sailor beacon"]}},
+        "importance": 0.95,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "sailor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert [result["id"] for result in results] == ["multiword-target"]
+
+
+def test_metadata_recall_still_rejects_short_unqualified_tokens_in_multiword_values() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["short-token"] = {
+        "id": "short-token",
+        "content": "Unrelated body.",
+        "tags": ["automem"],
+        "metadata": {"project": "blog engine"},
+        "importance": 0.9,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "blog",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert results == []
+
+
+def test_repeated_field_evidence_does_not_inflate_coverage() -> None:
+    query = "falcon harbor"
+    single, _ = _metadata_match_score(query, {"project": "falcon"})
+    duplicate, _ = _metadata_match_score(query, {"project": "falcon", "tool": "falcon"})
+    combined, _ = _metadata_match_score(query, {"project": "falcon", "tool": "harbor"})
+    assert 0 < single == duplicate < combined <= 1
+
+
+def test_single_token_evidence_is_bounded_to_short_values() -> None:
+    assert _metadata_match_score("sailor", {"project": "sailor green blue red"})[0] > 0
+    assert _metadata_match_score("sailor", {"project": "sailor green blue red amber"})[0] == 0
+
+
+def test_array_values_count_together_for_field_coverage() -> None:
+    query = "falcon harbor"
+    metadata = {"applies_to": ["falcon", "harbor"]}
+    single, _ = _metadata_match_score(query, metadata)
+    repeated, _ = _metadata_match_score(query, {**metadata, "tool": "falcon"})
+    assert 0 < single == repeated
+
+
+def test_explicit_fields_leave_room_for_complementary_evidence() -> None:
+    query = "project falcon tool harbor"
+    partial, _ = _metadata_match_score(query, {"project": "falcon"})
+    combined, _ = _metadata_match_score(query, {"project": "falcon", "tool": "harbor"})
+    assert 0 < partial < combined <= 1
+
+
+def test_more_matching_values_cannot_remove_a_coverage_bonus() -> None:
+    query = "project falcon tool harbor"
+    initial = {"project": "falcon-red", "tool": "harbor-blue"}
+    extra = {**initial, "project": ["falcon-red", "harbor-blue"]}
+    score, _ = _metadata_match_score(query, initial)
+    assert _metadata_match_score(query, extra)[0] == score > 0
+
+
+@pytest.mark.parametrize("query", ["falcon harbor", "source agent falcon harbor"])
+def test_source_agent_aliases_are_one_logical_field(query) -> None:
+    grouped = {"source_agents": ["falcon", "harbor"]}
+    split = {"source_agent": "falcon", "source_agents": ["harbor"]}
+    assert _metadata_match_score(query, grouped)[0] == _metadata_match_score(query, split)[0]

@@ -281,7 +281,9 @@ def _metadata_value_has_strong_evidence(
         return False
     if field_requested and requested_fields:
         return True
-    return exact_hit and len(query_value_tokens) <= 3
+    if exact_hit and len(query_value_tokens) <= 3:
+        return True
+    return len(query_value_tokens) == 1 and len(value_tokens) <= 4
 
 
 def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[float, list[str]]:
@@ -301,6 +303,12 @@ def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[fl
     requested_fields = _requested_metadata_fields(query_text)
     normalized_query = _ascii_search_text(query_text)
     matched_values: list[str] = []
+    covered_tokens: set[str] = set()
+    evidence: list[tuple[float, int]] = []
+    # The two spellings are aliases for one logical field.
+    multiple_fields = (
+        len({"source_agent" if key == "source_agents" else key for key in requested_fields}) > 1
+    )
     best_score = 0.0
 
     for field, value in _iter_metadata_search_values(metadata):
@@ -350,9 +358,23 @@ def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[fl
         )
         if requested_fields and not field_requested:
             score *= 0.6
-        if score > best_score:
-            best_score = score
+        if len(query_value_tokens) > 1 and field_requested:
+            covered_tokens.update(value_hits)
+            evidence.append((score, len(value_hits)))
+        else:
+            best_score = max(best_score, score)
         matched_values.append(f"{field}: {value}")
+
+    # Score each accepted value against the distinct terms supplied by the
+    # others. Duplicating a term or moving it between fields cannot change
+    # the bonus, and new evidence cannot reduce a previous value's score.
+    for score, hits in evidence:
+        if multiple_fields:
+            # Leave headroom when explicit field bonuses saturate a partial hit.
+            missing = len(query_value_tokens) - hits
+            score = min(score, 1.0 - 0.15 * missing / len(query_value_tokens))
+        extra = (len(covered_tokens) - hits) / len(query_value_tokens)
+        best_score = max(best_score, min(1.0, score + 0.15 * extra))
 
     return best_score, matched_values
 
