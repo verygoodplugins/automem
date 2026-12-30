@@ -16,6 +16,10 @@ from automem.search import recall_timing as timing
 log = logging.getLogger(__name__)
 MODE = os.getenv("RECALL_METADATA_INDEX", "off").strip().lower()
 FIELD = "metadata_values_v2"
+# All v1 API writers replace this field with trigrams or null, even when off.
+# v1 readers always recheck zoverflow. The two-word marker cannot be generated
+# by v1, so a rolling rollback invalidates v2 without duplicating source JSON.
+LEGACY_MARKER = "zoverflow v2"
 _BATCH = 64
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="metadata-index")
 _slot = threading.BoundedSemaphore(1)
@@ -52,7 +56,18 @@ def label_clause(alias: str) -> str:
     """Only internal, fixed Cypher variable names may be supplied."""
     if alias not in ("m", "node"):
         raise ValueError("Invalid metadata alias")
-    return f" SET {alias}:MemoryMetadataValuesV2 " if MODE in ("shadow", "on") else ""
+    if MODE not in ("shadow", "on"):
+        return f" SET {alias}.metadata_grams_v1 = null "
+    return f" SET {alias}:MemoryMetadataValuesV2, {alias}.metadata_grams_v1 = '{LEGACY_MARKER}' "
+
+
+def incomplete(alias: str) -> str:
+    if alias not in ("m", "gap"):
+        raise ValueError("Invalid metadata alias")
+    return (
+        f"({alias}.metadata_values_v2 IS NULL OR NOT {alias}:MemoryMetadataValuesV2 "
+        f"OR coalesce({alias}.metadata_grams_v1, '') <> '{LEGACY_MARKER}')"
+    )
 
 
 def needle(terms: list[str]) -> str | None:
@@ -80,15 +95,15 @@ def _status(graph: Any) -> str:
     return "ABSENT"
 
 
-_MISSING = """
+_MISSING = f"""
     MATCH (m:Memory)
-    WHERE m.metadata IS NOT NULL AND (m.metadata_values_v2 IS NULL OR NOT m:MemoryMetadataValuesV2 OR m.metadata_grams_v1 IS NOT NULL)
+    WHERE m.metadata IS NOT NULL AND {incomplete('m')}
 """
-_UPDATE = """
+_UPDATE = f"""
     UNWIND $rows AS row
-    MATCH (m:Memory {id: row.id})
-    WHERE m.metadata = row.source AND (m.metadata_values_v2 IS NULL OR NOT m:MemoryMetadataValuesV2 OR m.metadata_grams_v1 IS NOT NULL)
-    SET m.metadata_values_v2 = row.tokens, m.metadata_grams_v1 = null
+    MATCH (m:Memory {{id: row.id}})
+    WHERE m.metadata = row.source AND {incomplete('m')}
+    SET m.metadata_values_v2 = row.tokens, m.metadata_grams_v1 = '{LEGACY_MARKER}'
     SET m:MemoryMetadataValuesV2
     RETURN count(m)
 """

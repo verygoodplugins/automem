@@ -818,7 +818,6 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
-                    m.metadata_grams_v1 = null,
                     m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
                 SET m.content = $content,
@@ -834,7 +833,6 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
-                    m.metadata_grams_v1 = null,
                     m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
                 SET m:MemoryOriginalText
@@ -1143,7 +1141,6 @@ def create_memory_blueprint_full(
                 m.t_valid = $t_valid,
                 m.t_invalid = $t_invalid,
                 m.metadata = $metadata,
-                m.metadata_grams_v1 = null,
                 m.metadata_values_v2 = $metadata_values_v2,
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed
@@ -1669,7 +1666,6 @@ def create_memory_blueprint_full(
                     node.updated_at = m.updated_at,
                     node.last_accessed = m.last_accessed,
                     node.metadata = m.metadata,
-                    node.metadata_grams_v1 = null,
                     node.metadata_values_v2 = m.metadata_values_v2,
                     node.processed = false
                 SET node:MemoryOriginalText

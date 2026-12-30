@@ -138,8 +138,9 @@ or 2,048 distinct indexed words are always rechecked.
    dedicated `MemoryMetadataValuesV2` label. The backfill replaces derived
    `metadata_grams_v1` data with `metadata_values_v2` and leaves the original
    JSON intact. The old index definition remains available for rollback.
-   A legacy writer repopulating the old field forces a scan until backfill
-   runs again. Finish upgrading all writers before switching to `on`.
+   A compatibility marker in the old field makes v1 readers recheck these
+   records. If a v1 API writer replaces or clears that marker, v2 scans until
+   the next backfill. Finish upgrading all writers before switching to `on`.
 2. Watch for `metadata_index backfilled` or `backfill_error`. Compare graph
    memory, write latency and recall latency before and after the build.
    The derived property adds memory and write overhead. Size depends on

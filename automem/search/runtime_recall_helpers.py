@@ -992,8 +992,7 @@ def _metadata_rows(
                 order_fields = ", m.importance, m.timestamp"
                 source = f"""
                     MATCH (gap:Memory)
-                    WHERE (gap.metadata_values_v2 IS NULL OR NOT gap:MemoryMetadataValuesV2
-                           OR gap.metadata_grams_v1 IS NOT NULL) AND gap.metadata IS NOT NULL
+                    WHERE {metadata_index.incomplete('gap')} AND gap.metadata IS NOT NULL
                     WITH gap AS m, -1 AS score
                     RETURN {columns}, score{order_fields} LIMIT 1
                     UNION ALL

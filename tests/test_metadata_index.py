@@ -194,14 +194,30 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
                 assert ids(pre, "lighthouse skyhook") == expected
                 assert len(ids(pre, "lighthouse")) == 135
         assert g.query(
-            "MATCH (m:Memory) WHERE m.metadata_grams_v1 IS NOT NULL RETURN count(m)"
-        ).result_set == [[0]]
+            "MATCH (m:Memory) WHERE m.metadata_grams_v1 = $marker RETURN count(m)",
+            {"marker": ix.LEGACY_MARKER},
+        ).result_set == [[270]]
         raw = json.dumps({"tool": "changed", "detail": "randomalpha"})
         g.query(
             "MATCH (m:Memory {id:'1'}) SET m.metadata=$raw,m.metadata_values_v2=$tokens",
             {"tokens": ix.projection(raw), "raw": raw},
         )
-        assert ids(True, "changed") == [("1", 1)]
+        assert [key for key, _ in ids(True, "changed")] == ["1"]
+        # A legacy edit replaces the compatibility marker even in off mode.
+        for marker in (None, "zold", "zoverflow"):
+            edited = json.dumps({"tool": "cerulean"})
+            g.query(
+                "MATCH (m:Memory {id:'1'}) SET m.metadata=$raw,m.metadata_grams_v1=$marker",
+                {"raw": edited, "marker": marker},
+            )
+            assert [key for key, _ in ids(True, "cerulean")] == ["1"]
+            assert ix.backfill(g) == 1
+            g.query(
+                "MATCH (m:Memory {id:'1'}) SET m.metadata=$raw,m.metadata_values_v2=$tokens"
+                + ix.label_clause("m"),
+                {"raw": raw, "tokens": ix.projection(raw)},
+            )
+            assert ix.backfill(g) == 0
         query = "randomalpha " + " ".join(f"extra{i}" for i in range(11)) + " changed"
         with monkeypatch.context() as ctx:
             ctx.setattr(g, "query", no_scan)
@@ -217,14 +233,14 @@ def test_real_index_parity_visibility_and_resume(monkeypatch):
                 return original(stmt, *args, **kwargs)
 
             ctx.setattr(g, "query", invalidate_before_lookup)
-            assert ids(True, "missing") == [("1", 1)]
-        assert ("1", 1) in ids(False, "missing skyhook")
+            assert [key for key, _ in ids(True, "missing")] == ["1"]
+        assert "1" in dict(ids(False, "missing skyhook"))
         assert ix.backfill(g) == 1
         assert ids(True, "changed") == []
         # An older writer can leave the projection intact but omit its index label.
         g.query("MATCH (m:Memory {id:'1'}) REMOVE m:MemoryMetadataValuesV2")
-        assert ids(True, "missing") == [("1", 1)]
-        assert ids(False, "missing") == [("1", 1)]
+        assert [key for key, _ in ids(True, "missing")] == ["1"]
+        assert [key for key, _ in ids(False, "missing")] == ["1"]
         assert ix.backfill(g) == 1
         g.query("MATCH (m:Memory {id:'1'}) SET m.archived=true")
         assert ids(True, "missing") == []

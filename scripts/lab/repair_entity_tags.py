@@ -790,7 +790,6 @@ def apply_repair_plan(
                         SET m.tags = row.tags,
                             m.tag_prefixes = row.tag_prefixes,
                             m.metadata = row.metadata,
-                            m.metadata_grams_v1 = null,
                             m.metadata_values_v2 = row.metadata_values_v2
                         """
                         + label_clause("m"),

@@ -121,11 +121,12 @@ def memory_properties(memory: Dict[str, Any]) -> Dict[str, Any]:
         ),
         "processed": False,
     }
-    from automem.stores.metadata_index import projection
+    from automem.stores.metadata_index import LEGACY_MARKER, projection
 
     tokens = projection(properties["metadata"])
     if tokens is not None:
         properties["metadata_values_v2"] = tokens
+        properties["metadata_grams_v1"] = LEGACY_MARKER
     for name in ("importance", "confidence", "relevance_score"):
         value = properties[name]
         if (

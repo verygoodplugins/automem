@@ -171,4 +171,4 @@ def test_metadata_projections_are_private_and_rebuilt_on_restore(monkeypatch):
     monkeypatch.setattr(ix, "MODE", "shadow")
     restored = _memory_restore_props(props, "2026-01-01")
     assert restored[ix.FIELD] == "vcobalt0"
-    assert "metadata_grams_v1" not in restored
+    assert restored["metadata_grams_v1"] == ix.LEGACY_MARKER

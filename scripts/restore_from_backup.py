@@ -229,11 +229,12 @@ def _memory_restore_props(props: dict[str, Any], restore_time: str) -> dict[str,
     restored.pop("metadata_grams_v1", None)
     restored.pop("metadata_values_v2", None)
     if isinstance(restored.get("metadata"), str):
-        from automem.stores.metadata_index import projection
+        from automem.stores.metadata_index import LEGACY_MARKER, projection
 
         tokens = projection(restored["metadata"])
         if tokens is not None:
             restored["metadata_values_v2"] = tokens
+            restored["metadata_grams_v1"] = LEGACY_MARKER
     restored["last_accessed"] = restore_time
     if "relevance_score" not in restored or restored.get("relevance_score") is None:
         importance = restored.get("importance", 0.5) or 0.5

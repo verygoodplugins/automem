@@ -5664,7 +5664,7 @@ def test_metadata_index_tracks_store_patch_and_batch(client, mock_state, auth_he
     writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_values_v2 =" in q]
     assert len(writes) == 3
     for stmt, params in writes:
-        assert "metadata_grams_v1 = null" in stmt
+        assert ix.LEGACY_MARKER in stmt
         row = params["memories"][0] if "memories" in params else params
         assert row[ix.FIELD] == ix.projection(row["metadata"])
         assert row[ix.FIELD]

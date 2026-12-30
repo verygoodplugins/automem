@@ -128,7 +128,6 @@ def _persist_enrichment(
             + write_clauses
             + """
             SET m.metadata = $metadata,
-                m.metadata_grams_v1 = null,
                 m.metadata_values_v2 = $metadata_values_v2,
                 m.tags = $tags,
                 m.tag_prefixes = $tag_prefixes,

@@ -283,7 +283,6 @@ def store_memory(
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed,
                 m.metadata = $metadata,
-                m.metadata_grams_v1 = null,
                 m.metadata_values_v2 = $metadata_values_v2,
                 m.processed = false
             """
@@ -527,7 +526,6 @@ def update_memory(
             m.t_valid = $t_valid,
             m.t_invalid = $t_invalid,
             m.metadata = $metadata,
-            m.metadata_grams_v1 = null,
             m.metadata_values_v2 = $metadata_values_v2,
             m.updated_at = $updated_at,
             m.last_accessed = $last_accessed
