@@ -64,8 +64,10 @@ def fetch_relations_batch(
         """
         MATCH (m:Memory)
         WHERE m.id IN $ids
+        WITH m.id AS source_id, collect(m) AS sources
         CALL {
-            WITH m
+            WITH sources
+            UNWIND sources AS m
             MATCH (m)-[r]->(related:Memory)
             RETURN type(r) AS relation_type,
                    coalesce(r.strength, r.score, r.confidence, r.similarity,
@@ -74,7 +76,7 @@ def fetch_relations_batch(
             ORDER BY coalesce(r.updated_at, related.timestamp) DESC
             LIMIT $limit
         }
-        RETURN collect([m.id, relation_type, strength, relation_kind, related]) AS edges
+        RETURN collect([source_id, relation_type, strength, relation_kind, related]) AS edges
         """,
         {"ids": ids, "limit": limit},
     )

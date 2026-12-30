@@ -1571,7 +1571,9 @@ def test_recall_current_only_batch_loads_relation_replacements(client, mock_stat
     replacement_queries = [
         query
         for query, params in mock_state.memory_graph.queries
-        if "RETURN collect([source_id" in query and set(params.get("ids") or []) == set(old_ids)
+        if "INVALIDATED_BY|EVOLVED_INTO" in query
+        and "RETURN collect([source_id" in query
+        and set(params.get("ids") or []) == set(old_ids)
     ]
     assert len(replacement_queries) == 1
 

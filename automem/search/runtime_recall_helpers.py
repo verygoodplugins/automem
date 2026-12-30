@@ -493,15 +493,13 @@ def _result_passes_filters(
 
 
 def _format_graph_result(
-    graph: Any,
     node: Any,
     score: Optional[float],
     match_type: str,
     seen_ids: set[str],
 ) -> Optional[Dict[str, Any]]:
     serialize_node = _serialize_node
-    fetch_relations = _fetch_relations
-    if serialize_node is None or fetch_relations is None:
+    if serialize_node is None or _fetch_relations is None:
         raise RuntimeError("recall helpers are not configured")
 
     data = serialize_node(node)
@@ -510,8 +508,6 @@ def _format_graph_result(
         return None
 
     seen_ids.add(memory_id)
-    with timing.measure("keyword_relations"):
-        relations: List[Dict[str, Any]] = fetch_relations(graph, memory_id)
 
     numeric_score = float(score) if score is not None else 0.0
     return {
@@ -521,7 +517,7 @@ def _format_graph_result(
         "match_type": match_type,
         "source": "graph",
         "memory": data,
-        "relations": relations,
+        "relations": [],
     }
 
 
@@ -534,6 +530,8 @@ def _graph_trending_results(
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
+    *,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
@@ -588,7 +586,7 @@ def _graph_trending_results(
 
     trending: List[Dict[str, Any]] = []
     for row in getattr(result, "result_set", []) or []:
-        record = _format_graph_result(graph, row[0], None, "trending", seen_ids)
+        record = _format_graph_result(row[0], None, "trending", seen_ids)
         if record is None:
             continue
         importance = record["memory"].get("importance")
@@ -596,6 +594,9 @@ def _graph_trending_results(
         record["match_score"] = record["score"]
         trending.append(record)
 
+    _hydrate_pending_relations(
+        graph, [(r["id"], r) for r in trending], logger, batch_relations, "keyword_relations"
+    )
     return trending
 
 
@@ -610,6 +611,8 @@ def _graph_keyword_search(
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
+    *,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
     extract_keywords = _extract_keywords
     prepare_tag_filters = _prepare_tag_filters
@@ -634,6 +637,7 @@ def _graph_keyword_search(
             tag_filters,
             tag_mode,
             tag_match,
+            batch_relations=batch_relations,
         )
 
     keywords = extract_keywords(normalized)
@@ -715,6 +719,7 @@ def _graph_keyword_search(
                 tag_filters,
                 tag_mode,
                 tag_match,
+                batch_relations=batch_relations,
             )
     except Exception as exc:
         timing.graph_failure("keyword", exc)
@@ -727,11 +732,14 @@ def _graph_keyword_search(
         score = row[1] if len(row) > 1 else None
         if score is not None and max_raw_score > 0:
             score = min(1.0, float(score) / max_raw_score)
-        record = _format_graph_result(graph, node, score, "keyword", seen_ids)
+        record = _format_graph_result(node, score, "keyword", seen_ids)
         if record is None:
             continue
         matches.append(record)
 
+    _hydrate_pending_relations(
+        graph, [(r["id"], r) for r in matches], logger, batch_relations, "keyword_relations"
+    )
     return matches
 
 
@@ -1435,21 +1443,34 @@ def _hydrate_vector_relations(
 
         pending.append((memory_id, result))
 
+    _hydrate_pending_relations(graph, pending, logger, batch_relations, "final_relations")
+
+
+def _hydrate_pending_relations(
+    graph: Any,
+    pending: List[tuple[str, Dict[str, Any]]],
+    logger: Any,
+    batch_relations: Optional[Callable[..., Any]],
+    metric: str,
+) -> None:
+    fetch_relations = _fetch_relations
+    if not pending or fetch_relations is None:
+        return
     if len(pending) > 1 and batch_relations is not None:
         try:
-            with timing.measure("final_relations"):
+            with timing.measure(metric):
                 grouped = batch_relations(graph, list(dict.fromkeys(key for key, _ in pending)))
             for key, result in pending:
                 result["relations"] = grouped[key]
             return
         except Exception as exc:
-            timing.graph_failure("final_relations", exc)
+            timing.graph_failure(metric, exc)
             if logger is not None:
                 logger.warning("Batched relation read failed, retrying individually")
 
     for memory_id, result in pending:
         try:
-            with timing.measure("final_relations"):
+            with timing.measure(metric):
                 result["relations"] = fetch_relations(graph, memory_id)
         except Exception:
             if logger is not None:
