@@ -186,6 +186,58 @@ def test_store_then_recall_real_smoke(api_client):
     api_client.delete(f"{api_client.base_url}/memory/{memory_id}")
 
 
+def test_vector_search_real(api_client):
+    """Stored memories are embedded in the background and found by meaning."""
+    unique_tag = f"itest-vector-{uuid.uuid4().hex[:10]}"
+    # No query shares a word with its memory, so keyword search cannot find it.
+    queries = {
+        "The cat slept on the warm windowsill": "a kitten having a nap",
+        "Quarterly invoices must be paid within thirty days": "when do customers owe us money",
+        "Sourdough bread needs an overnight rise": "how to make a loaf at home",
+    }
+    ids = {}
+
+    def recall(query):
+        response = api_client.get(
+            f"{api_client.base_url}/recall",
+            params={"query": query, "tags": unique_tag, "limit": 10},
+        )
+        assert response.status_code == 200
+        return response.json()["results"]
+
+    try:
+        for content in queries:
+            response = api_client.post(
+                f"{api_client.base_url}/memory",
+                json={"content": content, "tags": [unique_tag], "importance": 0.7},
+            )
+            assert response.status_code == 201
+            ids[content] = response.json()["memory_id"]
+
+        # Deleting a memory before it is embedded skips the embedding, so wait
+        # until Qdrant returns all of them.
+        deadline = time.monotonic() + 60
+        while True:
+            found = {r["id"] for r in recall("anything") if r["match_type"] == "vector"}
+            if found == set(ids.values()):
+                break
+            assert (
+                time.monotonic() < deadline
+            ), f"Only {len(found)} of {len(ids)} memories were found by vector search"
+            time.sleep(0.5)
+
+        for content, query in queries.items():
+            top = recall(query)[0]
+            assert top["match_type"] == "vector"
+            assert top["memory"]["content"] == content, (
+                f"{query!r} found {top['memory']['content']!r} first. "
+                "Placeholder embeddings carry no meaning: check the embedding provider."
+            )
+    finally:
+        for memory_id in ids.values():
+            api_client.delete(f"{api_client.base_url}/memory/{memory_id}")
+
+
 def test_recall_jit_related_fields_real(api_client):
     """Recall response should remain compatible with optional JIT enrichment fields."""
     memory_content = f"JIT compatibility integration {uuid.uuid4()}"
