@@ -39,11 +39,11 @@ class FakeGraph:
     def __init__(self, nodes: List[SimpleNamespace], edges: List[Edge]) -> None:
         self.nodes = {node.properties["id"]: node for node in nodes}
         self.edges = edges
+        self.queries: List[Tuple[str, Dict[str, Any]]] = []
 
     def query(self, text: str, params: Dict[str, Any] | None = None) -> SimpleNamespace:
         params = params or {}
-        if "count(" in text:
-            return SimpleNamespace(result_set=[[len(self.nodes)]])
+        self.queries.append((text, dict(params)))
         if "relationships(path)" in text:
             rows = []
             for source, target, rel_type, props in self.edges:
@@ -52,7 +52,14 @@ class FakeGraph:
                 other = target if source == params["id"] else source
                 rel = SimpleNamespace(properties=dict(props))
                 rows.append([self.nodes[other], rel_type, rel, source, target])
+            if "count(*)" in text:
+                return SimpleNamespace(result_set=[[len(rows)]])
+            limit = params.get("limit")
+            if limit is not None:
+                rows = rows[:limit]
             return SimpleNamespace(result_set=rows)
+        if "count(" in text:
+            return SimpleNamespace(result_set=[[len(self.nodes)]])
         if "{id: $id}" in text:
             node = self.nodes.get(params["id"])
             return SimpleNamespace(result_set=[[node]] if node else [])
@@ -177,12 +184,49 @@ def test_semantic_neighbors_carry_time_and_metadata():
 
 @pytest.mark.parametrize(
     "query",
-    ["depth=abc", "depth=0", "depth=-2", "depth=1.5", "semantic_limit=abc", "semantic_limit=-1"],
+    [
+        "depth=abc",
+        "depth=0",
+        "depth=-2",
+        "depth=1.5",
+        "semantic_limit=abc",
+        "semantic_limit=-1",
+        "limit=abc",
+        "limit=0",
+        "limit=-5",
+    ],
 )
 def test_neighbors_reject_bad_numbers_with_400(query):
     client = _client(_one_edge_graph("RELATES_TO", {"strength": 0.9}))
 
     assert client.get(f"/graph/neighbors/{CENTER}?{query}").status_code == 400
+
+
+def test_neighbors_order_and_report_truncation():
+    nodes = [_node(CENTER)] + [_node(f"n{i}") for i in range(5)]
+    edges = [(CENTER, f"n{i}", "RELATES_TO", {"strength": 0.9 - i * 0.1}) for i in range(5)]
+    graph = FakeGraph(nodes, edges)
+    client = _client(graph)
+
+    truncated_resp = client.get(f"/graph/neighbors/{CENTER}?limit=2").get_json()
+    assert len(truncated_resp["graph_neighbors"]) == 2
+    assert len(truncated_resp["edges"]) == 2
+    assert truncated_resp["meta"]["limit"] == 2
+    assert truncated_resp["meta"]["truncated"] is True
+    assert truncated_resp["meta"]["total"] == 5
+
+    neighbor_queries = [q for q, _ in graph.queries if "relationships(path)" in q and "LIMIT" in q]
+    assert neighbor_queries
+    assert "ORDER BY" in neighbor_queries[0]
+
+    full_resp = client.get(f"/graph/neighbors/{CENTER}?limit=10").get_json()
+    assert len(full_resp["graph_neighbors"]) == 5
+    assert full_resp["meta"]["limit"] == 10
+    assert full_resp["meta"]["truncated"] is False
+    assert full_resp["meta"]["total"] == 5
+
+    capped_resp = client.get(f"/graph/neighbors/{CENTER}?limit=5000").get_json()
+    assert capped_resp["meta"]["limit"] == 1000
 
 
 def test_neighbors_still_cap_depth_and_semantic_limit():
