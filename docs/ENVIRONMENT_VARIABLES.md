@@ -30,16 +30,23 @@ connections between the Compose services.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `AUTOMEM_API_BIND_ADDRESS` | Host address for the API | `127.0.0.1` |
+| `AUTOMEM_API_HOST_PORT` | API host port, mapped to container port 8001 | `8001` |
 | `AUTOMEM_DB_BIND_ADDRESS` | Host address for FalkorDB, its browser, and Qdrant | `127.0.0.1` |
 | `FALKORDB_HOST_PORT` | FalkorDB host port | `6379` |
 | `FALKORDB_BROWSER_HOST_PORT` | FalkorDB browser host port | `3000` |
 | `QDRANT_HOST_PORT` | Qdrant HTTP host port | `6333` |
 | `QDRANT_GRPC_HOST_PORT` | Qdrant gRPC host port | `6334` |
 
-Set `AUTOMEM_DB_BIND_ADDRESS` only when a different host address is needed;
-use brackets around an IPv6 address, such as `[::1]`. `0.0.0.0` makes these
-ports available on all IPv4 interfaces, so configure authentication and
-network controls first. The AutoMem API uses its existing host-port binding.
+Unset or empty values use the defaults above. To serve other machines, set
+`AUTOMEM_API_BIND_ADDRESS` to a specific host IP and keep the databases on
+loopback. For IPv6, use brackets around the address, such as `[::1]`.
+`0.0.0.0` publishes the selected service group on all IPv4 interfaces.
+
+Before publishing the API beyond localhost, configure network access controls
+and replace both development credentials. When `AUTOMEM_API_TOKEN` or
+`ADMIN_API_TOKEN` is missing or empty, local Compose uses `test-token` or
+`test-admin-token`, respectively.
 See [Docker Compose setup](../INSTALLATION.md#docker-compose-local) for how to
 apply a changed binding to an existing installation.
 

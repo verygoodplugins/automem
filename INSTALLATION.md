@@ -383,30 +383,50 @@ docker compose up -d
 - Qdrant HTTP and gRPC (ports 6333 and 6334)
 - FalkorDB Browser via FalkorDB built-in UI (port 3000)
 
-FalkorDB, its browser, and both Qdrant ports bind to `127.0.0.1` by default.
-AutoMem reaches the databases over the Docker network, so this does not change
-connections between containers. The AutoMem API port keeps its existing binding.
+All five host ports bind to `127.0.0.1` by default. Containers still reach each
+other over the Compose network. To use a different local API port, set
+`AUTOMEM_API_HOST_PORT=8011` in the project's `.env` and connect to
+`http://127.0.0.1:8011`. The API still listens on port 8001 inside the container.
 
-To make the database ports available on a different host address, explicitly set
-`AUTOMEM_DB_BIND_ADDRESS` when starting Compose. For IPv6, use brackets (for
-example, `[::1]`). Binding to `0.0.0.0` exposes the database ports on every IPv4
-interface; secure them with authentication and network controls before doing so.
-Localhost binding limits network exposure but does not authenticate local users.
-Use Docker Engine 28 or newer: [older Docker releases have a localhost-publishing
-limitation](https://docs.docker.com/engine/network/port-publishing/).
+**Upgrading an existing installation** — Older Compose files published the API
+on all host interfaces. After the API container is recreated, clients on other
+machines will lose access unless you explicitly choose a network address.
+Updating the checkout alone leaves running containers unchanged.
 
-**Existing local installs:** Updating the checkout alone does not change running
-containers. After updating `docker-compose.yml`, recreate the two database services
-to apply the new bindings. This briefly interrupts database connections but keeps
-the named data volumes:
+If you need access from another machine, take these steps before recreating the API.
+
+1. Set separate, random `AUTOMEM_API_TOKEN` and `ADMIN_API_TOKEN` values in the
+   project's `.env`. Run `openssl rand -hex 32` once for each value. Give normal
+   clients only the API token. Unset or empty values select the public
+   development credentials `test-token` and `test-admin-token`.
+2. Restrict access to trusted clients and use an encrypted connection. Set
+   `AUTOMEM_API_BIND_ADDRESS` to the host IP those clients use. For example,
+   `AUTOMEM_API_BIND_ADDRESS=192.168.1.10` works if the host owns that address.
+   Use `0.0.0.0` only if you intend to publish on every IPv4 interface. Keep
+   `AUTOMEM_API_HOST_PORT` as a port number alone.
+
+Apply changes from the same project directory with the same Compose environment
+you used to start the stack. The first command recreates the API when its
+configuration changes. The second applies any pending database binding changes,
+which briefly interrupts database connections. Both keep named data volumes.
 
 ```bash
+docker compose up -d --no-deps flask-api
 docker compose up -d --no-deps falkordb qdrant
+docker compose ps
 ```
 
-Check `docker compose ps` and the AutoMem `/health` endpoint afterward. The guided
-installer's existing-server update rebuilds the API only, so it does not apply
-these database bindings by itself.
+Check the published addresses in `docker compose ps` and request `/health` at
+the configured API address. The guided installer's existing-server update
+rebuilds the API only, so it leaves the database bindings unchanged.
+
+`AUTOMEM_DB_BIND_ADDRESS` controls FalkorDB, its browser, and Qdrant separately.
+Leave it on loopback for remote API access. Secure the database ports with
+authentication and network controls before publishing them on another interface.
+For either bind address, put IPv6 addresses in brackets, such as `[::1]`.
+Localhost binding limits network exposure but does not authenticate local users.
+Use Docker Engine 28 or newer because [older releases have a localhost-publishing
+limitation](https://docs.docker.com/engine/network/port-publishing/).
 
 Stop services:
 

@@ -60,7 +60,7 @@ def _ports(config: dict, service: str) -> dict[int, tuple[str | None, str]]:
     }
 
 
-def test_database_and_browser_ports_bind_to_loopback_by_default(tmp_path: Path) -> None:
+def test_all_published_ports_bind_to_loopback_by_default(tmp_path: Path) -> None:
     config = _compose_config(tmp_path)
 
     assert _ports(config, "falkordb") == {
@@ -71,11 +71,40 @@ def test_database_and_browser_ports_bind_to_loopback_by_default(tmp_path: Path) 
         6333: ("127.0.0.1", "6333"),
         6334: ("127.0.0.1", "6334"),
     }
-    assert _ports(config, "flask-api") == {8001: (None, "8001")}
+    assert _ports(config, "flask-api") == {8001: ("127.0.0.1", "8001")}
 
 
-def test_empty_database_bind_address_still_uses_loopback(tmp_path: Path) -> None:
-    config = _compose_config(tmp_path, {"AUTOMEM_DB_BIND_ADDRESS": ""})
+def test_empty_bind_addresses_and_api_port_use_local_defaults(tmp_path: Path) -> None:
+    config = _compose_config(
+        tmp_path,
+        {
+            "AUTOMEM_API_BIND_ADDRESS": "",
+            "AUTOMEM_API_HOST_PORT": "",
+            "AUTOMEM_DB_BIND_ADDRESS": "",
+        },
+    )
+    assert _ports(config, "flask-api") == {8001: ("127.0.0.1", "8001")}
+    assert {binding[0] for binding in _ports(config, "falkordb").values()} == {"127.0.0.1"}
+    assert {binding[0] for binding in _ports(config, "qdrant").values()} == {"127.0.0.1"}
+
+
+def test_custom_api_port_stays_on_loopback(tmp_path: Path) -> None:
+    config = _compose_config(tmp_path, {"AUTOMEM_API_HOST_PORT": "8011"})
+    assert _ports(config, "flask-api") == {8001: ("127.0.0.1", "8011")}
+
+
+@pytest.mark.parametrize(
+    ("bind_address", "resolved_address"),
+    [("192.168.1.10", "192.168.1.10"), ("0.0.0.0", "0.0.0.0"), ("[::1]", "::1")],
+)
+def test_api_bind_override_leaves_database_ports_local(
+    tmp_path: Path, bind_address: str, resolved_address: str
+) -> None:
+    config = _compose_config(
+        tmp_path,
+        {"AUTOMEM_API_BIND_ADDRESS": bind_address, "AUTOMEM_API_HOST_PORT": "18001"},
+    )
+    assert _ports(config, "flask-api") == {8001: (resolved_address, "18001")}
     assert {binding[0] for binding in _ports(config, "falkordb").values()} == {"127.0.0.1"}
     assert {binding[0] for binding in _ports(config, "qdrant").values()} == {"127.0.0.1"}
 
@@ -105,3 +134,4 @@ def test_database_bind_address_and_host_ports_can_be_explicitly_overridden(
         6333: (resolved_address, "16333"),
         6334: (resolved_address, "16334"),
     }
+    assert _ports(config, "flask-api") == {8001: ("127.0.0.1", "8001")}
