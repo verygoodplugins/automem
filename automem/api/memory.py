@@ -1090,11 +1090,17 @@ def create_memory_blueprint_full(
             tags = [tag for tag in tags if tag not in derived_tags]
         tags_lower = [t.strip().lower() for t in tags if isinstance(t, str) and t.strip()]
         tag_prefixes = compute_tag_prefixes(tags_lower)
-        importance = payload.get("importance", current.get("importance"))
+        importance = current.get("importance")
+        if "importance" in payload:
+            importance = coerce_importance(payload["importance"])
         memory_type = payload.get("type", current.get("type"))
         if "type" in payload:
             memory_type = _explicit_memory_type(payload["type"], logger)
-        confidence = payload.get("confidence", current.get("confidence"))
+        confidence = current.get("confidence")
+        if "confidence" in payload:
+            confidence = payload["confidence"]
+            if confidence is not None:
+                confidence = coerce_importance(confidence)
         timestamp = payload.get("timestamp", current.get("timestamp"))
         t_valid = payload.get("t_valid", current.get("t_valid"))
         t_invalid = payload.get("t_invalid", current.get("t_invalid"))

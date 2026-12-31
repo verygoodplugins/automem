@@ -73,6 +73,7 @@ are not migrated by this change.
 
 - PATCH `/memory/{id}`
   - Body: any subset of fields (`content`, `tags`, `importance`, `type`, `confidence`, `timestamp`, `metadata`)
+  - `importance` and `confidence` must be numbers between 0 and 1. Numeric strings are converted to numbers, as in POST.
   - Response: `{ "status": "success", "memory_id": "..." }`
 
 - DELETE `/memory/{id}`
