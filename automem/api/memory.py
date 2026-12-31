@@ -1080,6 +1080,18 @@ def create_memory_blueprint_full(
         current_search_text = current_properties.get("original_search_text")
 
         new_content = payload.get("content", current.get("content"))
+        if "content" in payload:
+            if new_content is not None and not isinstance(new_content, str):
+                abort(400, description="'content' must be a string")
+            stripped = (new_content or "").strip()
+            if not stripped:
+                abort(400, description="'content' is required")
+            if len(stripped) > MEMORY_CONTENT_HARD_LIMIT:
+                abort(
+                    400,
+                    description=f"Content exceeds maximum length of {MEMORY_CONTENT_HARD_LIMIT} characters "
+                    f"({len(stripped)} provided). Please split into smaller memories or summarize.",
+                )
         content_changed = new_content != current.get("content")
         current_metadata = parse_metadata_field(current.get("metadata"))
         tags = normalize_tag_list(payload.get("tags", current.get("tags")))
