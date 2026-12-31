@@ -366,7 +366,21 @@ curl -X POST https://your-automem.railway.app/memory \
 
 ### Docker Compose (Local)
 
-Run complete stack locally:
+**Before upgrading**, check your shell and project `.env` for
+`AUTOMEM_API_HOST_PORT`. A port number alone still works. If it includes an
+address, split the setting before running Compose, even for a local-only
+installation. For example, replace `AUTOMEM_API_HOST_PORT=127.0.0.1:8011`
+with these two lines in the same environment.
+
+```dotenv
+AUTOMEM_API_BIND_ADDRESS=127.0.0.1
+AUTOMEM_API_HOST_PORT=8011
+```
+
+If other machines connect to your API, follow the upgrade steps below before
+starting the stack.
+
+For a new local installation, start the stack with either command.
 
 ```bash
 # Start all services

@@ -31,14 +31,17 @@ connections between the Compose services.
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `AUTOMEM_API_BIND_ADDRESS` | Host address for the API | `127.0.0.1` |
-| `AUTOMEM_API_HOST_PORT` | API host port, mapped to container port 8001 | `8001` |
+| `AUTOMEM_API_HOST_PORT` | Port number only, mapped to container port 8001 | `8001` |
 | `AUTOMEM_DB_BIND_ADDRESS` | Host address for FalkorDB, its browser, and Qdrant | `127.0.0.1` |
 | `FALKORDB_HOST_PORT` | FalkorDB host port | `6379` |
 | `FALKORDB_BROWSER_HOST_PORT` | FalkorDB browser host port | `3000` |
 | `QDRANT_HOST_PORT` | Qdrant HTTP host port | `6333` |
 | `QDRANT_GRPC_HOST_PORT` | Qdrant gRPC host port | `6334` |
 
-Unset or empty values use the defaults above. To serve other machines, set
+Unset or empty values use the defaults above. If you previously included an IP
+address in `AUTOMEM_API_HOST_PORT`, [split the address and port before upgrading](../INSTALLATION.md#docker-compose-local).
+
+To serve other machines, set
 `AUTOMEM_API_BIND_ADDRESS` to a specific host IP and keep the databases on
 loopback. For IPv6, use brackets around the address, such as `[::1]`.
 `0.0.0.0` publishes the selected service group on all IPv4 interfaces.
