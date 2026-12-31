@@ -65,7 +65,8 @@ services:
       args:
         VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
     ports:
-      - "${AUTOMEM_API_HOST_PORT:-8001}:8001" # Flask API
+      # Keep the development API and its test credentials local by default.
+      - "${AUTOMEM_API_BIND_ADDRESS:-127.0.0.1}:${AUTOMEM_API_HOST_PORT:-8001}:8001"
     env_file:
       # Lab harness overrides (scripts/lab/run_recall_test.py writes this file).
       # Required so SEARCH_*/RECALL_*/CONSOLIDATION_* config actually reaches the
