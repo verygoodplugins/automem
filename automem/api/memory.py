@@ -1613,6 +1613,22 @@ def create_memory_blueprint_full(
                         mem["timestamp"],
                     )
 
+            t_valid_raw = mem.get("t_valid")
+            t_valid: Optional[str] = None
+            if t_valid_raw is not None and t_valid_raw != "":
+                try:
+                    t_valid = normalize_timestamp(t_valid_raw)
+                except ValueError as exc:
+                    abort(400, description=f"Memory at index {i} has invalid t_valid: {exc}")
+
+            t_invalid_raw = mem.get("t_invalid")
+            t_invalid: Optional[str] = None
+            if t_invalid_raw is not None and t_invalid_raw != "":
+                try:
+                    t_invalid = normalize_timestamp(t_invalid_raw)
+                except ValueError as exc:
+                    abort(400, description=f"Memory at index {i} has invalid t_invalid: {exc}")
+
             metadata_raw = mem.get("metadata")
             metadata = dict(metadata_raw) if isinstance(metadata_raw, dict) else {}
             if original_content:
@@ -1646,10 +1662,8 @@ def create_memory_blueprint_full(
                     "metadata": metadata_json,
                     "metadata_values_v2": projection(metadata_json),
                     "metadata_dict": metadata,
-                    # t_valid/t_invalid: not accepted in batch endpoint.
-                    # Optimised for benchmark ingestion; use POST /memory for full support.
-                    "t_valid": created_at,
-                    "t_invalid": None,
+                    "t_valid": t_valid or created_at,
+                    "t_invalid": t_invalid,
                 }
             )
 
