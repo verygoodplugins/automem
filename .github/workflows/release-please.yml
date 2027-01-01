@@ -37,6 +37,9 @@ permissions:
 
 jobs:
   release-please:
+    # Forks inherit this workflow. Skipping this job on a fork also skips the jobs
+    # that need it.
+    if: ${{ !github.event.repository.fork }}
     runs-on: ubuntu-latest
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}

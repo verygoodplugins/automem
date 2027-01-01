@@ -1571,7 +1571,9 @@ def test_recall_current_only_batch_loads_relation_replacements(client, mock_stat
     replacement_queries = [
         query
         for query, params in mock_state.memory_graph.queries
-        if "RETURN source_id" in query and set(params.get("ids") or []) == set(old_ids)
+        if "INVALIDATED_BY|EVOLVED_INTO" in query
+        and "RETURN collect([source_id" in query
+        and set(params.get("ids") or []) == set(old_ids)
     ]
     assert len(replacement_queries) == 1
 
@@ -5630,16 +5632,8 @@ def test_recall_current_only_supersession_chain_depth_bounded(client, mock_state
     assert data["results"][0]["state_replaces"] == source_id
 
 
-def test_recall_current_only_single_hop_fires_exactly_one_chain_round(
-    client, mock_state, auth_headers
-):
-    """A single-hop replacement costs exactly one extra chain query.
-
-    The resolver can't know the chain ended until it asks: after the
-    first-hop batch resolves old -> replacement, one additional (empty)
-    chain round runs against the replacement head before resolution
-    stops. So the single-hop case is first-hop + 1, not first-hop only.
-    """
+def test_recall_current_only_single_hop_needs_no_followup_query(client, mock_state, auth_headers):
+    """The first graph read confirms when a replacement has no successors."""
     mock_state.memory_graph.memories.clear()
     mock_state.memory_graph.relationships.clear()
     old_id = "ee000000-0000-0000-0000-000000000040"
@@ -5655,10 +5649,12 @@ def test_recall_current_only_single_hop_fires_exactly_one_chain_round(
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
-    # one first-hop batch + one (empty) chain round for the replacement head
-    assert len(replacement_queries) == 2
+    # The first hop verifies there are no successors in the same read.
+    assert len(replacement_queries) == 1
 
 
 def test_recall_current_only_no_replacements_fires_single_query(client, mock_state, auth_headers):
@@ -5672,7 +5668,9 @@ def test_recall_current_only_no_replacements_fires_single_query(client, mock_sta
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
     assert len(replacement_queries) == 1
 
@@ -5749,3 +5747,32 @@ def test_recall_preference_explicit_invalidation_returns_replacement_only(
     data = response.get_json()
     assert [result["id"] for result in data["results"]] == [new_pref]
     assert data["state_filter"]["suppressed_count"] == 1
+
+
+def test_metadata_index_tracks_store_patch_and_batch(client, mock_state, auth_headers, monkeypatch):
+    from automem.stores import metadata_index as ix
+
+    monkeypatch.setattr(ix, "MODE", "shadow")
+    mock_state.embedding_provider = FakeEmbeddingProvider([[0.5] * config.VECTOR_SIZE])
+    payload = {"content": "index probe", "type": "Context", "metadata": {"project": "voyager"}}
+    created = client.post("/memory", json=payload, headers=auth_headers)
+    assert created.status_code == 201
+    memory_id = created.get_json()["memory_id"]
+    patched = client.patch(
+        f"/memory/{memory_id}", json={"metadata": {"project": "mercury"}}, headers=auth_headers
+    )
+    assert patched.status_code == 200
+    batch = client.post("/memory/batch", json={"memories": [payload]}, headers=auth_headers)
+    assert batch.status_code == 201
+    writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_values_v2 =" in q]
+    assert len(writes) == 3
+    for stmt, params in writes:
+        assert ix.LEGACY_MARKER in stmt
+        row = params["memories"][0] if "memories" in params else params
+        assert row[ix.FIELD] == ix.projection(row["metadata"])
+        assert row[ix.FIELD]
+    assert writes[0][1][ix.FIELD] != writes[1][1][ix.FIELD]
+    for response in (created, patched, batch):
+        assert ix.FIELD not in response.get_data(as_text=True)
+    for point in mock_state.qdrant.points.values():
+        assert ix.FIELD not in point["payload"]

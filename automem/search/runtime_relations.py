@@ -51,8 +51,51 @@ def fetch_relations(
         logger.exception("Failed to fetch relations for memory %s", memory_id)
         return []
 
+    return _format_relations(
+        getattr(records, "result_set", []) or [], serialize_node_fn, summarize_relation_node_fn
+    )
+
+
+def fetch_relations_batch(
+    graph: Any, ids: List[str], limit: int, serialize_node: Any, summarize: Any
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Apply the same ordered limit per source, never across the whole batch."""
+    records = graph.query(
+        """
+        MATCH (m:Memory)
+        WHERE m.id IN $ids
+        WITH m.id AS source_id, collect(m) AS sources
+        CALL {
+            WITH sources
+            UNWIND sources AS m
+            MATCH (m)-[r]->(related:Memory)
+            RETURN type(r) AS relation_type,
+                   coalesce(r.strength, r.score, r.confidence, r.similarity,
+                            toFloat(r.count), 0.0) AS strength,
+                   r.kind AS relation_kind, related
+            ORDER BY coalesce(r.updated_at, related.timestamp) DESC
+            LIMIT $limit
+        }
+        RETURN collect([source_id, relation_type, strength, relation_kind, related]) AS edges
+        """,
+        {"ids": ids, "limit": limit},
+    )
+    grouped: Dict[str, list] = {key: [] for key in ids}
+    # Each source is limited above. Use one result row so a graph-wide
+    # row limit cannot silently truncate the later sources.
+    [[edges]] = records.result_set
+    for source, *edge in edges:
+        grouped[source].append(edge)
+    return {
+        key: _format_relations(rows, serialize_node, summarize) for key, rows in grouped.items()
+    }
+
+
+def _format_relations(
+    rows: list, serialize_node_fn: Any, summarize_relation_node_fn: Any
+) -> List[Dict[str, Any]]:
     connections: List[Dict[str, Any]] = []
-    for row in getattr(records, "result_set", []) or []:
+    for row in rows:
         if len(row) >= 4:
             relation_type, strength, relation_kind, related = row[:4]
         elif len(row) >= 3:

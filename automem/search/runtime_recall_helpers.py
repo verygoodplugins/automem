@@ -11,6 +11,8 @@ from qdrant_client import QdrantClient
 from werkzeug.exceptions import HTTPException
 
 from automem.config import RECALL_EXCLUDED_TYPES
+from automem.search import recall_timing as timing
+from automem.stores import metadata_index
 from automem.utils.tags import _canonicalize_prefix_filters, _compute_tag_prefixes
 
 _parse_iso_datetime: Optional[Callable[[Any], Optional[Any]]] = None
@@ -128,7 +130,8 @@ def _parse_metadata_for_search(value: Any) -> Dict[str, Any]:
     if isinstance(value, str) and value.strip():
         try:
             decoded = json.loads(value)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
+            # Also skip legacy JSON over the interpreter's integer or nesting limits.
             return {}
         return decoded if isinstance(decoded, dict) else {}
     return {}
@@ -202,14 +205,14 @@ def _iter_metadata_search_values(metadata: Dict[str, Any]) -> Iterable[tuple[str
             yield field, item
 
 
-def _metadata_prefilter_terms(query_text: str) -> list[str]:
+def _metadata_value_terms(query_text: str) -> list[str]:
     terms = _ordered_search_tokens(query_text)
     value_terms = [
         term
         for term in terms
         if term not in METADATA_FIELD_TOKENS and term not in METADATA_QUERY_STOPWORDS
     ]
-    return value_terms[:METADATA_PREFILTER_MAX_TERMS]
+    return value_terms
 
 
 def _requested_metadata_fields(query_text: str) -> set[str]:
@@ -278,7 +281,9 @@ def _metadata_value_has_strong_evidence(
         return False
     if field_requested and requested_fields:
         return True
-    return exact_hit and len(query_value_tokens) <= 3
+    if exact_hit and len(query_value_tokens) <= 3:
+        return True
+    return len(query_value_tokens) == 1 and len(value_tokens) <= 4
 
 
 def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[float, list[str]]:
@@ -298,6 +303,12 @@ def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[fl
     requested_fields = _requested_metadata_fields(query_text)
     normalized_query = _ascii_search_text(query_text)
     matched_values: list[str] = []
+    covered_tokens: set[str] = set()
+    evidence: list[tuple[float, int]] = []
+    # The two spellings are aliases for one logical field.
+    multiple_fields = (
+        len({"source_agent" if key == "source_agents" else key for key in requested_fields}) > 1
+    )
     best_score = 0.0
 
     for field, value in _iter_metadata_search_values(metadata):
@@ -347,9 +358,23 @@ def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[fl
         )
         if requested_fields and not field_requested:
             score *= 0.6
-        if score > best_score:
-            best_score = score
+        if len(query_value_tokens) > 1 and field_requested:
+            covered_tokens.update(value_hits)
+            evidence.append((score, len(value_hits)))
+        else:
+            best_score = max(best_score, score)
         matched_values.append(f"{field}: {value}")
+
+    # Score each accepted value against the distinct terms supplied by the
+    # others. Duplicating a term or moving it between fields cannot change
+    # the bonus, and new evidence cannot reduce a previous value's score.
+    for score, hits in evidence:
+        if multiple_fields:
+            # Leave headroom when explicit field bonuses saturate a partial hit.
+            missing = len(query_value_tokens) - hits
+            score = min(score, 1.0 - 0.15 * missing / len(query_value_tokens))
+        extra = (len(covered_tokens) - hits) / len(query_value_tokens)
+        best_score = max(best_score, min(1.0, score + 0.15 * extra))
 
     return best_score, matched_values
 
@@ -490,15 +515,13 @@ def _result_passes_filters(
 
 
 def _format_graph_result(
-    graph: Any,
     node: Any,
     score: Optional[float],
     match_type: str,
     seen_ids: set[str],
 ) -> Optional[Dict[str, Any]]:
     serialize_node = _serialize_node
-    fetch_relations = _fetch_relations
-    if serialize_node is None or fetch_relations is None:
+    if serialize_node is None or _fetch_relations is None:
         raise RuntimeError("recall helpers are not configured")
 
     data = serialize_node(node)
@@ -507,7 +530,6 @@ def _format_graph_result(
         return None
 
     seen_ids.add(memory_id)
-    relations: List[Dict[str, Any]] = fetch_relations(graph, memory_id)
 
     numeric_score = float(score) if score is not None else 0.0
     return {
@@ -517,7 +539,7 @@ def _format_graph_result(
         "match_type": match_type,
         "source": "graph",
         "memory": data,
-        "relations": relations,
+        "relations": [],
     }
 
 
@@ -530,6 +552,8 @@ def _graph_trending_results(
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
+    *,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
@@ -577,13 +601,14 @@ def _graph_trending_results(
             LIMIT $limit
         """
         result = graph.query(query, params)
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("keyword", exc)
         logger.exception("Failed to load trending memories")
         return []
 
     trending: List[Dict[str, Any]] = []
     for row in getattr(result, "result_set", []) or []:
-        record = _format_graph_result(graph, row[0], None, "trending", seen_ids)
+        record = _format_graph_result(row[0], None, "trending", seen_ids)
         if record is None:
             continue
         importance = record["memory"].get("importance")
@@ -591,9 +616,13 @@ def _graph_trending_results(
         record["match_score"] = record["score"]
         trending.append(record)
 
+    _hydrate_pending_relations(
+        graph, [(r["id"], r) for r in trending], logger, batch_relations, "keyword_relations"
+    )
     return trending
 
 
+@timing.measure("keyword")
 def _graph_keyword_search(
     graph: Any,
     query_text: str,
@@ -604,6 +633,8 @@ def _graph_keyword_search(
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
+    *,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> List[Dict[str, Any]]:
     extract_keywords = _extract_keywords
     prepare_tag_filters = _prepare_tag_filters
@@ -628,6 +659,7 @@ def _graph_keyword_search(
             tag_filters,
             tag_mode,
             tag_match,
+            batch_relations=batch_relations,
         )
 
     keywords = extract_keywords(normalized)
@@ -709,8 +741,10 @@ def _graph_keyword_search(
                 tag_filters,
                 tag_mode,
                 tag_match,
+                batch_relations=batch_relations,
             )
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("keyword", exc)
         logger.exception("Graph keyword search failed")
         return []
 
@@ -720,11 +754,14 @@ def _graph_keyword_search(
         score = row[1] if len(row) > 1 else None
         if score is not None and max_raw_score > 0:
             score = min(1.0, float(score) / max_raw_score)
-        record = _format_graph_result(graph, node, score, "keyword", seen_ids)
+        record = _format_graph_result(node, score, "keyword", seen_ids)
         if record is None:
             continue
         matches.append(record)
 
+    _hydrate_pending_relations(
+        graph, [(r["id"], r) for r in matches], logger, batch_relations, "keyword_relations"
+    )
     return matches
 
 
@@ -832,7 +869,8 @@ def _original_text_search(
                 )
                 break
             params["batch"] = min(params["batch"], _ORIGINAL_TEXT_MAX_SCAN - params["offset"])
-            rows = getattr(graph.query(query, params), "result_set", []) or []
+            with timing.measure("original_scan"):
+                rows = getattr(graph.query(query, params), "result_set", []) or []
             if not rows:
                 break
             page: List[Dict[str, Any]] = []
@@ -846,6 +884,8 @@ def _original_text_search(
                 data = _serialize_node(node)
                 # Defend against alternate serializers leaking the index source.
                 data.pop("original_search_text", None)
+                data.pop(metadata_index.FIELD, None)
+                data.pop("metadata_grams_v1", None)
                 memory_id = str(data.get("id") or "")
                 if not memory_id or (memory_id in seen_ids and memory_id not in upgrades):
                     continue
@@ -895,7 +935,8 @@ def _original_text_search(
         # The current-state callback can reject recall when it cannot verify
         # supersession. Do not hide that failure behind the optional channel.
         raise
-    except Exception:
+    except Exception as exc:
+        timing.graph_failure("original_text", exc)
         _logger.exception(
             "Original-text full-text search failed; other recall channels remain available"
         )
@@ -913,50 +954,45 @@ def _original_text_search(
     return selected
 
 
-def _metadata_keyword_search(
+def _metadata_rows(
     graph: Any,
     query_text: str,
     limit: int,
-    seen_ids: set[str],
     start_time: Optional[str] = None,
     end_time: Optional[str] = None,
     tag_filters: Optional[List[str]] = None,
     tag_mode: str = "any",
     tag_match: str = "prefix",
-    exclude_tags: Optional[List[str]] = None,
-    include_seen_ids: Optional[set[str]] = None,
-) -> List[Dict[str, Any]]:
+    *,
+    prefetch: bool = False,
+) -> List[Any]:
     prepare_tag_filters = _prepare_tag_filters
     build_graph_tag_predicate = _build_graph_tag_predicate
-    serialize_node = _serialize_node
-    fetch_relations = _fetch_relations
     logger = _logger
-    if (
-        prepare_tag_filters is None
-        or build_graph_tag_predicate is None
-        or serialize_node is None
-        or fetch_relations is None
-        or logger is None
-    ):
+    if prepare_tag_filters is None or build_graph_tag_predicate is None or logger is None:
         raise RuntimeError("recall helpers are not configured")
 
     normalized = query_text.strip().lower()
     if not normalized or normalized == "*" or limit <= 0:
         return []
 
-    keywords = _metadata_prefilter_terms(normalized)
+    # The scorer can use a value outside the first 12 substring checks. A row
+    # can pass one of those checks on ignored metadata and match a later value.
+    index_terms = _metadata_value_terms(normalized)
+    keywords = index_terms[:METADATA_PREFILTER_MAX_TERMS]
     if not keywords:
         return []
-    upgrade_seen_ids = {
-        str(memory_id).strip()
-        for memory_id in (include_seen_ids or set())
-        if str(memory_id).strip()
-    }
-
     try:
         base_where = ["m.metadata IS NOT NULL", "coalesce(m.archived, false) = false"]
         scan_limit = min(max(limit * 25, METADATA_SCAN_LIMIT_MIN), METADATA_SCAN_LIMIT_MAX)
-        params: Dict[str, Any] = {"limit": scan_limit, "keywords": keywords}
+        # Score each memory once. Group before discarding misses to retain FalkorDB's
+        # tie behavior at the scan limit without expanding one row per keyword.
+        # Only the bounded term count changes the query shape. Values stay parameters.
+        terms = {f"term{i}": term for i, term in enumerate(keywords)}
+        score = " + ".join(
+            f"(CASE WHEN metadata_text CONTAINS ${name} THEN 1 ELSE 0 END)" for name in terms
+        )
+        params: Dict[str, Any] = {"limit": scan_limit, **terms}
         if RECALL_EXCLUDED_TYPES:
             base_where.append("NOT coalesce(m.type, '') IN $excluded_types")
             params["excluded_types"] = list(RECALL_EXCLUDED_TYPES)
@@ -974,26 +1010,203 @@ def _metadata_keyword_search(
                 base_where.append(build_graph_tag_predicate(tag_mode, tag_match))
                 params["tag_filters"] = normalized_filters
 
-        query = f"""
-            MATCH (m:Memory)
+        def statement(indexed: bool) -> str:
+            columns = "id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"
+            source = "MATCH (m:Memory)"
+            order_fields = ""
+            if indexed:
+                # A writer may invalidate its projection during a rolling rollback.
+                # Return a negative sentinel in the same graph read even when the
+                # index has no hits. Ordinary candidate scores are strictly positive.
+                # Check the projection first so a complete index can skip
+                # reading the potentially large metadata value on every node.
+                order_fields = ", m.importance, m.timestamp"
+                source = f"""
+                    MATCH (gap:Memory)
+                    WHERE {metadata_index.incomplete('gap')} AND gap.metadata IS NOT NULL
+                    WITH gap AS m, -1 AS score
+                    RETURN {columns}, score{order_fields} LIMIT 1
+                    UNION ALL
+                    CALL db.idx.fulltext.queryNodes('MemoryMetadataValuesV2', $needle) YIELD node AS m
+                    WITH m WHERE m:Memory WITH m
+                """
+            return f"""
+            {source}
             WHERE {' AND '.join(base_where)}
             WITH m, toLower(m.metadata) AS metadata_text
-            UNWIND $keywords AS kw
-            WITH m, metadata_text, kw,
-                 CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
-            WITH m, SUM(kw_score) AS score
+            WITH m, {score} AS hits
+            WITH m, SUM(hits) AS score
             WHERE score > 0
-            RETURN m, score
+            RETURN {columns}, score{order_fields}
             ORDER BY score DESC, m.importance DESC, m.timestamp DESC
             LIMIT $limit
         """
-        result = graph.query(query, params)
-    except Exception:
+
+        def scan() -> List[Any]:
+            with timing.measure("metadata_scan"):
+                return getattr(graph.query(statement(False), params), "result_set", []) or []
+
+        return metadata_index.search(graph, scan, statement(True), params, index_terms, prefetch)
+    except Exception as exc:
+        timing.graph_failure("metadata", exc)
         logger.exception("Graph metadata keyword search failed")
         return []
 
+
+@timing.measure("metadata_refresh")
+def _refresh_metadata_rows(
+    graph: Any,
+    candidates: List[Any],
+    hits: Dict[int, tuple[float, Dict[str, Any]]],
+    *,
+    shadow: bool = False,
+) -> Optional[List[Any]]:
+    """Return fresh rows in scan order, or request a new scan if the set changed."""
+    try:
+        # UNWIND with an internal ID equality uses a direct FalkorDB node lookup
+        # even without a property index. Internal IDs can be reused after deletion.
+        # Revalidate misses as well. An edit during vector search can turn a
+        # miss into a hit. For hits the full node already contains these fields.
+        current = graph.query(
+            """
+            UNWIND $ids AS node_id
+            MATCH (m:Memory) WHERE id(m) = node_id
+            RETURN id(m), CASE WHEN node_id IN $keep THEN m ELSE {
+                id: m.id, updated_at: m.updated_at, metadata: m.metadata, archived: m.archived
+            } END
+            """,
+            {"ids": [row[0] for row in candidates], "keep": list(hits)},
+        )
+        by_id = dict(current.result_set)
+        rows = []
+        for node_id, memory_id, updated_at, metadata, _ in candidates:
+            node = by_id.get(node_id)
+            if node is None:
+                return None
+            props = getattr(node, "properties", node)
+            if (
+                props.get("id") != memory_id
+                or props.get("updated_at") != updated_at
+                or props.get("metadata") != metadata
+                or props.get("archived")
+            ):
+                return None
+            if node_id in hits:
+                # The raw metadata is unchanged. Reuse its decoded value without
+                # mutating the graph node or bypassing serialization.
+                score, decoded = hits[node_id]
+                rows.append(({**props, "metadata": decoded}, score))
+        return rows
+    except Exception as exc:
+        if shadow:
+            raise
+        timing.graph_failure("metadata_refresh", exc)
+        if _logger is not None:
+            _logger.exception("Could not refresh metadata candidates, retrying serially")
+        return None
+
+
+def _metadata_keyword_search(
+    graph: Any,
+    query_text: str,
+    limit: int,
+    seen_ids: set[str],
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    tag_filters: Optional[List[str]] = None,
+    tag_mode: str = "any",
+    tag_match: str = "prefix",
+    exclude_tags: Optional[List[str]] = None,
+    include_seen_ids: Optional[set[str]] = None,
+    *,
+    prefetched_rows: Optional[List[Any]] = None,
+) -> List[Dict[str, Any]]:
+    serialize_node = _serialize_node
+    fetch_relations = _fetch_relations
+    if serialize_node is None or fetch_relations is None:
+        raise RuntimeError("recall helpers are not configured")
+
+    def refresh(raw_rows: list, *, shadow: bool = False) -> Optional[list]:
+        if not raw_rows:
+            return []
+        hits = {}
+        for node_id, _, _, raw, _ in raw_rows:
+            decoded = _parse_metadata_for_search(raw)
+            score, _ = _metadata_match_score(query_text, decoded)
+            if score > 0:
+                hits[node_id] = (score, decoded)
+        return _refresh_metadata_rows(graph, raw_rows, hits, shadow=shadow)
+
+    rows = refresh(prefetched_rows) if prefetched_rows is not None else None
+    prescored = rows is not None
+    sample = prefetched_rows
+    if rows is None:
+        rows = _metadata_rows(
+            graph, query_text, limit, start_time, end_time, tag_filters, tag_mode, tag_match
+        )
+        sample = rows
+
+    upgrade_seen_ids = {
+        str(memory_id).strip()
+        for memory_id in (include_seen_ids or set())
+        if str(memory_id).strip()
+    }
+
+    def rank(source: list, seen: set[str]) -> list:
+        return _rank_metadata_rows(
+            source,
+            serialize_node,
+            query_text,
+            limit,
+            seen,
+            upgrade_seen_ids,
+            prescored,
+            start_time,
+            end_time,
+            tag_filters,
+            tag_mode,
+            tag_match,
+            exclude_tags,
+        )
+
+    if isinstance(sample, metadata_index.ShadowRows):
+        # Capture primary IDs before ranking adds the scan's matches. The worker
+        # must neither mutate request state nor load relations for discarded hits.
+        primary = seen_ids.copy()
+
+        def compare_rows(index_rows: list) -> list:
+            current = refresh(index_rows, shadow=True) if prescored else index_rows
+            if current is None:
+                raise RuntimeError("metadata changed during shadow refresh")
+            return rank(current, primary)
+
+        matches = rank(rows, seen_ids)
+        metadata_index.compare_ranked(sample, matches, compare_rows)
+    else:
+        matches = rank(rows, seen_ids)
+    for record in matches:
+        with timing.measure("metadata_relations"):
+            record["relations"] = fetch_relations(graph, record["id"])
+    return matches
+
+
+def _rank_metadata_rows(
+    rows: list,
+    serialize_node: Callable,
+    query_text: str,
+    limit: int,
+    seen_ids: set[str],
+    upgrade_seen_ids: set[str],
+    prescored: bool,
+    start_time: Optional[str],
+    end_time: Optional[str],
+    tag_filters: Optional[List[str]],
+    tag_mode: str,
+    tag_match: str,
+    exclude_tags: Optional[List[str]],
+) -> List[Dict[str, Any]]:
     candidates: List[Dict[str, Any]] = []
-    for row in getattr(result, "result_set", []) or []:
+    for row in rows:
         node = row[0]
         data = serialize_node(node)
         memory_id = str(data.get("id")) if data.get("id") is not None else None
@@ -1002,8 +1215,11 @@ def _metadata_keyword_search(
             continue
         if data.get("archived"):
             continue
-        metadata = _parse_metadata_for_search(data.get("metadata"))
-        match_score, _ = _metadata_match_score(query_text, metadata)
+        if prescored:
+            match_score = row[1]
+        else:
+            metadata = _parse_metadata_for_search(data.get("metadata"))
+            match_score, _ = _metadata_match_score(query_text, metadata)
         if match_score <= 0:
             continue
 
@@ -1049,9 +1265,6 @@ def _metadata_keyword_search(
         if not already_seen:
             seen_ids.add(memory_id)
             metadata_only_count += 1
-        # Relations are fetched only for kept records — candidates can number in
-        # the hundreds while the trimmed result is at most `limit`.
-        record["relations"] = fetch_relations(graph, memory_id)
         matches.append(record)
         if metadata_only_count >= limit or len(matches) >= max_matches:
             break
@@ -1169,7 +1382,8 @@ def _vector_search(
             abort(400, description=str(exc))
     elif normalized:
         logger.debug("Generating embedding for recall query")
-        embedding = _embed_query(generate_real_embedding, normalized)
+        with timing.measure("query_embedding"):
+            embedding = _embed_query(generate_real_embedding, normalized)
 
     if not embedding:
         return []
@@ -1182,14 +1396,17 @@ def _vector_search(
     )
 
     try:
-        vector_results = qdrant_client.search(
-            collection_name=collection_name,
-            query_vector=embedding,
-            limit=limit,
-            with_payload=True,
-            query_filter=query_filter,
-        )
+        with timing.measure("qdrant_search"):
+            vector_results = qdrant_client.search(
+                collection_name=collection_name,
+                query_vector=embedding,
+                limit=limit,
+                with_payload=True,
+                query_filter=query_filter,
+            )
     except Exception:
+        if (trace := timing.active()) is not None:
+            trace.increment("qdrant_search_errors")
         logger.exception("Qdrant search failed")
         return []
 
@@ -1222,9 +1439,13 @@ def _vector_search(
 
 
 def _hydrate_vector_relations(
-    graph: Any, results: List[Dict[str, Any]], logger: Any = None
+    graph: Any,
+    results: List[Dict[str, Any]],
+    logger: Any = None,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ) -> None:
     fetch_relations = _fetch_relations
+    pending = []
     for result in results:
         original_text_match = result.pop("_hydrate_original_text_relations", False)
         vector_match = result.get("source") == "qdrant" and result.get("match_type") == "vector"
@@ -1242,8 +1463,37 @@ def _hydrate_vector_relations(
         if not memory_id:
             continue
 
+        pending.append((memory_id, result))
+
+    _hydrate_pending_relations(graph, pending, logger, batch_relations, "final_relations")
+
+
+def _hydrate_pending_relations(
+    graph: Any,
+    pending: List[tuple[str, Dict[str, Any]]],
+    logger: Any,
+    batch_relations: Optional[Callable[..., Any]],
+    metric: str,
+) -> None:
+    fetch_relations = _fetch_relations
+    if not pending or fetch_relations is None:
+        return
+    if len(pending) > 1 and batch_relations is not None:
         try:
-            result["relations"] = fetch_relations(graph, memory_id)
+            with timing.measure(metric):
+                grouped = batch_relations(graph, list(dict.fromkeys(key for key, _ in pending)))
+            for key, result in pending:
+                result["relations"] = grouped[key]
+            return
+        except Exception as exc:
+            timing.graph_failure(metric, exc)
+            if logger is not None:
+                logger.warning("Batched relation read failed, retrying individually")
+
+    for memory_id, result in pending:
+        try:
+            with timing.measure(metric):
+                result["relations"] = fetch_relations(graph, memory_id)
         except Exception:
             if logger is not None:
                 logger.exception("Failed to hydrate recall relations for %s", memory_id)

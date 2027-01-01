@@ -167,7 +167,9 @@ make dev
 | Qdrant | `localhost:6333` | Vector database |
 | FalkorDB Browser | `http://localhost:3000` | Local graph inspection UI |
 
-Database and browser ports bind to localhost by default; the API binding is unchanged.
+The API, databases, and browser bind to `127.0.0.1` by default. If another
+machine connects to your API, [review the upgrade steps](INSTALLATION.md#docker-compose-local)
+before recreating the API container.
 
 → Full setup: [INSTALLATION.md](INSTALLATION.md#docker-compose-local)
 

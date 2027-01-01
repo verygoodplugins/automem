@@ -69,6 +69,23 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         self.input_type = input_type
         self.query_input_type = query_input_type
 
+        self._nano = None
+        if os.getenv("VOYAGE_NANO_QUERIES") == "1":
+            if (model, dimension, query_input_type) != ("voyage-4", 1024, "query"):
+                logger.warning(
+                    "Voyage Nano requires voyage-4, 1024 dimensions and query input type"
+                )
+            else:
+                try:
+                    from automem.embedding.voyage_nano import NanoQueries
+
+                    self._nano = NanoQueries()
+                    logger.info("Voyage Nano query model loaded")
+                except Exception as exc:
+                    logger.warning(
+                        "Voyage Nano unavailable (%s), using hosted queries", type(exc).__name__
+                    )
+
         self.client = httpx.Client(
             timeout=timeout,
             headers={
@@ -220,6 +237,20 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
 
     def generate_query_embedding(self, text: str) -> List[float]:
         """Generate a search-query embedding, using query_input_type when configured."""
+        if self._nano is not None:
+            start = time.perf_counter()
+            try:
+                vector = self._nano.embed(text)
+            except Exception as exc:
+                logger.warning("Voyage Nano inference failed (%s)", type(exc).__name__)
+            else:
+                if vector is not None:
+                    logger.info(
+                        "Voyage Nano query embedded in %.1f ms",
+                        (time.perf_counter() - start) * 1000,
+                    )
+                    return vector
+            logger.info("Voyage Nano using hosted query fallback")
         if not self.query_input_type:
             return self.generate_embedding(text)
         return self._make_request([text], input_type=self.query_input_type)[0]

@@ -5,7 +5,7 @@ This script finds all memories with type='Memory' (the fallback) and reclassifie
 them using the configured CLASSIFICATION_MODEL for more accurate type assignment.
 
 Environment:
-    CLASSIFICATION_MODEL: LLM model for classification (default: gpt-4o-mini)
+    CLASSIFICATION_MODEL: LLM model for classification (default: gpt-6-luna)
     CLASSIFICATION_BASE_URL: Optional OpenAI-compatible endpoint
         (e.g. https://openrouter.ai/api/v1 for OpenRouter).
     CLASSIFICATION_API_KEY: API key paired with CLASSIFICATION_BASE_URL.
@@ -20,7 +20,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from falkordb import FalkorDB
@@ -43,7 +43,11 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 # (e.g. https://openrouter.ai/api/v1 for OpenRouter).
 CLASSIFICATION_BASE_URL = os.getenv("CLASSIFICATION_BASE_URL")
 CLASSIFICATION_API_KEY = os.getenv("CLASSIFICATION_API_KEY")
-CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-4o-mini")
+CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-6-luna")
+
+# These models take max_completion_tokens instead of max_tokens. Keep in step with
+# MemoryClassifier.MAX_COMPLETION_PREFIXES; tests/test_reclassify_with_llm.py checks it.
+MAX_COMPLETION_PREFIXES = ("o1", "o3", "o4", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6")
 
 # Valid memory types
 VALID_TYPES = {"Decision", "Pattern", "Preference", "Style", "Habit", "Insight", "Context"}
@@ -148,17 +152,27 @@ def _extract_json(text: str) -> dict:
 
 def classify_with_llm(
     openai_client: OpenAI, content: str, *, supports_json_mode: bool = False
-) -> tuple[str, float]:
-    """Classify memory type via OpenAI-compatible chat completion."""
+) -> Optional[tuple[str, float]]:
+    """Classify memory type via OpenAI-compatible chat completion.
+
+    Returns None when the call fails or the reply is unusable, so the caller can leave
+    the memory as it is.
+    """
     kwargs = dict(
         model=CLASSIFICATION_MODEL,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": content[:1000]},
         ],
-        temperature=0.3,
-        max_tokens=50,
     )
+    if CLASSIFICATION_MODEL.startswith(MAX_COMPLETION_PREFIXES):
+        kwargs["max_completion_tokens"] = 50
+        if CLASSIFICATION_MODEL.startswith("gpt-6-luna"):
+            # Reasoning tokens would otherwise use up the 50-token budget.
+            kwargs["extra_body"] = {"reasoning_effort": "none"}
+    else:
+        kwargs["max_tokens"] = 50
+        kwargs["temperature"] = 0.3
     # response_format=json_object is OpenAI-specific. Gate on the selected endpoint
     # (not the model name) — OpenRouter etc. may reject it even for gpt-* models.
     if supports_json_mode:
@@ -180,7 +194,7 @@ def classify_with_llm(
 
     except Exception as e:
         print(f"   ⚠️  Classification failed: {e}")
-        return "Context", 0.5
+        return None
 
 
 def update_memory_type(
@@ -351,9 +365,12 @@ def main():
     # Initialize OpenAI-compatible client (OpenAI or OpenRouter)
     endpoint_label = base_url or "https://api.openai.com/v1 (OpenAI default)"
     print(f"🤖 Initializing client (model: {model}, endpoint: {endpoint_label})")
-    openai_client = (
-        OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+    # Always pass an address. Without one the SDK reads OPENAI_BASE_URL itself, and a
+    # set-but-empty value makes every call fail.
+    client_base_url = (
+        base_url or (os.getenv("OPENAI_BASE_URL") or "").strip() or "https://api.openai.com/v1"
     )
+    openai_client = OpenAI(api_key=api_key, base_url=client_base_url)
     print("✅ Client ready\n")
 
     # Push --limit into Cypher for head sampling so we don't materialize the
@@ -377,17 +394,17 @@ def main():
     elif args.limit is not None and args.sample == "head":
         print(f"🎯 Capped at {len(memories)} memories (head, db-side LIMIT)\n")
 
-    # Estimate cost — the per-token figure below is OpenAI gpt-4o-mini pricing.
+    # Estimate cost — the per-token figure below is OpenAI gpt-6-luna pricing.
     # For other models / providers (OpenRouter, Azure, vLLM, …) actual cost
     # varies; surface the assumption so the confirmation prompt isn't misleading.
     tokens_per_memory = 370  # ~350 input + 20 output
     total_tokens = len(memories) * tokens_per_memory
-    estimated_cost = (total_tokens / 1_000_000) * 0.20  # OpenAI gpt-4o-mini blended rate
+    estimated_cost = (total_tokens / 1_000_000) * 0.12  # OpenAI gpt-6-luna blended rate
 
     pricing_basis = (
-        "OpenAI gpt-4o-mini pricing"
-        if base_url is None and model.startswith("gpt-4o-mini")
-        else f"OpenAI gpt-4o-mini pricing — actual cost depends on {model}"
+        "OpenAI gpt-6-luna pricing"
+        if base_url is None and model.startswith("gpt-6-luna")
+        else f"OpenAI gpt-6-luna pricing — actual cost depends on {model}"
     )
     print(f"💰 Estimated cost: ${estimated_cost:.4f} (~{estimated_cost * 100:.1f} cents)")
     print(f"   ({pricing_basis})")
@@ -417,21 +434,28 @@ def main():
         print(f"[{i}/{len(memories)}] {content_preview}")
 
         # Classify with LLM
-        new_type, new_confidence = classify_with_llm(
+        classification = classify_with_llm(
             openai_client, content, supports_json_mode=supports_json_mode
         )
-        type_counts[new_type] = type_counts.get(new_type, 0) + 1
-
-        print(f"   → {new_type} (confidence: {new_confidence:.2f})")
-
-        if args.dry_run:
-            success_count += 1
-            print(f"   🧪 (dry-run, not written)")
-        elif update_memory_type(falkor_client, qdrant_client, memory_id, new_type, new_confidence):
-            success_count += 1
-            print(f"   ✅ Updated")
-        else:
+        if classification is None:
+            # Keep type='Memory' so the next run picks this memory up again.
             failed_count += 1
+            print("   ⏭️  Left unchanged")
+        else:
+            new_type, new_confidence = classification
+            type_counts[new_type] = type_counts.get(new_type, 0) + 1
+            print(f"   → {new_type} (confidence: {new_confidence:.2f})")
+
+            if args.dry_run:
+                success_count += 1
+                print(f"   🧪 (dry-run, not written)")
+            elif update_memory_type(
+                falkor_client, qdrant_client, memory_id, new_type, new_confidence
+            ):
+                success_count += 1
+                print(f"   ✅ Updated")
+            else:
+                failed_count += 1
 
         # Progress update every 10
         if i % 10 == 0:

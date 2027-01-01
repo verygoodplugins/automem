@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from automem.utils.openai_endpoint import resolve_openai_base_url
+
 
 def init_openai(
     *,
@@ -24,11 +26,10 @@ def init_openai(
         return
 
     try:
-        openai_base_url = (get_env_fn("OPENAI_BASE_URL") or "").strip() or None
-        client_kwargs = {"api_key": api_key}
-        if openai_base_url:
-            client_kwargs["base_url"] = openai_base_url
-        state.openai_client = openai_cls(**client_kwargs)
+        state.openai_client = openai_cls(
+            api_key=api_key,
+            base_url=resolve_openai_base_url(get_env_fn("OPENAI_BASE_URL")),
+        )
         logger.info("OpenAI client initialized for memory type classification")
     except Exception:
         logger.exception("Failed to initialize OpenAI client")

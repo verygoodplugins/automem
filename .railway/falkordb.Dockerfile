@@ -1,5 +1,7 @@
 # FalkorDB with persistence and backup support
-FROM falkordb/falkordb:latest
+# Pinned on purpose: `latest` moved to the 6.0 Rust engine, which cannot load
+# a volume written by 4.x. Upgrade deliberately, after a backup.
+FROM falkordb/falkordb:v4.20.7
 
 # Add backup script
 COPY .railway/backup-falkordb.sh /usr/local/bin/backup-falkordb.sh

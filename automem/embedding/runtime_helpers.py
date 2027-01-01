@@ -22,7 +22,8 @@ def coerce_importance(value: Any) -> float:
         score = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("'importance' must be a number") from exc
-    if score < 0 or score > 1:
+    # Written this way round so that NaN, which fails every comparison, is rejected.
+    if not 0 <= score <= 1:
         raise ValueError("'importance' must be between 0 and 1")
     return score
 

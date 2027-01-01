@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from threading import Lock
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
@@ -34,7 +35,14 @@ from automem.config import (
     expand_relation_query_types,
     normalize_relation_type,
 )
-from automem.search.runtime_recall_helpers import _hydrate_vector_relations
+from automem.search import recall_timing as timing
+from automem.search.runtime_recall_helpers import (
+    _graph_keyword_search,
+    _hydrate_vector_relations,
+    _metadata_keyword_search,
+    _metadata_rows,
+)
+from automem.search.runtime_relations import fetch_relations_batch
 from automem.utils.graph import _serialize_node
 from automem.utils.scoring import active_score_weights
 from automem.utils.time import _parse_iso_datetime, query_has_temporal_intent, utc_now
@@ -333,6 +341,7 @@ def _fingerprint_content(content: str) -> Optional[str]:
     return cleaned
 
 
+@timing.measure("dedupe")
 def _dedupe_results(results: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], int]:
     """Dedupe by memory ID or content fingerprint, keeping highest-score/newest."""
     buckets: Dict[str, Dict[str, Any]] = {}
@@ -544,35 +553,33 @@ def _filter_inline_relation_state(
             relation["memory"] = {"id": memory_id} if memory_id else {}
 
 
+@timing.measure("state_read")
 def _query_state_replacements(
     graph: Any,
     ordered_ids: List[str],
     now: datetime,
     logger: Any,
+    terminal_ids: Set[str],
 ) -> Dict[str, Dict[str, Any]]:
     """Batch-load the first *active* replacement for each id via one supersession hop."""
     try:
         records = graph.query(
             """
-            MATCH (m:Memory)-[r]->(related:Memory)
-            WHERE m.id IN $ids AND type(r) IN $types
-            WITH m.id AS source_id, r, related
-            RETURN source_id,
-                   type(r) as relation_type,
-                   coalesce(
-                       r.strength,
-                       r.score,
-                       r.confidence,
-                       r.similarity,
-                       toFloat(r.count),
-                       0.0
-                   ) as strength,
-                   r.kind as relation_kind,
-                   related
+            MATCH (m:Memory)-[r:INVALIDATED_BY|EVOLVED_INTO]->(related:Memory)
+            WHERE m.id IN $ids
+            WITH m.id AS source_id, r, related,
+                 size((related)-[:INVALIDATED_BY|EVOLVED_INTO]->(:Memory)) AS successors
             ORDER BY source_id, coalesce(r.updated_at, related.timestamp) DESC
+            RETURN collect([source_id, type(r),
+                            coalesce(r.strength, r.score, r.confidence, r.similarity,
+                                     toFloat(r.count), 0.0),
+                            r.kind, related, successors]) AS replacements
             """,
-            {"ids": ordered_ids, "types": sorted(STATE_SUPPRESSING_RELATIONS)},
+            {"ids": ordered_ids},
         )
+        # One aggregate row avoids silently dropping supersessions when
+        # FalkorDB applies RESULTSET_SIZE to a combined candidate pool.
+        [[edges]] = records.result_set
     except Exception as exc:
         logger.exception(
             "Failed to load current-state replacements for %d memories", len(ordered_ids)
@@ -582,15 +589,7 @@ def _query_state_replacements(
         raise ServiceUnavailable("Current memory state could not be verified") from exc
 
     replacements: Dict[str, Dict[str, Any]] = {}
-    for row in getattr(records, "result_set", []) or []:
-        if len(row) >= 5:
-            source_id, relation_type, strength, relation_kind, related = row[:5]
-        elif len(row) >= 4:
-            source_id, relation_type, strength, related = row[:4]
-            relation_kind = None
-        else:  # pragma: no cover - defensive for malformed graph rows
-            continue
-
+    for source_id, relation_type, strength, relation_kind, related, successors in edges:
         source_id = str(source_id or "")
         if not source_id or source_id in replacements:
             continue
@@ -614,6 +613,8 @@ def _query_state_replacements(
         if kind:
             replacement["_state_relation"]["kind"] = kind
         replacements[source_id] = replacement
+        if successors == 0:
+            terminal_ids.add(replacement_id)
 
     return replacements
 
@@ -641,7 +642,11 @@ def _active_replacements_for_memories(
     if graph is None or not ordered_ids:
         return {}
 
-    replacements = _query_state_replacements(graph, ordered_ids, now, logger)
+    # Check for outgoing supersession edges in the same graph read.
+    # Only skip a hop proven empty. Keep the scope of this evidence to
+    # this lookup, after candidate filtering, never across pages or queries.
+    terminal_ids: Set[str] = set()
+    replacements = _query_state_replacements(graph, ordered_ids, now, logger, terminal_ids)
     if not replacements:
         # No first-hop replacement found: no extra chain queries fire.
         return replacements
@@ -658,11 +663,11 @@ def _active_replacements_for_memories(
             {
                 head_id
                 for head_id in (str(head.get("id") or "") for head in replacements.values())
-                if head_id and head_id not in hop_cache
+                if head_id and head_id not in hop_cache and head_id not in terminal_ids
             }
         )
         if frontier:
-            hop_results = _query_state_replacements(graph, frontier, now, logger)
+            hop_results = _query_state_replacements(graph, frontier, now, logger, terminal_ids)
             for head_id in frontier:
                 hop_cache[head_id] = hop_results.get(head_id)
 
@@ -690,6 +695,7 @@ def _active_replacements_for_memories(
     return replacements
 
 
+@timing.measure("state")
 def _apply_current_state_filter(
     *,
     results: List[Dict[str, Any]],
@@ -855,17 +861,21 @@ def _apply_current_state_filter(
 
 
 def _hydrate_missing_summaries_from_graph(
-    results: List[Dict[str, Any]], graph: Any, logger: Any
-) -> None:
-    """Attach existing graph summaries to result payloads that came from Qdrant."""
+    results: List[Dict[str, Any]], graph: Any, logger: Any, check_enrichment: bool = False
+) -> Set[str]:
+    """Read summaries and already-processed IDs together. Never expose the flags."""
     if graph is None or not results:
-        return
+        return set()
 
     results_by_id: Dict[str, Dict[str, Any]] = {}
     memory_ids: List[str] = []
     for result in results:
         memory = result.get("memory")
-        if not isinstance(memory, dict) or memory.get("summary"):
+        if not isinstance(memory, dict):
+            continue
+        if memory.get("summary") and not (
+            check_enrichment and not memory.get("enriched") and memory.get("content")
+        ):
             continue
         memory_id = _result_memory_id(result)
         if not memory_id or memory_id in results_by_id:
@@ -874,30 +884,35 @@ def _hydrate_missing_summaries_from_graph(
         memory_ids.append(memory_id)
 
     if not memory_ids:
-        return
+        return set()
 
     try:
         records = graph.query(
             """
             MATCH (m:Memory)
-            WHERE m.id IN $ids AND m.summary IS NOT NULL
-            RETURN m.id, m.summary
+            WHERE m.id IN $ids
+            RETURN collect([m.id, m.summary, m.enriched, m.processed]) AS details
             """,
             {"ids": memory_ids},
         )
     except Exception:
         logger.debug("Failed to hydrate recall summaries from graph", exc_info=True)
-        return
+        return set()
 
-    for row in getattr(records, "result_set", []) or []:
-        if len(row) < 2 or row[1] is None:
+    processed = set()
+    for row in records.result_set[0][0] if records.result_set else ():
+        if len(row) < 2:
             continue
-        result = results_by_id.get(str(row[0] or ""))
-        if result is None:
+        key = str(row[0] or "")
+        if len(row) >= 4 and (row[2] or row[3]):
+            processed.add(key)
+        result = results_by_id.get(key)
+        if result is None or row[1] is None or (result.get("memory") or {}).get("summary"):
             continue
         memory = dict(result.get("memory") or {})
         memory["summary"] = row[1]
         result["memory"] = memory
+    return processed
 
 
 def _apply_scope_fallback(
@@ -959,17 +974,18 @@ def _apply_scope_fallback(
     scoped_ids = {_result_memory_id(res) for res in results}
     scoped_ids.discard("")
     try:
-        fallback_matches = vector_search(
-            qdrant_client,
-            graph,
-            fallback_query,
-            embedding_param,
-            min(limit * 2, recall_max_limit),
-            set(scoped_ids),  # copy: vector_search mutates its seen set
-            None,  # lifting the tag scope is the point of the fallback
-            tag_mode,
-            tag_match,
-        )
+        with timing.measure("fallback_vector"):
+            fallback_matches = vector_search(
+                qdrant_client,
+                graph,
+                fallback_query,
+                embedding_param,
+                min(limit * 2, recall_max_limit),
+                set(scoped_ids),  # copy: vector_search mutates its seen set
+                None,  # lifting the tag scope is the point of the fallback
+                tag_mode,
+                tag_match,
+            )
     except Exception:
         logger.exception("Scope-fallback vector search failed")
         return []
@@ -1222,6 +1238,7 @@ def _result_matches_context_priority(result: Dict[str, Any], profile: Dict[str, 
     return False
 
 
+@timing.measure("priority")
 def _inject_priority_memories(
     results: List[Dict[str, Any]],
     graph: Any,
@@ -1854,6 +1871,9 @@ def _expand_related_memories(
 # Share a bounded pool across requests. Threads start on the first multi-query call.
 _query_pool = ThreadPoolExecutor(max_workers=RECALL_QUERY_WORKERS, thread_name_prefix="recall")
 _pool_available = Lock()
+# A speculative scan must not take capacity from multi-query requests.
+_metadata_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="recall-metadata")
+_metadata_slot = Lock()
 
 
 @dataclass
@@ -1870,11 +1890,20 @@ def _load_in_order(
     queries: List[str], load: Callable[[str], _QueryCandidates]
 ) -> Iterable[_QueryCandidates]:
     """Bound queued work per request and finish all reads before unwinding Flask."""
+
+    def run(query: str, submitted: float) -> _QueryCandidates:
+        if trace is not None:
+            trace.observe("worker_wait", submitted)
+        return load(query)
+
+    trace = timing.active()
     for offset in range(0, len(queries), RECALL_QUERY_WORKERS):
         batch = queries[offset : offset + RECALL_QUERY_WORKERS]
         # A slow provider must not queue unrelated requests behind its retries.
         # Reserve one whole batch or keep this request on its original serial path.
         if len(batch) == 1 or not _pool_available.acquire(blocking=False):
+            if len(batch) > 1 and trace is not None:
+                trace.increment("busy_batches")
             for query in batch:
                 yield load(query)
             continue
@@ -1882,7 +1911,9 @@ def _load_in_order(
         futures = []
         try:
             for query in batch:
-                futures.append(_query_pool.submit(copy_context().run, load, query))
+                futures.append(
+                    _query_pool.submit(copy_context().run, run, query, time.perf_counter())
+                )
         finally:
             # Even a partial submission must finish before the request can unwind.
             wait(futures)
@@ -1891,6 +1922,7 @@ def _load_in_order(
             yield future.result()
 
 
+@timing.collect()
 def handle_recall(
     get_memory_graph: Callable[[], Any],
     get_qdrant_client: Callable[[], Any],
@@ -1926,8 +1958,15 @@ def handle_recall(
     jit_enrich_fn: Optional[Callable[[str, Dict[str, Any]], Optional[Dict[str, Any]]]] = None,
     metadata_keyword_search: Optional[Callable[..., List[Dict[str, Any]]]] = None,
     original_text_search: Optional[Callable[..., List[Dict[str, Any]]]] = None,
+    batch_relations: Optional[Callable[..., Any]] = None,
 ):
-    query_start = time.perf_counter()
+    # Bind once for both primary and priority lookups. Custom search functions
+    # retain their existing signature and own their relationship loading.
+    if graph_keyword_search is _graph_keyword_search and batch_relations is not None:
+        graph_keyword_search = partial(graph_keyword_search, batch_relations=batch_relations)
+
+    trace = timing.current()
+    query_start = trace.cursor
     query_text = (request.args.get("query") or "").strip()
     multi_queries = _split_multi_value(
         request.args.getlist("queries") or request.args.get("queries")
@@ -2172,7 +2211,7 @@ def handle_recall(
         mid = str(result.get("id") or mem.get("id") or mem.get("memory_id") or "")
         return (primary, secondary, mid)
 
-    def _load_candidates(query_str: str) -> _QueryCandidates:
+    def _load_primary(query_str: str) -> _QueryCandidates:
         """Independent reads only. Keep state replacements and ranking on the request thread."""
         language_hint = _detect_language_hint(
             language_hint_param, context_label, query_str, active_path
@@ -2189,7 +2228,7 @@ def handle_recall(
         local_results: List[Dict[str, Any]] = []
         vector_matches: List[Dict[str, Any]] = []
         vector_seen: set[str] = set()
-        vector_ms = metadata_ms = 0.0
+        vector_ms = 0.0
 
         if qdrant_client is not None:
             # Over-fetch vector candidates so the richer final scoring
@@ -2247,38 +2286,89 @@ def handle_recall(
             )
             local_results.extend(graph_matches[:remaining_slots])
 
+        return _QueryCandidates(
+            query_str, local_results, context_profile, len(vector_matches), vector_ms, 0.0
+        )
+
+    @timing.measure("candidate")
+    def _load_candidates(query_str: str) -> _QueryCandidates:
         if (
-            graph is not None
-            and metadata_keyword_search is not None
-            and query_str
-            and RECALL_METADATA_SEARCH_ENABLED
+            graph is None
+            or metadata_keyword_search is None
+            or not query_str
+            or not RECALL_METADATA_SEARCH_ENABLED
         ):
-            metadata_slots = max(1, min(per_query_limit, 10))
-            metadata_upgrade_ids = {
-                memory_id
-                for memory_id in (_result_memory_id(result) for result in local_results)
-                if memory_id
-            }
+            return _load_primary(query_str)
+
+        metadata_slots = max(1, min(per_query_limit, 10))
+
+        def scan() -> Tuple[List[Any], float]:
+            trace.observe("prefetch_wait", submitted)
             started = time.perf_counter()
-            metadata_matches = metadata_keyword_search(
+            rows = _metadata_rows(
                 graph,
                 query_str,
                 metadata_slots,
-                set(metadata_upgrade_ids),
-                start_time=start_time,
-                end_time=end_time,
-                tag_filters=tag_filters,
-                tag_mode=tag_mode,
-                tag_match=tag_match,
-                exclude_tags=exclude_tags,
-                include_seen_ids=metadata_upgrade_ids,
+                start_time,
+                end_time,
+                tag_filters,
+                tag_mode,
+                tag_match,
+                prefetch=True,
             )
-            metadata_ms = (time.perf_counter() - started) * 1000
-            local_results.extend(metadata_matches)
+            return rows, (time.perf_counter() - started) * 1000
 
-        return _QueryCandidates(
-            query_str, local_results, context_profile, len(vector_matches), vector_ms, metadata_ms
+        # Only the built-in graph scan is independent. Wait for vector IDs
+        # before scoring upgrades, limiting the results or loading relations.
+        # Multi-query requests already use the worker pool, never nest jobs.
+        prepared = {}
+        if (
+            len(queries_to_run) == 1
+            and RECALL_QUERY_WORKERS > 1
+            and qdrant_client is not None
+            and not embedding_param
+            and query_str != "*"
+            and metadata_keyword_search is _metadata_keyword_search
+            and _metadata_slot.acquire(blocking=False)
+        ):
+            try:
+                submitted = time.perf_counter()
+                future = _metadata_pool.submit(copy_context().run, scan)
+                try:
+                    candidates = _load_primary(query_str)
+                finally:
+                    wait([future])
+                prepared["prefetched_rows"], candidates.metadata_ms = future.result()
+            finally:
+                _metadata_slot.release()
+        else:
+            candidates = _load_primary(query_str)
+
+        local_results = candidates.results
+        metadata_upgrade_ids = {
+            memory_id
+            for memory_id in (_result_memory_id(result) for result in local_results)
+            if memory_id
+        }
+        started = time.perf_counter()
+        metadata_matches = metadata_keyword_search(
+            graph,
+            query_str,
+            metadata_slots,
+            set(metadata_upgrade_ids),
+            start_time=start_time,
+            end_time=end_time,
+            tag_filters=tag_filters,
+            tag_mode=tag_mode,
+            tag_match=tag_match,
+            exclude_tags=exclude_tags,
+            include_seen_ids=metadata_upgrade_ids,
+            **prepared,
         )
+        candidates.metadata_ms += (time.perf_counter() - started) * 1000
+        local_results.extend(metadata_matches)
+
+        return candidates
 
     def _rank_query(candidates: _QueryCandidates) -> Tuple[List[Dict[str, Any]], bool]:
         query_str = candidates.query
@@ -2300,20 +2390,21 @@ def handle_recall(
                 # the original channel has compared their lexical evidence.
                 return _filter_current_and_record(candidates, dedupe_replacements=False)
 
-            original_matches = original_text_search(
-                graph,
-                query_str,
-                per_query_limit,
-                set(existing_ids),
-                start_time=start_time,
-                end_time=end_time,
-                tag_filters=tag_filters,
-                tag_mode=tag_mode,
-                tag_match=tag_match,
-                exclude_tags=exclude_tags,
-                include_seen_ids=existing_ids,
-                candidate_filter=filter_original_state,
-            )
+            with timing.measure("original_text"):
+                original_matches = original_text_search(
+                    graph,
+                    query_str,
+                    per_query_limit,
+                    set(existing_ids),
+                    start_time=start_time,
+                    end_time=end_time,
+                    tag_filters=tag_filters,
+                    tag_mode=tag_mode,
+                    tag_match=tag_match,
+                    exclude_tags=exclude_tags,
+                    include_seen_ids=existing_ids,
+                    candidate_filter=filter_original_state,
+                )
             local_results.extend(original_matches)
 
         local_seen.update(
@@ -2341,6 +2432,7 @@ def handle_recall(
         query_tokens = extract_keywords(query_str.lower()) if query_str else []
 
         def _rank_local_results(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+            scoring_start = time.perf_counter()
             for result in results:
                 final_score, components = compute_metadata_score(
                     result,
@@ -2355,6 +2447,7 @@ def handle_recall(
                     result["original_score"] = result.get("score", 0.0)
                 result["score"] = final_score
 
+            trace.observe("score", scoring_start)
             ranked = [
                 res
                 for res in results
@@ -2493,7 +2586,9 @@ def handle_recall(
     total_vector_matches = 0
 
     max_vector_ms = max_metadata_ms = 0.0
+    trace.checkpoint("setup")
     for candidates in _load_in_order(queries_to_run, _load_candidates):
+        trace.checkpoint("load")
         single_results, injected = _rank_query(candidates)
         aggregated_results.extend(single_results)
         total_vector_matches += candidates.vector_count
@@ -2502,6 +2597,7 @@ def handle_recall(
         if any_context_profile is None:
             any_context_profile = candidates.profile
         any_context_injected = any_context_injected or injected
+        trace.checkpoint("rank")
 
     deduped_results, dedup_removed = _dedupe_results(aggregated_results)
     if sort_param == "score":
@@ -2514,6 +2610,7 @@ def handle_recall(
         deduped_results, any_context_profile, limit, priority_aliases=state_priority_aliases
     )
 
+    trace.checkpoint("merge")
     # Graph expansion feature (from upstream branch)
     seed_results = list(deduped_results)
     expansion_results: List[Dict[str, Any]] = []
@@ -2588,6 +2685,7 @@ def handle_recall(
         ]
         results = seed_results + expansion_results + entity_expansion_results
 
+    trace.checkpoint("expand")
     state_filter_info: Optional[Dict[str, Any]] = None
     if current_only:
         results = _filter_current_and_record(results)
@@ -2732,9 +2830,10 @@ def handle_recall(
             logger=logger,
         )
 
+    trace.checkpoint("select")
     # Hydrate vector relations after trimming/selection so over-fetched candidates
     # do not fan out into graph relation queries before most of them are dropped.
-    _hydrate_vector_relations(graph, results, logger)
+    _hydrate_vector_relations(graph, results, logger, batch_relations)
 
     inline_scope_enabled = expand_respect_tags and bool(tag_filters or exclude_tags)
     if current_only or inline_scope_enabled:
@@ -2750,8 +2849,12 @@ def handle_recall(
             exclude_tags=exclude_tags if inline_scope_enabled else None,
         )
 
+    trace.checkpoint("relations")
     # Hydrate after scope-fallback fills so appended results get summaries too
-    _hydrate_missing_summaries_from_graph(results, graph, logger)
+    processed = _hydrate_missing_summaries_from_graph(
+        results, graph, logger, jit_enrich_fn is not None
+    )
+    trace.checkpoint("summaries")
 
     # JIT-enrich unenriched memories inline (cheap: entities + summary ~50ms each)
     jit_enriched_count = 0
@@ -2760,12 +2863,17 @@ def handle_recall(
             mem = result.get("memory") or {}
             mem_id = mem.get("id") or result.get("id") or mem.get("memory_id") or mem.get("uuid")
             if not mem.get("enriched") and mem_id and mem.get("content"):
+                if str(mem_id) in processed:
+                    trace.increment("enrichment_skipped")
+                    continue
+                # Preserve the last-moment check for writes and failed batch reads.
                 updated = jit_enrich_fn(str(mem_id), mem)
                 if updated:
                     result["memory"] = updated
                     result["jit_enriched"] = True
                     jit_enriched_count += 1
 
+    trace.checkpoint("enrich")
     # Entity identity injection: look up Entity nodes for entities in query/results
     entity_identities: List[Dict[str, Any]] = []
     if graph is not None and (query_text or results):
@@ -2805,6 +2913,7 @@ def handle_recall(
         except Exception:
             logger.debug("Entity identity injection failed")
 
+    trace.checkpoint("identity")
     for result in results:
         result.pop("_current_state_checked", None)
 
@@ -2899,7 +3008,7 @@ def handle_recall(
             "adaptive_floor": score_floor_applied,
             "filtered_count": score_filtered_count,
         }
-    response["query_time_ms"] = round((time.perf_counter() - query_start) * 1000, 2)
+    response["query_time_ms"] = round((trace.checkpoint("response") - query_start) * 1000, 2)
     if entity_identities:
         response["entities"] = entity_identities
     if any_context_profile:
@@ -2916,8 +3025,10 @@ def handle_recall(
         extra={
             "results": len(deduped_results),
             "latency_ms": response["query_time_ms"],
+            **trace.fields(),
+            "jit_count": jit_enriched_count,
             "query_count": len(queries_to_run),
-            "max_vector_ms": round(max_vector_ms, 2),
+            "max_vector_ms": round(max(max_vector_ms, trace.work["fallback_vector_max_ms"]), 2),
             "max_metadata_ms": round(max_metadata_ms, 2),
             "vector_enabled": qdrant_client is not None,
             "vector_matches": total_vector_matches,
@@ -3008,6 +3119,12 @@ def create_recall_blueprint(
 ) -> Blueprint:
     bp = Blueprint("recall", __name__)
 
+    def hydrate_batch(graph: Any, ids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+        # Inline edges use the configured limit, independent of expansion options.
+        return fetch_relations_batch(
+            graph, ids, relation_limit, serialize_node, summarize_relation_node
+        )
+
     @bp.route("/recall", methods=["GET"])
     def recall_memories() -> Any:
         return handle_recall(
@@ -3038,6 +3155,7 @@ def create_recall_blueprint(
             jit_enrich_fn=jit_enrich_fn,
             metadata_keyword_search=metadata_keyword_search,
             original_text_search=original_text_search,
+            batch_relations=hydrate_batch if serialize_node and summarize_relation_node else None,
         )
 
     @bp.route("/startup-recall", methods=["GET"])

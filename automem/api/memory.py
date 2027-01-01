@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Set
 from flask import Blueprint, abort, jsonify, request
 from flask.typing import ResponseReturnValue
 
+from automem.api.inline_associations import plan_inline_store
 from automem.api.stream import emit_event, preview_text
 from automem.config import (
     CLASSIFICATION_MODEL,
@@ -17,6 +18,7 @@ from automem.config import (
     MEMORY_SUMMARY_TARGET_LENGTH,
     normalize_memory_type,
 )
+from automem.stores.metadata_index import label_clause, projection
 from automem.stores.vector_payload import build_qdrant_payload, content_fingerprint
 from automem.utils.entity_extraction import _slugify
 from automem.utils.text import should_summarize_content, summarize_content
@@ -38,6 +40,7 @@ _BATCH_GRAPH_FIELDS = (
     "updated_at",
     "last_accessed",
     "metadata",
+    "metadata_values_v2",
     "t_valid",
     "t_invalid",
 )
@@ -669,6 +672,16 @@ def create_memory_blueprint_full(
         if not content:
             abort(400, description="'content' is required")
 
+        inline = plan_inline_store(payload, authorable_relations)
+        graph = None
+        if inline:
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
+
         # The retrieval sidecar indexes the original request body, even when the
         # stored content is subsequently summarized.
         original_search_text = content
@@ -719,8 +732,7 @@ def create_memory_blueprint_full(
         tags_lower = [t.strip().lower() for t in tags if isinstance(t, str) and t.strip()]
         tag_prefixes = compute_tag_prefixes(tags_lower)
         importance = coerce_importance(payload.get("importance"))
-        # Always generate server-side UUID to prevent collision/overwrite attacks
-        memory_id = str(uuid.uuid4())
+        memory_id = inline.memory_id if inline else str(uuid.uuid4())
 
         metadata_raw = payload.get("metadata")
         if metadata_raw is None:
@@ -767,9 +779,10 @@ def create_memory_blueprint_full(
         except ValueError as exc:
             abort(400, description=str(exc))
 
-        graph = get_memory_graph()
         if graph is None:
-            abort(503, description="FalkorDB is unavailable")
+            graph = get_memory_graph()
+            if graph is None:
+                abort(503, description="FalkorDB is unavailable")
 
         created_at = payload.get("timestamp")
         if created_at:
@@ -800,7 +813,8 @@ def create_memory_blueprint_full(
 
         try:
             graph_result = graph.query(
-                """
+                (inline.targets if inline else "")
+                + """
                 MERGE (m:Memory {id: $id})
                 ON CREATE SET
                     m.content = $content,
@@ -816,7 +830,11 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
+                    m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
+                """
+                + (inline.guard if inline else "")
+                + """
                 SET m.content = $content,
                     m.original_search_text = $original_search_text,
                     m.timestamp = $timestamp,
@@ -830,11 +848,17 @@ def create_memory_blueprint_full(
                     m.updated_at = $updated_at,
                     m.last_accessed = $last_accessed,
                     m.metadata = $metadata,
+                    m.metadata_values_v2 = $metadata_values_v2,
                     m.processed = false
                 SET m:MemoryOriginalText
+                """
+                + label_clause("m")
+                + (inline.edges if inline else "")
+                + """
                 RETURN m
                 """,
                 {
+                    **({**inline.params, "edge_time": utc_now()} if inline else {}),
                     "id": memory_id,
                     "content": content,
                     "original_search_text": original_search_text,
@@ -849,11 +873,19 @@ def create_memory_blueprint_full(
                     "updated_at": updated_at,
                     "last_accessed": last_accessed,
                     "metadata": metadata_json,
+                    "metadata_values_v2": projection(metadata_json),
                 },
             )
         except Exception:
             logger.exception("Failed to persist memory in FalkorDB")
             abort(500, description="Failed to store memory in FalkorDB")
+
+        if inline and getattr(graph_result, "result_set", None) == []:
+            # A concurrent request may have won the key since our first read.
+            replay = inline.replay(graph, get_qdrant_client, collection_name)
+            if replay:
+                return jsonify(replay), 200
+            abort(404, description="One or more association targets do not exist")
 
         if not _memory_write_confirmed(graph_result, memory_id):
             logger.error("FalkorDB store returned no memory row for %s", memory_id)
@@ -900,6 +932,15 @@ def create_memory_blueprint_full(
                         collection_name,
                     )
                     qdrant_result = "failed"
+            if inline and "digest" in inline.params:
+                try:
+                    graph.query(
+                        "MATCH (m:Memory {id:$id}) WHERE m.inline_attempt = $attempt "
+                        "REMOVE m.inline_pending",
+                        {"id": memory_id, "attempt": inline.params["attempt"]},
+                    )
+                except Exception:
+                    logger.exception("Could not clear pending vector write for %s", memory_id)
         elif qdrant_client is not None:
             enqueue_embedding(memory_id, content)
             embedding_status = "queued"
@@ -922,6 +963,9 @@ def create_memory_blueprint_full(
             "last_accessed": last_accessed,
             "query_time_ms": round((time.perf_counter() - query_start) * 1000, 2),
         }
+
+        if inline:
+            response["associations"] = inline.outcomes
 
         # Include summarization info in response
         if original_content:
@@ -1036,6 +1080,19 @@ def create_memory_blueprint_full(
         current_search_text = current_properties.get("original_search_text")
 
         new_content = payload.get("content", current.get("content"))
+        if "content" in payload:
+            if new_content is not None and not isinstance(new_content, str):
+                abort(400, description="'content' must be a string")
+            # Store the same trimmed text that is checked here, as POST does.
+            new_content = (new_content or "").strip()
+            if not new_content:
+                abort(400, description="'content' is required")
+            if len(new_content) > MEMORY_CONTENT_HARD_LIMIT:
+                abort(
+                    400,
+                    description=f"Content exceeds maximum length of {MEMORY_CONTENT_HARD_LIMIT} characters "
+                    f"({len(new_content)} provided). Please split into smaller memories or summarize.",
+                )
         content_changed = new_content != current.get("content")
         current_metadata = parse_metadata_field(current.get("metadata"))
         tags = normalize_tag_list(payload.get("tags", current.get("tags")))
@@ -1046,11 +1103,17 @@ def create_memory_blueprint_full(
             tags = [tag for tag in tags if tag not in derived_tags]
         tags_lower = [t.strip().lower() for t in tags if isinstance(t, str) and t.strip()]
         tag_prefixes = compute_tag_prefixes(tags_lower)
-        importance = payload.get("importance", current.get("importance"))
+        importance = current.get("importance")
+        if "importance" in payload:
+            importance = coerce_importance(payload["importance"])
         memory_type = payload.get("type", current.get("type"))
         if "type" in payload:
             memory_type = _explicit_memory_type(payload["type"], logger)
-        confidence = payload.get("confidence", current.get("confidence"))
+        confidence = current.get("confidence")
+        if "confidence" in payload:
+            confidence = payload["confidence"]
+            if confidence is not None:
+                confidence = coerce_importance(confidence)
         timestamp = payload.get("timestamp", current.get("timestamp"))
         t_valid = payload.get("t_valid", current.get("t_valid"))
         t_invalid = payload.get("t_invalid", current.get("t_invalid"))
@@ -1133,6 +1196,7 @@ def create_memory_blueprint_full(
                 m.t_valid = $t_valid,
                 m.t_invalid = $t_invalid,
                 m.metadata = $metadata,
+                m.metadata_values_v2 = $metadata_values_v2,
                 m.updated_at = $updated_at,
                 m.last_accessed = $last_accessed
         """
@@ -1152,10 +1216,15 @@ def create_memory_blueprint_full(
                 "enriched_at": None,
                 "processed": False,
             }
-        update_query += """
+        update_query += (
+            """
             SET m:MemoryOriginalText
+                """
+            + label_clause("m")
+            + """
             RETURN m
         """
+        )
 
         graph.query(
             update_query,
@@ -1173,6 +1242,7 @@ def create_memory_blueprint_full(
                 "t_valid": t_valid,
                 "t_invalid": t_invalid,
                 "metadata": metadata_json,
+                "metadata_values_v2": projection(metadata_json),
                 "updated_at": updated_at,
                 "last_accessed": last_accessed,
             },
@@ -1490,6 +1560,9 @@ def create_memory_blueprint_full(
         if not isinstance(payload, dict):
             abort(400, description="JSON body with 'memories' array required")
 
+        single_only = {"associations", "idempotency_key"}
+        if single_only.intersection(payload):
+            abort(400, description="Inline associations require POST /memory")
         memories_input = payload.get("memories", [])
         if not isinstance(memories_input, list) or len(memories_input) == 0:
             abort(400, description="'memories' must be a non-empty array")
@@ -1502,6 +1575,8 @@ def create_memory_blueprint_full(
             if not isinstance(mem, dict):
                 abort(400, description=f"Memory at index {i} must be an object")
 
+            if single_only.intersection(mem):
+                abort(400, description="Inline associations require POST /memory")
             content = (mem.get("content") or "").strip()
             if not content:
                 abort(400, description=f"Memory at index {i} missing 'content'")
@@ -1557,6 +1632,22 @@ def create_memory_blueprint_full(
                         mem["timestamp"],
                     )
 
+            t_valid_raw = mem.get("t_valid")
+            t_valid: Optional[str] = None
+            if t_valid_raw is not None and t_valid_raw != "":
+                try:
+                    t_valid = normalize_timestamp(t_valid_raw)
+                except ValueError as exc:
+                    abort(400, description=f"Memory at index {i} has invalid t_valid: {exc}")
+
+            t_invalid_raw = mem.get("t_invalid")
+            t_invalid: Optional[str] = None
+            if t_invalid_raw is not None and t_invalid_raw != "":
+                try:
+                    t_invalid = normalize_timestamp(t_invalid_raw)
+                except ValueError as exc:
+                    abort(400, description=f"Memory at index {i} has invalid t_invalid: {exc}")
+
             metadata_raw = mem.get("metadata")
             metadata = dict(metadata_raw) if isinstance(metadata_raw, dict) else {}
             if original_content:
@@ -1588,11 +1679,10 @@ def create_memory_blueprint_full(
                     "updated_at": created_at,
                     "last_accessed": created_at,
                     "metadata": metadata_json,
+                    "metadata_values_v2": projection(metadata_json),
                     "metadata_dict": metadata,
-                    # t_valid/t_invalid: not accepted in batch endpoint.
-                    # Optimised for benchmark ingestion; use POST /memory for full support.
-                    "t_valid": created_at,
-                    "t_invalid": None,
+                    "t_valid": t_valid or created_at,
+                    "t_invalid": t_invalid,
                 }
             )
 
@@ -1650,8 +1740,12 @@ def create_memory_blueprint_full(
                     node.updated_at = m.updated_at,
                     node.last_accessed = m.last_accessed,
                     node.metadata = m.metadata,
+                    node.metadata_values_v2 = m.metadata_values_v2,
                     node.processed = false
                 SET node:MemoryOriginalText
+                """
+                + label_clause("node")
+                + """
                 RETURN node.id
                 """,
                 {

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Union
 from openai import OpenAI
 
 from automem.embedding.provider import EmbeddingProvider
+from automem.utils.openai_endpoint import resolve_openai_base_url
 
 logger = logging.getLogger(__name__)
 
@@ -58,21 +59,21 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             timeout: Request timeout in seconds (default 30).
             max_retries: Maximum number of retries (default 2).
             base_url: Optional base URL for an OpenAI-compatible API.
-                      When *None* the OpenAI SDK falls back to the
-                      ``OPENAI_BASE_URL`` env var, then ``https://api.openai.com/v1``.
+                      When blank, the ``OPENAI_BASE_URL`` env var is used, then
+                      ``https://api.openai.com/v1``.
 
         Raises:
             Exception: If client initialization fails.
         """
-        env_base_url = os.getenv("OPENAI_BASE_URL") or None
-        effective_base_url = base_url or env_base_url
+        effective_base_url = resolve_openai_base_url(
+            (base_url or "").strip() or os.getenv("OPENAI_BASE_URL")
+        )
         client_kwargs: Dict[str, Any] = {
             "api_key": api_key,
             "timeout": timeout,
             "max_retries": max_retries,
+            "base_url": effective_base_url,
         }
-        if effective_base_url is not None:
-            client_kwargs["base_url"] = effective_base_url
         self.client = OpenAI(**client_kwargs)
         self.model = model
         self._dimension = dimension
@@ -83,7 +84,7 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
             "(model=%s, dimensions=%d, base_url=%s, send_dimensions=%s, timeout=%.1fs, retries=%d)",
             model,
             dimension,
-            effective_base_url or "(default: api.openai.com)",
+            effective_base_url,
             self._send_dimensions,
             timeout,
             max_retries,

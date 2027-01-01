@@ -195,7 +195,7 @@ def test_persist_full_consolidation_does_not_advance_skipped_identity() -> None:
     assert "full_last_run" in control_updates
 
 
-def test_get_openai_client_omits_whitespace_base_url(
+def test_get_openai_client_replaces_whitespace_base_url(
     monkeypatch: pytest.MonkeyPatch,
     dummy_graph,
 ) -> None:
@@ -214,7 +214,7 @@ def test_get_openai_client_omits_whitespace_base_url(
     client = MemoryConsolidator(dummy_graph)._get_openai_client()
 
     assert client is not None
-    assert calls == [{"api_key": "test-key"}]
+    assert calls == [{"api_key": "test-key", "base_url": "https://api.openai.com/v1"}]
 
 
 def build_forgetting_rows() -> List[List[Any]]:

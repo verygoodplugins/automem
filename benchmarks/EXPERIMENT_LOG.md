@@ -143,6 +143,28 @@ Detailed experiment history:
 | 2026-11-13 | `VOYAGE_INPUT_TYPES=query` default (no judge) | develop `2a52c48` + PR #289 | -- | **78.31% → 78.44% (+0.13)** | -- | -- | Evidence-assisted diagnostic, not QA accuracy (see the 2026-11-14 relabel). automem-evals gated-flag sweep, Voyage `voyage-4` 1024d, LoCoMo10 categories 1-4 (1,542 questions), same-stack `off` vs `query`: 15 gained / 13 lost (sign p = 0.85), equal to the drift-repeat floor. BEAM 100K keyword-bag source MRR@10 +0.020 (95% CI +0.009, +0.032). Details below. |
 | 2026-11-14 | Relabel (no new run) | docs/benchmark-claims-accuracy | -- | -- | -- | -- | Every LoCoMo-mini and LoCoMo-full score in this table is an **evidence-assisted diagnostic, not QA accuracy**. `tests/benchmarks/test_locomo.py` fetches the gold evidence dialogs by ID for categories 1-4 and scores answer overlap against them, and the category-5 judge sees them too. Use these columns only for regression deltas between runs of this harness. The harness now prints and stores this label; scoring is unchanged. → [details](#2026-11-14-locomo-harness-evidence-assisted-diagnostic-not-qa-accuracy) |
 | 2026-12-28 | Parallel recall (no judge) | main `d8cdaa0` / `perf/parallel-recall` based on `ac91e16` | **194/235 both** | -- | -- | -- | Voyage 4, isolated mini snapshots. Used `--scope-prefix conversation` to match legacy snapshot tags. All 304 verdicts and result counts agreed, including 69 skipped questions. On the candidate, 12 paired three-query requests with `limit=5` and 1 vs 3 workers had median server times of 832 vs 340 ms. All top-five IDs matched in order, and 11/12 were faster. |
+| 2026-12-28 | Overlap single-query metadata reads (no judge) | main `d8cdaa0` / `perf/overlap-metadata-recall` based on `c7466df` | **194/235 both** | -- | -- | -- | Voyage 4 and `--scope-prefix conversation` on isolated mini snapshots. All 304 verdicts and result counts agreed, including 69 skipped questions. Replaying six pairs of synthetic vector and metadata delays saved a median 334 ms. This optimistic estimate treats the entire metadata stage as parallelizable. Only the graph scan can actually overlap. |
+| 2026-12-30 | Metadata value scoring (#369 subset) | main `d8cdaa0` / `fix/metadata-scoring-only` on `beea989` | **193/235 both** | **1211/1542** initial combined vs 1210/1542 on #372 | -- | -- | Isolated LoCoMo-mini, local Voyage 4 Nano queries on the 1024d snapshot, no judge, 69 skipped. Candidate in shadow mode. The targeted field and token tests cover relevance directly. The initial combined shadow run (tree `bbdeb88`, before review refinements) changed one verdict and no result counts with 444 unjudged skips. See the PR for the final full comparison. LongMemEval metadata-only check had zero score differences on 1,428 sessions from 30 questions (no direct hits or paid judge). |
+| 2026-12-30 | Searchable metadata values | `perf/searchable-metadata-values` based on `83801e7` | **193/235 both** vs main `d8cdaa0` | **1210/1542** vs 1209/1542 on #370 | -- | -- | LoCoMo evidence diagnostic with conversation scope and local Voyage 4 Nano. All 304 mini verdicts and counts matched (69 unjudged skips, 456 local queries each). Full run on `2fc3fbc` had 444 unjudged skips, 7 verdict changes and identical result counts. A separate paired scan/index check on the full snapshot found zero direct ranked metadata hits in either arm across all 1,986 questions, so use synthetic cases to evaluate metadata quality. |
+| 2026-12-30 | Selective metadata refresh | main `d8cdaa0` / `perf/metadata-selective-refresh` based on `4f75b56` | **193/235 both** | -- | -- | -- | LoCoMo-mini with conversation scope and local Voyage 4 Nano query embeddings. The scan on main and the guarded index on the branch agreed on all 304 verdicts and result counts. The diagnostic skipped 69 questions without a judge. Both runs issued 456 local embeddings. |
+| 2026-12-29 | Inline metadata scan | main `d8cdaa0` / `perf/inline-metadata-scoring` based on `baeecd4` | **193/235 both** | -- | -- | -- | Replayed the same local Voyage 4 Nano query vectors on the Voyage 4 mini snapshot with conversation scope. All 304 verdicts and result counts agreed, including 69 skipped without a judge. Direct comparison to `baeecd4` at limit 5 matched ordered IDs and scores on 304/304 mini and 1,986/1,986 full graph scans. Median scan went from 5.09 to 4.53 ms on mini and 6.97 to 6.50 ms on full. Aggregate before filtering misses to protect tied cutoffs. |
+| 2026-12-30 | Batch keyword and trending relationships | main `d8cdaa0` / `perf/batch-keyword-relations` on `beea989` | **193/235 both** | **1211/1542** initial combined vs 1210/1542 on #372 | -- | -- | Isolated LoCoMo-mini, local Voyage 4 Nano queries on the 1024d snapshot, no judge, 69 skipped. Candidate in shadow mode. Ordered edge parity tested separately on FalkorDB. The initial combined shadow run (tree `bbdeb88`, before review refinements) changed one verdict and no result counts with 444 unjudged skips. See the PR for the final full comparison. |
+| 2026-12-29 | Batch recall graph reads | main `d8cdaa0` / `perf/batch-recall-reads` based on `f856b83` | **193/235 both** | -- | -- | -- | LoCoMo-mini with local Voyage 4 Nano queries, the Voyage 4 snapshot and conversation scope. All 304 verdicts and result counts agreed, including 69 questions skipped without a judge. Both builds completed 456 local embeddings. |
+
+### 2026-12-29 Voyage 4 Nano query trial
+
+On the isolated LoCoMo-mini Voyage 4 snapshot, main `d8cdaa0` with replayed
+Nano query vectors and the live local Nano candidate with #355 both scored
+193/235. All 304 verdicts and result counts agreed, including 69 questions
+skipped without a judge. The candidate performed 456 local embeddings over
+520 recall requests, including tag-only reads. Hosted calls were disabled
+and there were no fallbacks. The earlier hosted Voyage 4 run scored 194/235.
+These evidence-assisted checks test integration and do not establish equal quality.
+
+In a separate 160-message public LoCoMo subset at limit five, switching from
+Voyage 4 query replay to live Nano queries against the same hosted document
+vectors dropped first-place hits from 35 to 32 and top-five hits from 49 to
+47 over 50 questions. Check retrieval on your workload before enabling.
 
 ### 2026-11-14 LoCoMo harness: evidence-assisted diagnostic, not QA accuracy
 
@@ -546,3 +568,38 @@ no-judge regression checks, not judged answer-quality or graph-value scores.
 The concurrent benchmark workloads make elapsed times unsuitable for latency
 comparisons. Scoped graph behavior was tested separately in the combined
 [graph diagnostic](https://github.com/verygoodplugins/automem-evals/pull/99).
+
+### 2026-12-29 · Metadata candidate index
+
+Local retrieval check using the LoCoMo graph snapshot on FalkorDB 4.20.7.
+Compared the scan and the guarded index on the same 5,882 memory nodes.
+Called the prefetch form of `_metadata_rows` with each original question,
+limit 10 and its conversation tag. Compared candidate IDs in order and hit
+counts, including scan fallbacks. The first two conversations form the mini
+subset. This measures the metadata stage alone and uses no model or judge.
+
+| Questions | Indexed path | Fallback | Different candidate lists | Scan median | Candidate median |
+|---|---:|---:|---:|---:|---:|
+| Mini (304) | 188 | 116 | 0 | 6.08 ms | 5.99 ms |
+| Full (1,986) | 1,225 | 761 | 0 | 6.71 ms | 6.80 ms |
+
+There was no material speedup on this small, scoped workload. Keep the
+feature opt-in and measure larger collections and real query mixes in shadow
+mode.
+
+A separate HTTP recall check used the LoCoMo-mini snapshot (1,576 memories
+and 1,654 vectors in each arm), the conversation scope and local Voyage 4
+Nano query embeddings (1,024 dimensions). The evidence-assisted diagnostic
+skipped 69 questions without a model judge. It measures retrieved evidence
+and does not establish answer quality.
+
+| Revision | Scored hits | Diagnostic |
+|---|---:|---:|
+| main d8cdaa0, scan | 193/235 | 82.13% |
+| develop 4fc40d8, scan | 193/235 | 82.13% |
+| e075bd3, index enabled | 193/235 | 82.13% |
+
+Every per-question verdict and result count agreed with develop. The
+instrumented lookup returned indexed candidates 196 times and fell back to
+the scan on 169 ties. The harness can issue multiple requests per question.
+Concurrent runs share CPU, so wall times are unsuitable for speed comparisons.

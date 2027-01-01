@@ -30,16 +30,26 @@ connections between the Compose services.
 
 | Variable | Description | Default |
 |----------|-------------|---------|
+| `AUTOMEM_API_BIND_ADDRESS` | Host address for the API | `127.0.0.1` |
+| `AUTOMEM_API_HOST_PORT` | Port number only, mapped to container port 8001 | `8001` |
 | `AUTOMEM_DB_BIND_ADDRESS` | Host address for FalkorDB, its browser, and Qdrant | `127.0.0.1` |
 | `FALKORDB_HOST_PORT` | FalkorDB host port | `6379` |
 | `FALKORDB_BROWSER_HOST_PORT` | FalkorDB browser host port | `3000` |
 | `QDRANT_HOST_PORT` | Qdrant HTTP host port | `6333` |
 | `QDRANT_GRPC_HOST_PORT` | Qdrant gRPC host port | `6334` |
 
-Set `AUTOMEM_DB_BIND_ADDRESS` only when a different host address is needed;
-use brackets around an IPv6 address, such as `[::1]`. `0.0.0.0` makes these
-ports available on all IPv4 interfaces, so configure authentication and
-network controls first. The AutoMem API uses its existing host-port binding.
+Unset or empty values use the defaults above. If you previously included an IP
+address in `AUTOMEM_API_HOST_PORT`, [split the address and port before upgrading](../INSTALLATION.md#docker-compose-local).
+
+To serve other machines, set
+`AUTOMEM_API_BIND_ADDRESS` to a specific host IP and keep the databases on
+loopback. For IPv6, use brackets around the address, such as `[::1]`.
+`0.0.0.0` publishes the selected service group on all IPv4 interfaces.
+
+Before publishing the API beyond localhost, configure network access controls
+and replace both development credentials. When `AUTOMEM_API_TOKEN` or
+`ADMIN_API_TOKEN` is missing or empty, local Compose uses `test-token` or
+`test-admin-token`, respectively.
 See [Docker Compose setup](../INSTALLATION.md#docker-compose-local) for how to
 apply a changed binding to an existing installation.
 
@@ -76,6 +86,7 @@ AutoMem supports five embedding backends with automatic fallback.
 | `EMBEDDING_PROVIDER` | Embedding backend selection | `auto` | `auto`, `voyage`, `openai`, `local`, `ollama`, `placeholder` |
 | `VOYAGE_API_KEY` | Voyage API key (for Voyage provider) | - | `pa-...` |
 | `VOYAGE_MODEL` | Voyage embedding model | `voyage-4` | `voyage-4`, `voyage-4-large`, `voyage-4-lite` |
+| `VOYAGE_NANO_QUERIES` | Opt into local Voyage 4 Nano query embeddings at Docker build time and runtime. See the deployment notes below. | `0` | `0`, `1` |
 | `VOYAGE_INPUT_TYPES` | Voyage `input_type` roles. `query` (default) sends `input_type=query` on recall only and works on existing stores with no re-embed. `off` sends no `input_type`. `both` also embeds stored memories as `document`; switching an existing store to or from `both` requires a full re-embed (`scripts/reembed_embeddings.py`) | `query` | `query`, `off`, `both` |
 | `OPENAI_API_KEY` | API key (OpenAI or compatible provider) | - | `sk-proj-...` |
 | `OPENAI_BASE_URL` | Custom base URL for OpenAI-compatible APIs (embeddings and classification/enrichment LLM calls) | - | `https://openrouter.ai/api/v1` |
@@ -135,6 +146,9 @@ Set `OLLAMA_BASE_URL` when the Ollama server is not at `http://localhost:11434`.
 - Requires `VOYAGE_API_KEY`
 - Optional model override via `VOYAGE_MODEL` (default `voyage-4`)
 - Recall queries are embedded with `input_type=query` by default (`VOYAGE_INPUT_TYPES=query`); stored memories stay untyped, so existing stores need no re-embed. Set `VOYAGE_INPUT_TYPES=off` to restore untyped queries
+- For an existing 1,024-dimensional Voyage 4 collection, set `VOYAGE_NANO_QUERIES=1` both as a Docker build argument and as an environment variable. On Railway, set the service variable and rebuild. Keep `VOYAGE_MODEL=voyage-4`, `VOYAGE_INPUT_TYPES=query`, and the API key. Writes and backfills still use the hosted API and existing vectors stay in place. Local queries can change result order. Only enable this for an index known to use Voyage 4.
+- The opt-in image downloads about 1.4 GB of pinned [ONNX files](https://huggingface.co/onnx-community/voyage-4-nano-ONNX/tree/fb6f32cceb63b6eac92e1fdc08e00d03c41cdf5a), verifies their digests, and runs an inference check. Budget memory per worker process. No Hugging Face code or model download runs at request time.
+- The API logs local query duration and hosted fallback. Unavailable models, inference errors, inputs above 2,048 characters or 512 tokens including the [query prompt](https://huggingface.co/MongoDB/voyage-4-nano), and requests beyond three concurrent inferences use hosted Voyage. This setting does not guarantee offline operation. Set it to `0` and restart to restore hosted queries. Rebuild without the flag to remove the model from the image.
 - Voyage 4 family supports output dimensions `256`, `512`, `1024`, or `2048`
 - Set `VECTOR_SIZE` to one of the supported Voyage dimensions
 - Voyage's free tier covers typical AutoMem usage. See the maintained [Voyage pricing page](https://docs.voyageai.com/docs/pricing) for current limits and rates.
@@ -325,7 +339,7 @@ Controls embedding provider and classification model settings.
 | `EMBEDDING_MODEL` | OpenAI embedding model (used when provider is `openai`) | `text-embedding-3-small` | `text-embedding-3-small`, `text-embedding-3-large` |
 | `VECTOR_SIZE` | Embedding dimension | `1024` | Must match embedding provider (1024=voyage-4 or Ollama bge-m3; 1536=text-embedding-3-small native; choose ≤1536 when truncating; 3072=text-embedding-3-large native) |
 | `VECTOR_SIZE_AUTODETECT` | Adopt existing collection dimension instead of failing on mismatch | `true` | Dimension compatibility only; `false` enforces strict matching |
-| `CLASSIFICATION_MODEL` | LLM for memory type classification | `gpt-4o-mini` | `gpt-4o-mini`, `gpt-4.1`, `gpt-5.1` |
+| `CLASSIFICATION_MODEL` | LLM for memory type classification | `gpt-6-luna` | `gpt-6-luna`, `gpt-5.1` |
 | `CLASSIFICATION_BASE_URL` | Optional OpenAI-compatible endpoint for `scripts/reclassify_with_llm.py` | _(unset → OpenAI)_ | e.g. `https://openrouter.ai/api/v1` |
 | `CLASSIFICATION_API_KEY` | API key paired with `CLASSIFICATION_BASE_URL` (never falls back across providers) | _(unset)_ | provider key |
 | `OPENROUTER_API_KEY` | API key consumed when `scripts/reclassify_with_llm.py --provider openrouter` is selected | _(unset)_ | OpenRouter key |
@@ -369,7 +383,8 @@ VECTOR_SIZE=1024
 **Classification Model Pricing (Dec 2025):**
 | Model | Input | Output | Notes |
 |-------|-------|--------|-------|
-| `gpt-4o-mini` | $0.15/1M | $0.60/1M | **Default** - Good enough for classification |
+| `gpt-6-luna` | $0.10/1M | $0.50/1M | **Default** - Good enough for classification |
+| `gpt-4o-mini` | $0.15/1M | $0.60/1M | Shuts down 2027-01-14 |
 | `gpt-4.1` | ~$2/1M | ~$8/1M | Better reasoning |
 | `gpt-5.1` | $1.25/1M | $10/1M | Higher reasoning; benchmark judge defaults are documented in `docs/BENCHMARK_JUDGE_POLICY.md` |
 
@@ -446,8 +461,9 @@ Background worker that checks FalkorDB ↔ Qdrant consistency.
 |----------|-------------|---------|
 | `RECALL_RELATION_LIMIT` | Max related memories per seed in graph expansion | `5` |
 | `RECALL_EXPANSION_LIMIT` | Total max expansion results (relations + entities) | `25` |
-| `RECALL_QUERY_WORKERS` | Worker pool size per process and batch size for explicit and decomposed multi-query recall (1–3). Set to 1 for serial execution. Single queries and requests that find the pool busy run inline. | `3` |
+| `RECALL_QUERY_WORKERS` | Worker pool size per process and batch size for explicit and decomposed multi-query recall (1–3). Set to 1 for serial execution. With 2–3 workers, one separate background slot per process can overlap the metadata scan for a single text query with vector search. Busy requests fall back to serial reads. | `3` |
 | `RECALL_METADATA_SEARCH_ENABLED` | Enable bounded metadata sidecar recall candidates | `true` |
+| `RECALL_METADATA_INDEX` | [Metadata candidate lookup](METADATA_BEHAVIOR.md#optional-metadata-index) with `off`, `shadow` or `on`. Shadow samples 10% of scans and preserves their results. | `off` |
 | `RECALL_VECTOR_OVERFETCH` | Multiplier for semantic vector candidate fetch size before final recall re-ranking | `4` |
 | `RECALL_VECTOR_FETCH_CAP` | Absolute cap for over-fetched vector candidates, separate from response `RECALL_MAX_LIMIT` | `200` |
 | `RECALL_EXCLUDED_TYPES` | Comma-separated internal artifact memory types excluded from user-facing recall and vector sync accounting | `MetaPattern` |
