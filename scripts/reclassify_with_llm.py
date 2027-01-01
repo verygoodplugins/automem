@@ -20,7 +20,7 @@ import random
 import sys
 import time
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dotenv import load_dotenv
 from falkordb import FalkorDB
@@ -152,8 +152,12 @@ def _extract_json(text: str) -> dict:
 
 def classify_with_llm(
     openai_client: OpenAI, content: str, *, supports_json_mode: bool = False
-) -> tuple[str, float]:
-    """Classify memory type via OpenAI-compatible chat completion."""
+) -> Optional[tuple[str, float]]:
+    """Classify memory type via OpenAI-compatible chat completion.
+
+    Returns None when the call fails or the reply is unusable, so the caller can leave
+    the memory as it is.
+    """
     kwargs = dict(
         model=CLASSIFICATION_MODEL,
         messages=[
@@ -190,7 +194,7 @@ def classify_with_llm(
 
     except Exception as e:
         print(f"   ⚠️  Classification failed: {e}")
-        return "Context", 0.5
+        return None
 
 
 def update_memory_type(
@@ -427,21 +431,28 @@ def main():
         print(f"[{i}/{len(memories)}] {content_preview}")
 
         # Classify with LLM
-        new_type, new_confidence = classify_with_llm(
+        classification = classify_with_llm(
             openai_client, content, supports_json_mode=supports_json_mode
         )
-        type_counts[new_type] = type_counts.get(new_type, 0) + 1
-
-        print(f"   → {new_type} (confidence: {new_confidence:.2f})")
-
-        if args.dry_run:
-            success_count += 1
-            print(f"   🧪 (dry-run, not written)")
-        elif update_memory_type(falkor_client, qdrant_client, memory_id, new_type, new_confidence):
-            success_count += 1
-            print(f"   ✅ Updated")
-        else:
+        if classification is None:
+            # Keep type='Memory' so the next run picks this memory up again.
             failed_count += 1
+            print("   ⏭️  Left unchanged")
+        else:
+            new_type, new_confidence = classification
+            type_counts[new_type] = type_counts.get(new_type, 0) + 1
+            print(f"   → {new_type} (confidence: {new_confidence:.2f})")
+
+            if args.dry_run:
+                success_count += 1
+                print(f"   🧪 (dry-run, not written)")
+            elif update_memory_type(
+                falkor_client, qdrant_client, memory_id, new_type, new_confidence
+            ):
+                success_count += 1
+                print(f"   ✅ Updated")
+            else:
+                failed_count += 1
 
         # Progress update every 10
         if i % 10 == 0:
