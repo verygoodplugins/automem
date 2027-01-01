@@ -5,7 +5,7 @@ This script finds all memories with type='Memory' (the fallback) and reclassifie
 them using the configured CLASSIFICATION_MODEL for more accurate type assignment.
 
 Environment:
-    CLASSIFICATION_MODEL: LLM model for classification (default: gpt-4o-mini)
+    CLASSIFICATION_MODEL: LLM model for classification (default: gpt-6-luna)
     CLASSIFICATION_BASE_URL: Optional OpenAI-compatible endpoint
         (e.g. https://openrouter.ai/api/v1 for OpenRouter).
     CLASSIFICATION_API_KEY: API key paired with CLASSIFICATION_BASE_URL.
@@ -43,7 +43,11 @@ OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 # (e.g. https://openrouter.ai/api/v1 for OpenRouter).
 CLASSIFICATION_BASE_URL = os.getenv("CLASSIFICATION_BASE_URL")
 CLASSIFICATION_API_KEY = os.getenv("CLASSIFICATION_API_KEY")
-CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-4o-mini")
+CLASSIFICATION_MODEL = os.getenv("CLASSIFICATION_MODEL", "gpt-6-luna")
+
+# These models take max_completion_tokens instead of max_tokens. Keep in step with
+# MemoryClassifier.MAX_COMPLETION_PREFIXES; tests/test_reclassify_with_llm.py checks it.
+MAX_COMPLETION_PREFIXES = ("o1", "o3", "o4", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6")
 
 # Valid memory types
 VALID_TYPES = {"Decision", "Pattern", "Preference", "Style", "Habit", "Insight", "Context"}
@@ -156,9 +160,15 @@ def classify_with_llm(
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": content[:1000]},
         ],
-        temperature=0.3,
-        max_tokens=50,
     )
+    if CLASSIFICATION_MODEL.startswith(MAX_COMPLETION_PREFIXES):
+        kwargs["max_completion_tokens"] = 50
+        if CLASSIFICATION_MODEL.startswith("gpt-6-luna"):
+            # Reasoning tokens would otherwise use up the 50-token budget.
+            kwargs["extra_body"] = {"reasoning_effort": "none"}
+    else:
+        kwargs["max_tokens"] = 50
+        kwargs["temperature"] = 0.3
     # response_format=json_object is OpenAI-specific. Gate on the selected endpoint
     # (not the model name) — OpenRouter etc. may reject it even for gpt-* models.
     if supports_json_mode:
@@ -377,17 +387,17 @@ def main():
     elif args.limit is not None and args.sample == "head":
         print(f"🎯 Capped at {len(memories)} memories (head, db-side LIMIT)\n")
 
-    # Estimate cost — the per-token figure below is OpenAI gpt-4o-mini pricing.
+    # Estimate cost — the per-token figure below is OpenAI gpt-6-luna pricing.
     # For other models / providers (OpenRouter, Azure, vLLM, …) actual cost
     # varies; surface the assumption so the confirmation prompt isn't misleading.
     tokens_per_memory = 370  # ~350 input + 20 output
     total_tokens = len(memories) * tokens_per_memory
-    estimated_cost = (total_tokens / 1_000_000) * 0.20  # OpenAI gpt-4o-mini blended rate
+    estimated_cost = (total_tokens / 1_000_000) * 0.12  # OpenAI gpt-6-luna blended rate
 
     pricing_basis = (
-        "OpenAI gpt-4o-mini pricing"
-        if base_url is None and model.startswith("gpt-4o-mini")
-        else f"OpenAI gpt-4o-mini pricing — actual cost depends on {model}"
+        "OpenAI gpt-6-luna pricing"
+        if base_url is None and model.startswith("gpt-6-luna")
+        else f"OpenAI gpt-6-luna pricing — actual cost depends on {model}"
     )
     print(f"💰 Estimated cost: ${estimated_cost:.4f} (~{estimated_cost * 100:.1f} cents)")
     print(f"   ({pricing_basis})")

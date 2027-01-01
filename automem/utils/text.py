@@ -151,8 +151,9 @@ def summarize_content(
     try:
         system_prompt = SUMMARIZE_SYSTEM_PROMPT.format(target_length=target_length)
 
-        # Estimate tokens from target character length (~4 chars/token), cap at 150
-        token_limit = min(150, max(1, int(target_length / 4)))
+        # Names, numbers and punctuation average fewer than 4 chars/token, so allow for 3.
+        # A tighter limit cuts summaries off mid-sentence. Cap at 150.
+        token_limit = min(150, max(1, int(target_length / 3)))
 
         # Build model-specific params:
         # gpt-6-luna defaults to medium reasoning effort, which can consume small token budgets;
