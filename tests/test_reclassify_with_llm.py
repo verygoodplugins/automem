@@ -62,3 +62,39 @@ def test_other_providers_keep_max_tokens(script, monkeypatch):
 
 def test_prefixes_match_the_service_classifier(script):
     assert script.MAX_COMPLETION_PREFIXES == MemoryClassifier.MAX_COMPLETION_PREFIXES
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_failed_classification_leaves_the_memory_unchanged(script, monkeypatch, capsys, dry_run):
+    def reply(**kwargs):
+        content = kwargs["messages"][1]["content"]
+        if content == "call fails":
+            raise RuntimeError("model not found")
+        text = "not json" if content == "unusable reply" else '{"type": "Habit", "confidence": 0.9}'
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+
+    client = MagicMock()
+    client.chat.completions.create.side_effect = reply
+    updates = []
+    memories = [
+        {"id": content, "content": content, "old_confidence": 0.3}
+        for content in ("call fails", "unusable reply", "runs daily")
+    ]
+    monkeypatch.setattr(script, "OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(script, "CLASSIFICATION_BASE_URL", None)
+    monkeypatch.setattr(script, "FalkorDB", MagicMock())
+    monkeypatch.setattr(script, "QdrantClient", MagicMock())
+    monkeypatch.setattr(script, "OpenAI", lambda **kwargs: client)
+    monkeypatch.setattr(script, "get_fallback_memories", lambda *args, **kwargs: memories)
+    monkeypatch.setattr(
+        script, "update_memory_type", lambda *args: updates.append(args[2:]) or True
+    )
+    monkeypatch.setattr("sys.argv", ["reclassify_with_llm.py", "--yes"] + ["--dry-run"] * dry_run)
+
+    script.main()
+
+    assert updates == ([] if dry_run else [("runs daily", "Habit", 0.9)])
+    output = capsys.readouterr().out
+    assert "Success: 1\n" in output
+    assert "Failed: 2\n" in output
+    assert "Context:" not in output
