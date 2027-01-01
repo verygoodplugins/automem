@@ -25,7 +25,7 @@ def test_patch_converts_numeric_score_strings(client, mock_state, auth_headers, 
 
 
 @pytest.mark.parametrize("field", ["importance", "confidence"])
-@pytest.mark.parametrize("value", [5, -0.1, "high"])
+@pytest.mark.parametrize("value", [5, -0.1, "high", "NaN", "inf"])
 def test_patch_rejects_invalid_scores(client, mock_state, auth_headers, field, value):
     qdrant = _seed(mock_state, enriched=False)
     before_graph = dict(mock_state.memory_graph.memories[MEMORY_ID])
