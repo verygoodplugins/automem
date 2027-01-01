@@ -159,6 +159,11 @@ class ServiceState:
     qdrant: Optional[QdrantClient] = None
     openai_client: Any = None  # Keep for backward compatibility (type classification, etc.)
     embedding_provider: Optional[EmbeddingProvider] = None
+    # Vector size the provider was chosen for. None if it was set from elsewhere.
+    embedding_provider_vector_size: Optional[int] = None
+    # Exists while the provider is chosen again after a late Qdrant connection, and is
+    # set once requests should no longer wait for that.
+    embedding_provider_recovery: Optional[Event] = None
     enrichment_queue: Optional[Queue] = None
     enrichment_thread: Optional[Thread] = None
     enrichment_stats: EnrichmentStats = field(default_factory=EnrichmentStats)

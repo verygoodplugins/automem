@@ -315,6 +315,7 @@ _service_runtime = create_service_runtime(
     payload_schema_type_enum=PayloadSchemaType,
     get_init_falkordb_fn=lambda: init_falkordb,
     get_init_qdrant_fn=lambda: init_qdrant,
+    run_sync_check_fn=lambda: _run_sync_check(),
 )
 
 init_openai = _service_runtime.init_openai

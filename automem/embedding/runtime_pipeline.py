@@ -107,14 +107,16 @@ def process_embedding_batch(
 ) -> None:
     """Retry failed items only, retaining ownership until success or exhaustion.
 
-    Generated vectors are cached during storage retries. Queue task accounting and
-    duplicate suppression cover all attempts, including backoff.
+    Generated vectors are cached during storage retries, unless a late Qdrant connection
+    changes the vector size. Queue task accounting and duplicate suppression cover all
+    attempts, including backoff.
     """
     if not batch:
         return
     sleep = sleep_fn or time.sleep
     remaining = list(batch)
     vectors: dict[str, List[float]] = {}
+    vector_size = state.effective_vector_size
     with state.embedding_lock:
         for memory_id, _ in batch:
             state.embedding_pending.discard(memory_id)
@@ -131,6 +133,9 @@ def process_embedding_batch(
             if attempt:
                 count("retries", len(remaining))
                 sleep(max(0, retry_backoff_seconds) * (2 ** (attempt - 1)))
+            if state.effective_vector_size != vector_size:
+                vectors.clear()
+                vector_size = state.effective_vector_size
             need_vectors = [(mid, content) for mid, content in remaining if mid not in vectors]
             if need_vectors:
                 try:
