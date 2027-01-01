@@ -339,7 +339,7 @@ Controls embedding provider and classification model settings.
 | `EMBEDDING_MODEL` | OpenAI embedding model (used when provider is `openai`) | `text-embedding-3-small` | `text-embedding-3-small`, `text-embedding-3-large` |
 | `VECTOR_SIZE` | Embedding dimension | `1024` | Must match embedding provider (1024=voyage-4 or Ollama bge-m3; 1536=text-embedding-3-small native; choose ≤1536 when truncating; 3072=text-embedding-3-large native) |
 | `VECTOR_SIZE_AUTODETECT` | Adopt existing collection dimension instead of failing on mismatch | `true` | Dimension compatibility only; `false` enforces strict matching |
-| `CLASSIFICATION_MODEL` | LLM for memory type classification | `gpt-4o-mini` | `gpt-4o-mini`, `gpt-4.1`, `gpt-5.1` |
+| `CLASSIFICATION_MODEL` | LLM for memory type classification | `gpt-6-luna` | `gpt-6-luna`, `gpt-5.1` |
 | `CLASSIFICATION_BASE_URL` | Optional OpenAI-compatible endpoint for `scripts/reclassify_with_llm.py` | _(unset → OpenAI)_ | e.g. `https://openrouter.ai/api/v1` |
 | `CLASSIFICATION_API_KEY` | API key paired with `CLASSIFICATION_BASE_URL` (never falls back across providers) | _(unset)_ | provider key |
 | `OPENROUTER_API_KEY` | API key consumed when `scripts/reclassify_with_llm.py --provider openrouter` is selected | _(unset)_ | OpenRouter key |
@@ -383,7 +383,8 @@ VECTOR_SIZE=1024
 **Classification Model Pricing (Dec 2025):**
 | Model | Input | Output | Notes |
 |-------|-------|--------|-------|
-| `gpt-4o-mini` | $0.15/1M | $0.60/1M | **Default** - Good enough for classification |
+| `gpt-6-luna` | $0.10/1M | $0.50/1M | **Default** - Good enough for classification |
+| `gpt-4o-mini` | $0.15/1M | $0.60/1M | Shuts down 2027-01-14 |
 | `gpt-4.1` | ~$2/1M | ~$8/1M | Better reasoning |
 | `gpt-5.1` | $1.25/1M | $10/1M | Higher reasoning; benchmark judge defaults are documented in `docs/BENCHMARK_JUDGE_POLICY.md` |
 
