@@ -403,8 +403,8 @@ def test_openai_provider_initialization(mock_openai_client):
         assert call_kwargs["api_key"] == "test-key"
         assert "timeout" in call_kwargs
         assert "max_retries" in call_kwargs
-        # No base_url when using default OpenAI
-        assert "base_url" not in call_kwargs
+        assert call_kwargs["base_url"] == "https://api.openai.com/v1"
+        assert provider.provider_name() == "openai:text-embedding-3-small"
 
 
 def test_openai_provider_initialization_with_base_url(mock_openai_client):
