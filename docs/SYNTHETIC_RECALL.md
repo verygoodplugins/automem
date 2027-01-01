@@ -1,6 +1,6 @@
 # Synthetic recall on pull requests
 
-The [hosted check](../.github/workflows/synthetic-recall.yml) compares the pull request base with GitHub's proposed merge. It uses the same [probe](../tests/ci_recall_probe.py) on both revisions. Each side imports its own Flask application and test doubles in a fresh Python process. The processes disable dotenv discovery and just-in-time enrichment and use a fixed two-dimensional vector. The workflow needs read-only contents access. It never uses a private dataset, service endpoint, shared cache or persistent runner.
+The [hosted check](../.github/workflows/synthetic-recall.yml) compares GitHub's proposed merge with its first parent, the base commit GitHub merged onto. It uses the same [probe](../tests/ci_recall_probe.py) on both revisions. Each side imports its own Flask application and test doubles in a fresh Python process. The processes disable dotenv discovery and just-in-time enrichment and use a fixed two-dimensional vector. The workflow needs read-only contents access. It never uses a private dataset, service endpoint, shared cache or persistent runner.
 
 Each revision receives ten repetitions of each case. The small suite covers temporal filtering, historical recovery and invalidation. Changes to the Python package, application, consolidation, tests, benchmark scripts, requirements or this workflow add a supersession chain, scoped inline relations, historical links and expansion.
 

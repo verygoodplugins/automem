@@ -27,6 +27,6 @@ jobs:
           python -m pip install pytest==9.0.3 flask==3.1.3 flask-cors==6.0.0 \
             python-dotenv==1.2.2 python-dateutil==2.9.0 requests==2.33.0
       - name: Compare base and proposed merge on identical synthetic requests
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: bash scripts/bench/check_synthetic_recall.sh
+        # Use the base GitHub merged onto. The event's base.sha can be older when develop
+        # moves before the run starts, and this shallow checkout does not contain it.
+        run: BASE_SHA=$(git rev-parse HEAD^1) bash scripts/bench/check_synthetic_recall.sh
