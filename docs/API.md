@@ -118,7 +118,7 @@ Recall
     - In `current` mode, inline `relations[].memory` payloads follow the same lifecycle rules. Obsolete or unverifiable targets retain only their `id`; edge type, strength, and provenance remain available. Use `history` mode to retrieve historical inline content.
     - `current_only` remains supported for backward compatibility and wins over `state_mode` when both resolve to a value. A malformed `state_mode` is still rejected with `400` even when `current_only` is supplied — the value is validated before precedence is applied.
     - `state_debug=true` includes suppression/replacement details in `state_filter`.
-  - **Context hints**: `context`, `language`, `active_path`, `context_tags`, `context_types`, `priority_ids`
+  - **Context hints** include `context`, `language`, `active_path`, `context_tags`, `context_types` and `priority_ids`. Free-text searches do not activate coding-style priority. For a coding task, send `language=go` or `active_path=src/main.go` to prioritize relevant coding preferences. Explicit language takes precedence over a language in `context`, then the file extension. A question like “Where should I go?” runs as an ordinary search.
   - **Metadata sidecar search**: Text queries can admit bounded metadata candidates when the query strongly matches whitelisted metadata values. This is enabled by default and controlled by `RECALL_METADATA_SEARCH_ENABLED`; no extra request parameter is required.
   - **Graph expansion**:
     - `expand_relations` - Follow graph edges from seed results to related memories
