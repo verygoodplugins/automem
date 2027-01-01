@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from unittest.mock import Mock
+from urllib.parse import urlencode
 
 import pytest
 
@@ -156,3 +157,58 @@ def test_weights_reproduce_final_score_for_state_replacements(run_recall, monkey
     [result] = body["results"]
     assert result["id"] == "replacement"
     assert weighted_sum(result, body["score_weights"]) == pytest.approx(result["final_score"])
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Where should I go for the meeting?",
+        "Does the bicycle have rust on it?",
+        "Where is the Java itinerary?",
+        "What are my tea preferences?",
+        "What style of house did we choose?",
+        "¿Qué estilo de Java vimos en el viaje?",
+        "Quel est le style du bâtiment ?",
+        "会議の後に go と言ったのは誰？",
+        "Which Go style guidelines govern logging?",
+    ],
+)
+def test_query_words_do_not_infer_a_coding_profile(run_recall, query):
+    body = run_recall(
+        "/recall?" + urlencode({"query": query, "limit": 1}),
+        [record("relevant", 0.9, type="Context"), record("unrelated", 0.7, type="Preference")],
+    )
+    assert body["results"][0]["id"] == "relevant"
+    assert not body.get("context_priority")
+
+
+@pytest.mark.parametrize(
+    ("hints", "expected"),
+    [
+        ("language=go", "go"),
+        ("lang=golang", "go"),
+        ("active_path=src/main.go", "go"),
+        ("context=go", "go"),
+        ("language=python&active_path=src/main.go", "python"),
+        ("context_types=Style", None),
+        ("context=style", None),
+    ],
+)
+def test_caller_hints_still_prioritize_coding_style(run_recall, hints, expected):
+    body = run_recall(
+        f"/recall?query=Which+guidelines+go+here&limit=1&{hints}",
+        [record("other", 0.9, type="Context"), record("rule", 0.7, type="Style")],
+    )
+    assert body["results"][0]["id"] == "rule"
+    assert body["context_priority"]["language"] == expected
+    assert "Style" in body["context_priority"]["priority_types"]
+
+
+def test_query_list_preserves_only_requested_priorities(run_recall):
+    body = run_recall(
+        "/recall?queries=rust+on+the+bike&queries=where+to+go&context_types=Decision&limit=1",
+        [record("decision", 0.85, type="Decision"), record("unrelated", 0.9, type="Style")],
+    )
+    assert body["results"][0]["id"] == "decision"
+    assert body["context_priority"]["priority_types"] == ["Decision"]
+    assert body["context_priority"]["language"] is None

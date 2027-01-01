@@ -1105,9 +1105,10 @@ def _tokenize_lower(text: str) -> Set[str]:
 def _detect_language_hint(
     explicit_language: Optional[str],
     context_label: str,
-    query_text: str,
     active_path: str,
 ) -> Optional[str]:
+    """Use caller-provided context only. A language name can be an ordinary word."""
+
     def _normalize_candidate(candidate: Optional[str]) -> Optional[str]:
         if not candidate:
             return None
@@ -1126,7 +1127,6 @@ def _detect_language_hint(
             if normalized_context == lang or normalized_context in aliases:
                 return lang
 
-    tokens = _tokenize_lower(query_text)
     suffix = ""
     if active_path:
         try:
@@ -1136,9 +1136,6 @@ def _detect_language_hint(
     if suffix and suffix in EXTENSION_LANGUAGE_MAP:
         return EXTENSION_LANGUAGE_MAP[suffix]
 
-    for lang, aliases in LANGUAGE_ALIASES.items():
-        if tokens & aliases:
-            return lang
     return None
 
 
@@ -1148,7 +1145,6 @@ def _build_context_profile(
     manual_ids: List[str],
     language_hint: Optional[str],
     context_label: str,
-    query_text: str,
 ) -> Optional[Dict[str, Any]]:
     priority_tags: Set[str] = {tag.strip().lower() for tag in manual_tags if tag and tag.strip()}
     priority_types: Set[str] = {typ.strip().title() for typ in manual_types if typ and typ.strip()}
@@ -1176,10 +1172,6 @@ def _build_context_profile(
 
     context_tokens = _tokenize_lower(context_label)
     if context_tokens & CONTEXT_STYLE_KEYWORDS:
-        style_focus = True
-
-    query_tokens = _tokenize_lower(query_text)
-    if query_tokens & CONTEXT_STYLE_KEYWORDS:
         style_focus = True
 
     if style_focus:
@@ -2213,16 +2205,13 @@ def handle_recall(
 
     def _load_primary(query_str: str) -> _QueryCandidates:
         """Independent reads only. Keep state replacements and ranking on the request thread."""
-        language_hint = _detect_language_hint(
-            language_hint_param, context_label, query_str, active_path
-        )
+        language_hint = _detect_language_hint(language_hint_param, context_label, active_path)
         context_profile = _build_context_profile(
             manual_tags=context_tags,
             manual_types=context_types_input,
             manual_ids=priority_ids_input,
             language_hint=language_hint,
             context_label=context_label,
-            query_text=query_str or "",
         )
 
         local_results: List[Dict[str, Any]] = []
