@@ -365,9 +365,12 @@ def main():
     # Initialize OpenAI-compatible client (OpenAI or OpenRouter)
     endpoint_label = base_url or "https://api.openai.com/v1 (OpenAI default)"
     print(f"🤖 Initializing client (model: {model}, endpoint: {endpoint_label})")
-    openai_client = (
-        OpenAI(api_key=api_key, base_url=base_url) if base_url else OpenAI(api_key=api_key)
+    # Always pass an address. Without one the SDK reads OPENAI_BASE_URL itself, and a
+    # set-but-empty value makes every call fail.
+    client_base_url = (
+        base_url or (os.getenv("OPENAI_BASE_URL") or "").strip() or "https://api.openai.com/v1"
     )
+    openai_client = OpenAI(api_key=api_key, base_url=client_base_url)
     print("✅ Client ready\n")
 
     # Push --limit into Cypher for head sampling so we don't materialize the

@@ -34,3 +34,9 @@ def test_railway_falkordb_dockerfile_uses_an_exact_version() -> None:
     tag = _dockerfile_from_tag(RAILWAY_FALKORDB_DOCKERFILE, "falkordb/falkordb")
     assert SEMVER_TAG.match(tag), f"Expected exact semver tag, got {tag!r}"
     assert tag == _image_tag("falkordb/falkordb")
+
+
+def test_openai_base_url_is_only_passed_when_set() -> None:
+    """``${OPENAI_BASE_URL:-}`` would hand the server an empty address (see compose comment)."""
+    text = COMPOSE_FILE.read_text(encoding="utf-8")
+    assert re.search(r"^\s*OPENAI_BASE_URL:\s*$", text, re.MULTILINE)

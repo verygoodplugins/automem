@@ -26,6 +26,7 @@ except ImportError:  # pragma: no cover - degraded mode when qdrant is absent
     qdrant_models = None
 
 from automem.config import FILTERABLE_RELATIONS, IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
+from automem.utils.openai_endpoint import resolve_openai_base_url
 from automem.utils.time import _parse_iso_datetime
 
 logger = logging.getLogger(__name__)
@@ -179,8 +180,10 @@ class MemoryConsolidator:
             if not api_key:
                 logger.warning("OPENAI_API_KEY not set; identity synthesis unavailable")
                 return None
-            base_url = (os.environ.get("OPENAI_BASE_URL") or "").strip() or None
-            return openai.OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+            return openai.OpenAI(
+                api_key=api_key,
+                base_url=resolve_openai_base_url(os.environ.get("OPENAI_BASE_URL")),
+            )
         except Exception:
             logger.exception("Failed to create OpenAI client")
             return None

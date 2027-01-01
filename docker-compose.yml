@@ -93,7 +93,9 @@ services:
       VOYAGE_INPUT_TYPES: ${VOYAGE_INPUT_TYPES:-query}
       VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      # Pass this through only when it is set. The OpenAI SDK uses an empty value as
+      # the address, and every call then fails.
+      OPENAI_BASE_URL:
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       # Pass these through only when intentionally configured. This preserves
       # Ollama's runtime defaults for EMBEDDING_PROVIDER=ollama and prevents
