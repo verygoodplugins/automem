@@ -47,3 +47,16 @@ def test_patch_accepts_content_at_hard_limit(client, mock_state, auth_headers):
 
     assert response.status_code == 200
     assert mock_state.memory_graph.memories[MEMORY_ID]["content"] == content
+
+
+def test_patch_stores_trimmed_content(client, mock_state, auth_headers):
+    qdrant = _seed(mock_state, enriched=False)
+    content = "x" * MEMORY_CONTENT_HARD_LIMIT
+
+    response = client.patch(
+        f"/memory/{MEMORY_ID}", json={"content": f"  {content} \n"}, headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    assert mock_state.memory_graph.memories[MEMORY_ID]["content"] == content
+    assert qdrant.points[MEMORY_ID]["payload"]["content"] == content
