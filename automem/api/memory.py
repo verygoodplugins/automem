@@ -1178,7 +1178,7 @@ def create_memory_blueprint_full(
         t_valid = payload.get("t_valid", current.get("t_valid"))
         t_invalid = payload.get("t_invalid", current.get("t_invalid"))
         metadata_raw = payload.get("metadata", current_metadata)
-        updated_at = payload.get("updated_at", current.get("updated_at", utc_now()))
+        updated_at = payload.get("updated_at") or utc_now()
         last_accessed = payload.get("last_accessed", current.get("last_accessed"))
 
         if metadata_raw is None:
