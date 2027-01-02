@@ -137,7 +137,8 @@ def test_batch_request_during_an_outage_does_not_try_every_text(worker, failure)
     worker.provider.mode = failure
 
     response = worker.post(
-        "/memory/batch", {"memories": [{"content": f"text {n}"} for n in range(20)]}
+        "/memory/batch",
+        {"memories": [{"content": f"text {n}"} for n in range(20)], "sync_embeddings": True},
     )
 
     assert response.json["qdrant"] == "queued"

@@ -612,7 +612,8 @@ def store_batch(client, route_state, auth_headers, monkeypatch):
                 "memories": [
                     {"content": "alpha", "type": "Insight"},
                     {"content": "beta", "type": "Insight"},
-                ]
+                ],
+                "sync_embeddings": True,
             },
         )
         assert response.status_code == 201, response.json

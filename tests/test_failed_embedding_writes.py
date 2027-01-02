@@ -460,12 +460,14 @@ def test_unreadable_point_of_an_older_text_does_not_get_the_present_payload(stac
     stack.assert_right()
 
 
+@pytest.mark.parametrize("sync", [True, False])
 @pytest.mark.parametrize("failure", ["error", "wrong-size"])
-def test_batch_during_a_provider_failure_gets_its_vectors_later(stack, failure):
+def test_batch_during_a_provider_failure_gets_its_vectors_later(stack, failure, sync):
     stack.provider.mode = failure
 
     response = stack.post(
-        "/memory/batch", {"memories": [{"content": "alpha"}, {"content": "beta"}]}
+        "/memory/batch",
+        {"memories": [{"content": "alpha"}, {"content": "beta"}], "sync_embeddings": sync},
     )
 
     assert response.status_code == 201, response.json
@@ -483,7 +485,8 @@ def test_batch_stores_what_it_could_embed_and_queues_the_rest(stack):
     stack.provider.rejected_text = "beta"
 
     response = stack.post(
-        "/memory/batch", {"memories": [{"content": "alpha"}, {"content": "beta"}]}
+        "/memory/batch",
+        {"memories": [{"content": "alpha"}, {"content": "beta"}], "sync_embeddings": True},
     )
 
     stored, queued = response.json["memory_ids"]
@@ -494,11 +497,23 @@ def test_batch_stores_what_it_could_embed_and_queues_the_rest(stack):
     assert stack.provider.single_calls == ["alpha", "beta"]  # once each, calls cost money
 
 
+def test_batch_embeds_by_itself_when_no_worker_runs(stack, monkeypatch):
+    """A WSGI server that imports `app:app` starts no worker, so a queued job would be lost."""
+    monkeypatch.setattr(APP_STATE, "embedding_queue", None)
+
+    response = stack.post("/memory/batch", {"memories": [{"content": "alpha"}]})
+
+    assert response.json["qdrant"] == "stored (1)"
+    stack.assert_right(response.json["memory_ids"][0])
+
+
 def test_configured_placeholder_provider_still_stores_its_vectors(stack, monkeypatch):
     monkeypatch.setattr(APP_STATE, "embedding_provider", SwitchableProvider("placeholder"))
 
     stack.patch(content=NEW_TEXT)
-    response = stack.post("/memory/batch", {"memories": [{"content": "alpha"}]})
+    response = stack.post(
+        "/memory/batch", {"memories": [{"content": "alpha"}], "sync_embeddings": True}
+    )
 
     stack.assert_right()
     stack.assert_right(response.json["memory_ids"][0])
