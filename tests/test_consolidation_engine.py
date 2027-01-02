@@ -393,9 +393,9 @@ def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) ->
 @pytest.mark.parametrize(
     "excluded,expected",
     [
-        ({"MetaPattern"}, ["note", "legacy", "custom"]),
-        ({"Internal"}, ["summary", "note", "legacy"]),
-        (set(), ["summary", "note", "legacy", "custom"]),
+        ({"MetaPattern"}, ["note", "legacy", "array", "custom"]),
+        ({"Internal"}, ["summary", "note", "legacy", "array"]),
+        (set(), ["summary", "note", "legacy", "array", "custom"]),
     ],
 )
 def test_decay_exclusions_only_affect_vector_writes(dummy_graph, monkeypatch, excluded, expected):
@@ -405,6 +405,7 @@ def test_decay_exclusions_only_affect_vector_writes(dummy_graph, monkeypatch, ex
         "summary": {"type": "MetaPattern"},
         "note": {"type": "Decision"},
         "legacy": {},
+        "array": {"type": ["MetaPattern"]},  # Legacy PATCH accepted non-string types.
         "custom": {"type": "Internal"},
     }
     store = RecordingVectorStore()
@@ -414,7 +415,7 @@ def test_decay_exclusions_only_affect_vector_writes(dummy_graph, monkeypatch, ex
 
     stats = engine._apply_decay()
     assert stats == preview
-    assert stats["processed"] == 4
+    assert stats["processed"] == len(dummy_graph.memories)
     assert stats["vector_sync_failures"] == 0
     assert [mid for mid, _ in dummy_graph.updated_scores] == list(dummy_graph.memories)
     assert [points[0] for _, points, _ in store.payloads] == expected

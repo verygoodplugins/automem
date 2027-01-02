@@ -1190,7 +1190,9 @@ class MemoryConsolidator:
             self._query_graph(update_query, {"id": memory["id"], "score": new_score})
 
             # Match vector sync accounting. Internal summaries still need graph scores.
-            if self.vector_store and memory_type not in RECALL_EXCLUDED_TYPES:
+            if isinstance(memory_type, str) and memory_type in RECALL_EXCLUDED_TYPES:
+                continue
+            if self.vector_store:
                 try:
                     self.vector_store.set_payload(
                         collection_name=self.collection_name,
