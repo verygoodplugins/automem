@@ -88,7 +88,6 @@ class FakeGraph:
         self.sample_rows: List[List[Any]] = []
         self.existing_pairs: set[frozenset[str]] = set()
         self.cluster_rows: List[List[Any]] = []
-        self.decay_rows: List[List[Any]] = []
         self.forgetting_rows: List[List[Any]] = []
         self.deleted: List[str] = []
         self.archived: List[tuple[str, float]] = []
@@ -174,8 +173,30 @@ class FakeGraph:
         if "WHERE m.embeddings IS NOT NULL" in query:
             return FakeResult(self.cluster_rows)
 
-        if "m.relevance_score as old_score" in query:
-            return FakeResult(self.decay_rows)
+        if "AS decay_count" in query or "m.relevance_score AS old_score" in query:
+            eligible = []
+            for node_id, (mid, memory) in enumerate(self.memories.items()):
+                if "m.archived = false" in query and memory.get("archived"):
+                    continue
+                importance = memory.get("importance")
+                if "$importance_threshold" in query and (
+                    importance is None or importance < params["importance_threshold"]
+                ):
+                    continue
+                eligible.append(
+                    [
+                        node_id,
+                        mid,
+                        memory.get("timestamp"),
+                        importance,
+                        memory.get("last_accessed"),
+                        memory.get("relevance_score"),
+                    ]
+                )
+            if "AS decay_count" in query:
+                return FakeResult([[len(eligible), eligible[-1][0] if eligible else None]])
+            rows = [r for r in eligible if params["after"] < r[0] <= params["last"]]
+            return FakeResult(self._apply_result_limits(rows[: params["limit"]], query))
 
         if "m.relevance_score as score" in query and "m.last_accessed as last_accessed" in query:
             return FakeResult(self.forgetting_rows)

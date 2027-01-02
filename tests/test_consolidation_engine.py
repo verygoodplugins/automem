@@ -347,10 +347,10 @@ def test_apply_controlled_forgetting_updates_graph_and_vector_store(dummy_graph)
 def test_apply_decay_updates_scores(dummy_graph) -> None:
     graph = dummy_graph
     graph.relationship_counts = {"a": 0, "b": 2}
-    graph.decay_rows = [
-        ["a", "Early note", iso_days_ago(10), 0.5, iso_days_ago(10), 0.5],
-        ["b", "Recent insight", iso_days_ago(1), 0.7, iso_days_ago(1), 0.9],
-    ]
+    graph.memories = {
+        "a": {"timestamp": iso_days_ago(10), "importance": 0.5, "relevance_score": 0.5},
+        "b": {"timestamp": iso_days_ago(1), "importance": 0.7, "relevance_score": 0.9},
+    }
 
     consolidator = MemoryConsolidator(graph)
     stats = consolidator._apply_decay()
@@ -372,7 +372,7 @@ class RecordingVectorStore(FakeVectorStore):
 @pytest.mark.parametrize("mode", ["decay", "full"])
 def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) -> None:
     graph = dummy_graph
-    graph.decay_rows = [["a", "Early note", iso_days_ago(10), 0.5, iso_days_ago(10), 0.9]]
+    graph.memories["a"] = {"timestamp": iso_days_ago(10), "importance": 0.5, "relevance_score": 0.9}
     store = RecordingVectorStore()
     consolidator = MemoryConsolidator(graph, vector_store=store)
 
@@ -388,6 +388,100 @@ def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) ->
     assert preview["steps"]["decay"] == applied["steps"]["decay"]
     assert [memory_id for memory_id, _ in graph.updated_scores] == ["a"]
     assert [points for _, points, _ in store.payloads] == [["a"]]
+
+
+def test_decay_covers_more_than_ten_thousand_memories(dummy_graph) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 10_000
+    graph.memories = {
+        str(i): {"timestamp": iso_days_ago(i % 30), "importance": 0.8, "relevance_score": 0.9}
+        for i in range(10_003)
+    }
+    store = RecordingVectorStore()
+    engine = MemoryConsolidator(graph, vector_store=store)
+
+    preview = engine.consolidate(mode="decay", dry_run=True)
+    assert preview["steps"]["decay"]["processed"] == len(graph.memories)
+    assert not graph.updated_scores and not store.payloads
+
+    applied = engine.consolidate(mode="decay", dry_run=False)
+    stats = applied["steps"]["decay"]
+    assert stats == preview["steps"]["decay"]
+    assert sum(stats["distribution"].values()) == len(graph.memories)
+    assert stats["avg_relevance_before"] == pytest.approx(0.9)
+    assert [mid for mid, _ in graph.updated_scores] == list(graph.memories)
+    assert [
+        (points[0], payload["relevance_score"]) for _, points, payload in store.payloads
+    ] == graph.updated_scores
+
+
+@pytest.mark.parametrize(
+    "threshold,expected",
+    [
+        (None, ["first", "low", "equal", "unset", "last"]),
+        (0.3, ["first", "equal", "last"]),
+        (1.0, []),
+    ],
+)
+def test_decay_keeps_filters_across_short_pages(dummy_graph, threshold, expected) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 2
+    graph.memories = {
+        "first": {"importance": 0.8},
+        "archived": {"importance": 1.0, "archived": True},
+        "low": {"importance": 0.1},
+        "equal": {"importance": 0.3, "archived": False},
+        "unset": {},
+        "last": {"importance": 0.9},
+    }
+    result = MemoryConsolidator(graph).consolidate(
+        mode="decay", dry_run=False, decay_threshold=threshold
+    )
+    assert result["success"]
+    assert result["steps"]["decay"]["processed"] == len(expected)
+    assert [mid for mid, _ in graph.updated_scores] == expected
+
+
+def test_decay_defers_new_appends_to_the_next_scan(dummy_graph, monkeypatch) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 1
+    graph.memories = {"a": {}, "b": {}}
+    query = graph.query
+
+    def append_after_first_page(statement, params=None):
+        result = query(statement, params)
+        if params and params.get("after") == -1:
+            graph.memories["new"] = {}
+        return result
+
+    monkeypatch.setattr(graph, "query", append_after_first_page)
+    engine = MemoryConsolidator(graph)
+    assert engine._apply_decay()["processed"] == 2
+    assert [mid for mid, _ in graph.updated_scores] == ["a", "b"]
+    assert engine._apply_decay(dry_run=True)["processed"] == 3
+
+
+@pytest.mark.parametrize("repeat,error", [(False, "expected 2"), (True, "out-of-order")])
+def test_bad_decay_page_fails_before_writes(dummy_graph, monkeypatch, repeat, error) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 1
+    graph.memories = {"a": {"importance": 0.4}, "b": {"importance": 0.6}}
+    store = RecordingVectorStore()
+    query = graph.query
+
+    def corrupt_second_page(statement, params=None):
+        result = query(statement, params)
+        if params and params.get("after") == 0:
+            if repeat:
+                return query(statement, {**params, "after": -1})
+            result.result_set = []
+        return result
+
+    monkeypatch.setattr(graph, "query", corrupt_second_page)
+    result = MemoryConsolidator(graph, vector_store=store).consolidate(mode="full", dry_run=False)
+    assert not result["success"]
+    assert error in result["error"]
+    assert not graph.updated_scores and not store.payloads
 
 
 def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) -> None:
