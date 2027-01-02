@@ -464,6 +464,11 @@ The full response also has `vector_dimensions`. `status` is `degraded` while
 get no vector. `vector_dimensions.mismatch` only says that `VECTOR_SIZE` differs from
 the collection, which is fine when the collection's size was adopted.
 
+`status` is also `degraded` with `sync_status: drift_detected` while memories have no
+vector, for example after they were stored or edited during an embedding provider
+failure. The sync check queues them again every `SYNC_CHECK_INTERVAL_SECONDS`, and
+`POST /admin/sync` repairs them at once.
+
 ### Railway Dashboard
 
 Monitor your services:

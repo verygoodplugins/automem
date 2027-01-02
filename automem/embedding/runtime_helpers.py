@@ -64,11 +64,18 @@ def generate_real_embedding(
     logger: Any,
     placeholder_embedding: Callable[[str], List[float]],
     query: bool = False,
+    allow_placeholder_fallback: bool = True,
 ) -> List[float]:
-    """Generate an embedding using the configured provider (query=True for search queries)."""
+    """Generate an embedding using the configured provider (query=True for search queries).
+
+    When the provider fails, the result is a placeholder, or an exception if
+    ``allow_placeholder_fallback`` is False. Pass False for a vector that is saved.
+    """
     init_embedding_provider()
 
     if state.embedding_provider is None:
+        if not allow_placeholder_fallback:
+            raise RuntimeError("No embedding provider available")
         logger.warning("No embedding provider available, using placeholder")
         return placeholder_embedding(content)
 
@@ -80,15 +87,23 @@ def generate_real_embedding(
         else:
             embedding = provider.generate_embedding(content)
         if not isinstance(embedding, list) or len(embedding) != expected_dim:
+            dims = len(embedding) if isinstance(embedding, list) else "invalid"
+            if not allow_placeholder_fallback:
+                raise ValueError(
+                    f"Provider {provider.provider_name()} returned {dims} dims "
+                    f"(expected {expected_dim})"
+                )
             logger.warning(
                 "Provider %s returned %s dims (expected %d); falling back to placeholder",
                 state.embedding_provider.provider_name(),
-                len(embedding) if isinstance(embedding, list) else "invalid",
+                dims,
                 expected_dim,
             )
             return placeholder_embedding(content)
         return embedding
     except Exception as exc:
+        if not allow_placeholder_fallback:
+            raise
         logger.warning("Failed to generate embedding: %s", str(exc))
         return placeholder_embedding(content)
 
@@ -102,8 +117,13 @@ def generate_real_embeddings_batch(
     placeholder_embedding: Callable[[str], List[float]],
     allow_placeholder_fallback: bool = True,
     allow_placeholder_provider: bool = False,
-) -> List[List[float]]:
-    """Generate multiple embeddings in a single batch for efficiency."""
+    allow_missing: bool = False,
+) -> List[Optional[List[float]]]:
+    """Generate multiple embeddings in a single batch for efficiency.
+
+    Without ``allow_placeholder_fallback``, an item that the provider fails on raises an
+    exception, or gives None if ``allow_missing`` is True.
+    """
     init_embedding_provider()
 
     if not contents:
@@ -149,7 +169,7 @@ def generate_real_embeddings_batch(
 
     # Per-item fallback: single-input calls may succeed even when the batch
     # endpoint fails (e.g. Voyage hanging on multi-input requests).
-    results: List[List[float]] = []
+    results: List[Optional[List[float]]] = []
     placeholder_count = 0
     for content in contents:
         try:
@@ -162,6 +182,10 @@ def generate_real_embeddings_batch(
             results.append(embedding)
         except Exception as exc:
             if not allow_placeholder_fallback:
+                if allow_missing:
+                    logger.warning("No embedding for item %d: %s", len(results) + 1, exc)
+                    results.append(None)
+                    continue
                 raise RuntimeError(
                     f"Failed to generate provider embedding for item "
                     f"{len(results) + 1}/{len(contents)}"

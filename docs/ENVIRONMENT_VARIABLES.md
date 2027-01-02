@@ -219,7 +219,7 @@ See [Voyage pricing](https://docs.voyageai.com/docs/pricing) for current free-ti
 **Notes**:
 - Without Qdrant, AutoMem uses deterministic placeholder embeddings (for testing only).
 - **Existing deployments on 3072d or 768d**: `VECTOR_SIZE_AUTODETECT=true` (default) automatically adopts the existing collection dimension on startup. This avoids a dimension-startup failure; it does **not** migrate vectors to a new model.
-- If Qdrant answers only after startup and its collection has another size than `VECTOR_SIZE`, AutoMem adopts that size then and chooses the embedding provider again in the background, without a restart. Recall and updates wait up to 5 seconds for it. If that takes longer, for example because a local model must be downloaded, recall answers without a useful semantic ranking until the provider is ready, and a memory whose text is edited meanwhile keeps a placeholder vector until it is re-embedded. `/health` reports `degraded` in the meantime, and a failed choice is repeated every minute. Memories stored before the provider was ready, one by one or in a batch, get their vectors afterwards, unless `SYNC_AUTO_REPAIR=false`.
+- If Qdrant answers only after startup and its collection has another size than `VECTOR_SIZE`, AutoMem adopts that size then and chooses the embedding provider again in the background, without a restart. Recall and updates wait up to 5 seconds for it. If that takes longer, for example because a local model must be downloaded, recall answers without a useful semantic ranking until the provider is ready. `/health` reports `degraded` in the meantime, and a failed choice is repeated every minute. Memories stored or edited before the provider was ready get their vectors afterwards, unless `SYNC_AUTO_REPAIR=false`.
 - To enforce strict matching (fail on mismatch), set `VECTOR_SIZE_AUTODETECT=false`. The default `python app.py` server exits with a clear error message and fix instructions. WSGI servers importing `app:app` validate lazily and return an error when a request first initializes Qdrant.
 - When creating a new collection, the configured `VECTOR_SIZE` (default 1024 for voyage-4) is used.
 - Changing embedding provider or model always requires a clean collection and a full re-embed, even when the old and new outputs are both 1024d.
@@ -694,9 +694,21 @@ Background retries suppress automatic placeholder fallback after a real provider
 fails, allowing the failure to be retried and counted. An explicitly configured
 `EMBEDDING_PROVIDER=placeholder` continues to work for local/dev installations.
 
+`PATCH /memory/<id>` and `POST /memory/batch` embed by themselves, and they do not save
+such a placeholder either. When the provider fails or returns another size than the
+collection has, they leave the memory to the background worker. A PATCH that changed the
+text also removes the vector of the old text. Until the memory has its new vector, semantic
+recall cannot find it, and `/health` reports `degraded` with `sync_status: drift_detected`.
+Recall with one of its tags does find it. Keyword search only fills the places that vector
+search leaves free, so a plain text query may not. Older versions saved a placeholder, which `/health` and the
+sync repair cannot see. If memories were edited or stored in a batch during a provider
+failure then, run `POST /admin/reembed` with `{"force": true}` once.
+
 The background worker checks graph content before storage and again after Qdrant
 confirms the write. A content change invalidates that vector and retries with the
 current text. These refreshes share the configured attempt limit; repeated edits
 or a concurrent edit on the final attempt can exhaust the job. Such a write is
-counted as failed/exhausted, never successful. If the point already exists, use
-forced reembedding to repair it; missing-point sync alone cannot detect stale text.
+counted as failed/exhausted, never successful. An exhausted job removes the point if it
+was written for another text than the memory has now, so that the sync repair finds the
+memory. If Qdrant refuses that too, the old point stays: use forced reembedding then,
+because missing-point sync alone cannot detect stale text.

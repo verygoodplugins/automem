@@ -16,6 +16,9 @@ from automem.embedding.runtime_pipeline import (
     process_embedding_batch as _process_embedding_batch_runtime,
 )
 from automem.embedding.runtime_pipeline import (
+    remove_outdated_point as _remove_outdated_point_runtime,
+)
+from automem.embedding.runtime_pipeline import (
     store_embedding_in_qdrant as _store_embedding_in_qdrant_runtime,
 )
 
@@ -23,7 +26,7 @@ from automem.embedding.runtime_pipeline import (
 @dataclass(frozen=True)
 class EmbeddingRuntimeBindings:
     init_embedding_pipeline: Callable[[], None]
-    enqueue_embedding: Callable[[str, str], None]
+    enqueue_embedding: Callable[..., None]
     embedding_worker: Callable[[], None]
     process_embedding_batch: Callable[[List[Tuple[str, str]]], None]
     store_embedding_in_qdrant: Callable[[str, str, List[float]], None]
@@ -58,8 +61,15 @@ def create_embedding_runtime(
             worker_target=embedding_worker,
         )
 
-    def enqueue_embedding(memory_id: str, content: str) -> None:
-        _enqueue_embedding_runtime(state=get_state_fn(), memory_id=memory_id, content=content)
+    def enqueue_embedding(
+        memory_id: str, content: str, *, supersede_inflight: bool = False
+    ) -> None:
+        _enqueue_embedding_runtime(
+            state=get_state_fn(),
+            memory_id=memory_id,
+            content=content,
+            supersede_inflight=supersede_inflight,
+        )
 
     def store_embedding_in_qdrant(memory_id: str, content: str, embedding: List[float]) -> bool:
         return _store_embedding_in_qdrant_runtime(
@@ -71,6 +81,15 @@ def create_embedding_runtime(
             collection_name=collection_name,
             point_struct_cls=point_struct_cls,
             utc_now_fn=utc_now_fn,
+            logger=logger,
+        )
+
+    def remove_outdated_point(memory_id: str) -> None:
+        _remove_outdated_point_runtime(
+            memory_id=memory_id,
+            get_qdrant_client_fn=get_qdrant_client_fn,
+            get_memory_graph_fn=get_memory_graph_fn,
+            collection_name=collection_name,
             logger=logger,
         )
 
@@ -92,6 +111,7 @@ def create_embedding_runtime(
             max_attempts=EMBEDDING_MAX_ATTEMPTS,
             retry_backoff_seconds=EMBEDDING_RETRY_BACKOFF_SECONDS,
             sleep_fn=sleep_fn,
+            remove_outdated_point_fn=remove_outdated_point,
         )
 
     def embedding_worker() -> None:

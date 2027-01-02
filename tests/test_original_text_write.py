@@ -143,6 +143,8 @@ def test_patch_content_clears_stale_original_and_indexes_replacement(
     client, indexed_state, auth_headers, summarizer
 ):
     memory_id, original, stored = store_summarized(client, indexed_state, auth_headers)
+    indexed_state.embedding_provider = FakeEmbeddingProvider([[0.2] * 768])
+    indexed_state.effective_vector_size = 768
     response = client.patch(
         f"/memory/{memory_id}",
         json={
