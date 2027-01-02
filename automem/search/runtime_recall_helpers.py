@@ -989,10 +989,13 @@ def _metadata_rows(
         # tie behavior at the scan limit without expanding one row per keyword.
         # Only the bounded term count changes the query shape. Values stay parameters.
         terms = {f"term{i}": term for i, term in enumerate(keywords)}
+        exact_terms = {f"exact{i}": f'"{term}"' for i, term in enumerate(keywords)}
         score = " + ".join(
-            f"(CASE WHEN metadata_text CONTAINS ${name} THEN 1 ELSE 0 END)" for name in terms
+            f"(CASE WHEN metadata_text CONTAINS $exact{i} THEN 1.05 "
+            f"WHEN metadata_text CONTAINS $term{i} THEN 1 ELSE 0 END)"
+            for i in range(len(keywords))
         )
-        params: Dict[str, Any] = {"limit": scan_limit, **terms}
+        params: Dict[str, Any] = {"limit": scan_limit, **terms, **exact_terms}
         if RECALL_EXCLUDED_TYPES:
             base_where.append("NOT coalesce(m.type, '') IN $excluded_types")
             params["excluded_types"] = list(RECALL_EXCLUDED_TYPES)

@@ -499,9 +499,11 @@ def test_metadata_scan_scores_distinct_parameterized_terms_once() -> None:
     statement, params = graph.query.call_args.args
     assert "UNWIND" not in statement
     assert statement.index("SUM(hits)") < statement.index("WHERE score > 0")
-    assert statement.count("metadata_text CONTAINS") == 2
+    assert statement.count("metadata_text CONTAINS") == 4
     assert "CONTAINS $term0 " in statement and "CONTAINS $term1 " in statement
+    assert "CONTAINS $exact0 " in statement and "CONTAINS $exact1 " in statement
     assert (params["term0"], params["term1"]) == ("cafe", "stream")
+    assert (params["exact0"], params["exact1"]) == ('"cafe"', '"stream"')
     assert "cafe" not in statement and "stream" not in statement
     assert "RETURN id(m), m.id, m.updated_at, m.metadata, score" in statement
 
@@ -514,8 +516,9 @@ def test_metadata_scan_bounds_terms_and_skips_empty_queries() -> None:
     graph.query.assert_not_called()
     _metadata_rows(graph, " ".join(f"item{i}" for i in range(20)), 5)
     statement, params = graph.query.call_args.args
-    assert statement.count("metadata_text CONTAINS") == 12
+    assert statement.count("metadata_text CONTAINS") == 24
     assert params["term11"] == "item11" and "term12" not in params
+    assert params["exact11"] == '"item11"' and "exact12" not in params
     assert "RETURN m, score" in statement
 
 
@@ -610,6 +613,73 @@ def test_metadata_scan_preserves_tied_cutoff_on_falkordb(monkeypatch) -> None:
         graph.delete()
 
 
+class _MetadataScanGraph:
+    """Evaluates _metadata_rows Cypher score expressions against in-memory rows."""
+
+    def __init__(self, memories: list[dict]) -> None:
+        self.memories = memories
+
+    def query(self, statement: str, params: dict | None = None):
+        params = params or {}
+        if "CALL db.indexes()" in statement:
+            return SimpleNamespace(
+                result_set=[
+                    [
+                        ["metadata_values_v2"],
+                        {"metadata_values_v2": ["FULLTEXT"]},
+                        "OPERATIONAL",
+                    ]
+                ]
+            )
+
+        term_indices = sorted(
+            int(key[4:]) for key in params if key.startswith("term") and key[4:].isdigit()
+        )
+        scored: list[tuple[float, float, str, dict]] = []
+        for mem in self.memories:
+            if mem.get("archived"):
+                continue
+            raw_meta = mem.get("metadata")
+            if raw_meta is None:
+                continue
+            metadata_text = (
+                raw_meta if isinstance(raw_meta, str) else json.dumps(raw_meta, default=str)
+            ).lower()
+            total = 0.0
+            for idx in term_indices:
+                exact_key = f"exact{idx}"
+                term_key = f"term{idx}"
+                if (
+                    exact_key in params
+                    and f"${exact_key}" in statement
+                    and params[exact_key] in metadata_text
+                ):
+                    total += 1.05
+                elif params[term_key] in metadata_text:
+                    total += 1.0
+            if total > 0:
+                scored.append(
+                    (
+                        total,
+                        float(mem.get("importance") or 0.0),
+                        str(mem.get("timestamp") or ""),
+                        mem,
+                    )
+                )
+
+        scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+        limit = int(params.get("limit") or len(scored))
+        indexed = "db.idx.fulltext.queryNodes" in statement
+        rows = []
+        for score, importance, timestamp, mem in scored[:limit]:
+            node = SimpleNamespace(properties=dict(mem))
+            if indexed:
+                rows.append([node, score, importance, timestamp])
+            else:
+                rows.append([node, score])
+        return SimpleNamespace(result_set=rows)
+
+
 def test_metadata_recall_rewards_cross_field_coverage_over_single_field_importance() -> None:
     _configure_metadata_helpers()
     graph = FakeGraph()
@@ -691,6 +761,49 @@ def test_metadata_recall_cross_field_does_not_promote_unrequested_or_skipped_fie
         "requested-only",
         "with-unrequested-and-skipped",
     ]
+
+
+@pytest.mark.parametrize("index_mode", ["off", "on"])
+def test_metadata_recall_preserves_exact_match_under_candidate_pressure(
+    monkeypatch, index_mode: str
+) -> None:
+    from automem.stores import metadata_index as ix
+
+    _configure_metadata_helpers()
+    monkeypatch.setattr(ix, "MODE", index_mode)
+    ts = datetime.now(timezone.utc).isoformat()
+    memories = [
+        {
+            "id": "exact-lighthouse",
+            "content": "Unrelated body for exact source.",
+            "tags": ["automem"],
+            "metadata": {"source": "lighthouse"},
+            "importance": 0.45,
+            "timestamp": ts,
+        }
+    ]
+    for i in range(1200):
+        memories.append(
+            {
+                "id": f"distractor-{i}",
+                "content": f"Unrelated distractor {i}.",
+                "tags": ["automem"],
+                "metadata": {"project": f"lamp{i}lighthouse{i}"},
+                "importance": 0.90,
+                "timestamp": ts,
+            }
+        )
+
+    graph = _MetadataScanGraph(memories)
+    results = _metadata_keyword_search(
+        graph,
+        "lighthouse",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert [result["id"] for result in results] == ["exact-lighthouse"]
 
 
 def test_metadata_recall_accepts_complete_token_in_multiword_value_and_rejects_fragments() -> None:
