@@ -280,6 +280,7 @@ def create_graph_blueprint(
         query_start = time.perf_counter()
 
         depth = _int_arg("depth", 1, minimum=1, maximum=3)
+        limit = _int_arg("limit", 100, minimum=1, maximum=1000)
         include_semantic = request.args.get("include_semantic", "true").lower() == "true"
         semantic_limit = _int_arg("semantic_limit", 5, minimum=0, maximum=20)
 
@@ -296,24 +297,43 @@ def create_graph_blueprint(
 
         center_node = serialize_node(center_result.result_set[0][0])
 
-        # Get graph neighbors up to depth
-        neighbor_query = f"""
+        # Get graph neighbors up to depth (fetch limit + 1 to detect truncation)
+        neighbor_match = f"""
             MATCH path = (m:Memory {{id: $id}})-[*1..{depth}]-(n:Memory)
             WHERE n.id <> $id
             UNWIND relationships(path) as r
             WITH DISTINCT n, r, startNode(r) as src, endNode(r) as tgt
+        """
+        neighbor_query = f"""
+            {neighbor_match}
             RETURN n, type(r) as rel_type, r, src.id as source_id, tgt.id as target_id
-            LIMIT 100
+            ORDER BY coalesce(r.strength, r.score, r.confidence, 0.5) DESC, coalesce(n.timestamp, '') DESC, n.id ASC
+            LIMIT $limit
         """
 
-        neighbor_result = graph.query(neighbor_query, {"id": memory_id})
+        neighbor_result = graph.query(neighbor_query, {"id": memory_id, "limit": limit + 1})
+        neighbor_rows = list(neighbor_result.result_set)
+        truncated = len(neighbor_rows) > limit
+        if truncated:
+            neighbor_rows = neighbor_rows[:limit]
+            count_result = graph.query(
+                f"{neighbor_match} RETURN count(*)",
+                {"id": memory_id},
+            )
+            total = (
+                int(count_result.result_set[0][0])
+                if count_result.result_set
+                else len(neighbor_rows)
+            )
+        else:
+            total = len(neighbor_rows)
 
         graph_neighbors: List[Dict[str, Any]] = []
         edges: List[Dict[str, Any]] = []
         seen_nodes: Set[str] = {memory_id}
         seen_edges: Set[str] = set()
 
-        for row in neighbor_result.result_set:
+        for row in neighbor_rows:
             node, rel_type, rel, source_id, target_id = row
             node_data = serialize_node(node)
             node_id = node_data.get("id")
@@ -373,6 +393,9 @@ def create_graph_blueprint(
                 "edges": edges,
                 "meta": {
                     "depth": depth,
+                    "limit": limit,
+                    "total": total,
+                    "truncated": truncated,
                     "query_time_ms": round(elapsed * 1000, 2),
                 },
             }
