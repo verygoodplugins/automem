@@ -206,10 +206,11 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             input_type: Optional input type hint ("query" or "document")
             query_input_type: Optional input type for search queries; when set,
                 generate_query_embedding sends it instead of input_type
-            max_retry_wait: Total seconds one call may wait on cooldowns, pacing
-                and backoff (default VOYAGE_MAX_RETRY_WAIT_SECONDS)
-            query_max_retry_wait: Wait budget for recall query embeddings
-                (default VOYAGE_QUERY_MAX_RETRY_WAIT_SECONDS)
+            max_retry_wait: Total seconds one batch call may wait on cooldowns,
+                pacing and backoff (default VOYAGE_MAX_RETRY_WAIT_SECONDS)
+            query_max_retry_wait: Wait budget for single-text calls such as recall
+                queries, PATCH and per-item fallback (default
+                VOYAGE_QUERY_MAX_RETRY_WAIT_SECONDS)
             max_retry_delay: Cap on any single Retry-After or backoff delay
                 (default VOYAGE_RETRY_MAX_DELAY_SECONDS)
             rate_limiter: Limiter to coordinate with; defaults to the
@@ -284,10 +285,13 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         return self.rate_limiter.retry_after()
 
     def _retry_delay(self, response: httpx.Response, attempt: int) -> float:
-        """Return the wait before the next attempt: Retry-After or jittered backoff."""
+        """Return the wait before the next attempt: Retry-After or jittered backoff.
+
+        A Retry-After of 0 or a past date counts as missing, so the backoff applies.
+        """
         limiter = self.rate_limiter
         delay = parse_retry_after(response.headers.get("Retry-After"), limiter.wall_clock())
-        if delay is None:
+        if not delay:
             step = _BACKOFF_BASE_SECONDS * (2**attempt)
             delay = step / 2 + limiter.rng() * step / 2
         return min(delay, self.max_retry_delay)
@@ -342,6 +346,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                     raise exc from last_error
                 raise
             try:
+                sent_at = limiter.clock()
                 response = self.client.post(VOYAGE_API_URL, json=payload)
                 response.raise_for_status()
                 data = response.json()
@@ -399,6 +404,8 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                 return embeddings
 
             except httpx.HTTPStatusError as e:
+                # The budget covers waiting, not request time.
+                deadline += limiter.clock() - sent_at
                 last_error = e
                 status = e.response.status_code
                 if status == 429 or 500 <= status < 600:
@@ -418,7 +425,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
                         )
                         raise
                     logger.warning(
-                        "Voyage %s (status %d), attempt %d/%d; retrying in %.2fs",
+                        "Voyage %s (status %d), attempt %d/%d; next attempt allowed in %.2fs",
                         error_type,
                         status,
                         attempt + 1,
@@ -436,6 +443,8 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             except ValueError:
                 raise
             except Exception as e:
+                # The budget covers waiting, not request time.
+                deadline += limiter.clock() - sent_at
                 last_error = e
                 if attempt < self.max_retries:
                     logger.warning(
@@ -450,7 +459,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         raise last_error or RuntimeError("Voyage request failed after retries")
 
     def generate_embedding(self, text: str) -> List[float]:
-        """Generate an embedding using Voyage API.
+        """Generate an embedding for one text, using the single-text wait budget.
 
         Args:
             text: The text to embed
@@ -459,9 +468,10 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             Embedding vector from Voyage
 
         Raises:
+            VoyageRateLimitError: If the wait would exceed query_max_retry_wait
             Exception: If API call fails
         """
-        embeddings = self._make_request([text])
+        embeddings = self._make_request([text], max_wait=self.query_max_retry_wait)
         logger.debug("Generated Voyage embedding for text (length: %d)", len(text))
         return embeddings[0]
 
@@ -491,7 +501,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         )[0]
 
     def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """Generate embeddings for multiple texts in one API call.
+        """Generate embeddings for multiple texts, using the batch wait budget.
 
         Args:
             texts: List of texts to embed (max 128 per batch for Voyage)
@@ -500,6 +510,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             List of embedding vectors from Voyage
 
         Raises:
+            VoyageRateLimitError: If a batch's wait would exceed max_retry_wait
             Exception: If API call fails
         """
         if not texts:

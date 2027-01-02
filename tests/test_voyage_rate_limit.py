@@ -132,7 +132,7 @@ def test_429_honors_retry_after_seconds():
         make_limiter(clock), [status_response(429, {"Retry-After": "4"}), ok_response()]
     )
 
-    assert len(provider.generate_embedding("hello")) == DIM
+    assert len(provider.generate_embeddings_batch(["hello"])[0]) == DIM
     assert client.post.call_count == 2
     assert clock.sleeps == [4.0]
 
@@ -144,7 +144,7 @@ def test_429_honors_retry_after_http_date():
         [status_response(429, {"Retry-After": "Thu, 01 Jan 2026 00:00:06 GMT"}), ok_response()],
     )
 
-    provider.generate_embedding("hello")
+    provider.generate_embeddings_batch(["hello"])
     assert clock.sleeps == [6.0]
 
 
@@ -157,11 +157,11 @@ def test_retry_after_is_capped_by_max_delay():
         max_retry_wait=60.0,
     )
 
-    provider.generate_embedding("hello")
+    provider.generate_embeddings_batch(["hello"])
     assert clock.sleeps == [5.0]
 
 
-@pytest.mark.parametrize("headers", [{}, {"Retry-After": "garbage"}])
+@pytest.mark.parametrize("headers", [{}, {"Retry-After": "garbage"}, {"Retry-After": "0"}])
 def test_missing_or_invalid_retry_after_uses_exponential_backoff(headers):
     clock = FakeClock()
     provider, client = make_provider(
@@ -185,6 +185,25 @@ def test_backoff_jitter_stays_within_step():
 
     provider.generate_embedding("hello")
     assert 0.5 <= clock.sleeps[0] < 1.0
+
+
+def test_slow_request_time_does_not_use_up_wait_budget():
+    clock = FakeClock()
+    failing = status_response(503)
+    replies = iter([failing, ok_response()])
+    provider, client = make_provider(make_limiter(clock), [])
+
+    def slow_post(*_args, **_kwargs):
+        reply = next(replies)
+        if reply is failing:
+            clock.now += 25.0  # the request itself takes 25s, beyond the 3s budget
+        return reply
+
+    client.post.side_effect = slow_post
+
+    assert len(provider.generate_embedding("hello")) == DIM
+    assert client.post.call_count == 2
+    assert clock.sleeps == [0.5]
 
 
 def test_query_embedding_fails_fast_when_retry_after_exceeds_budget():
@@ -214,7 +233,7 @@ def test_total_wait_budget_bounds_repeated_backoff():
     )
 
     with pytest.raises(VoyageRateLimitError):
-        provider.generate_embedding("hello")
+        provider.generate_embeddings_batch(["hello"])
 
     assert sum(clock.sleeps) <= 5.0
     assert client.post.call_count == 3
@@ -257,10 +276,10 @@ def test_cooldown_from_one_provider_delays_another():
     # The first caller's 429 records the cooldown; stop it before it retries.
     first.max_retry_wait = 0.0
     with pytest.raises(VoyageRateLimitError):
-        first.generate_embedding("a")
+        first.generate_embeddings_batch(["a"])
     assert limiter.retry_after() == pytest.approx(8.0)
 
-    second.generate_embedding("b")
+    second.generate_embeddings_batch(["b"])
     assert clock.sleeps == [8.0]
     assert second_client.post.call_count == 1
 
@@ -274,6 +293,27 @@ def test_cooldown_makes_query_caller_fail_fast_without_request():
     with pytest.raises(VoyageRateLimitError):
         provider.generate_query_embedding("q")
     assert client.post.call_count == 0
+
+
+def test_default_budgets_let_batch_wait_out_capped_cooldown():
+    clock = FakeClock()
+    limiter = make_limiter(clock)
+    provider, client = make_provider(
+        limiter, [status_response(429, {"Retry-After": "120"}), ok_response()]
+    )
+
+    # Retry-After is capped at 30s, which fits the default batch budget.
+    assert len(provider.generate_embeddings_batch(["hello"])[0]) == DIM
+    assert clock.sleeps == [30.0]
+
+    # A 30s cooldown outlasts the single-text budget, so single-text calls fail without a request.
+    limiter.note_rate_limited(30.0)
+    with pytest.raises(VoyageRateLimitError):
+        provider.generate_embedding("a")
+    with pytest.raises(VoyageRateLimitError):
+        provider.generate_query_embedding("q")
+    assert clock.sleeps == [30.0]
+    assert client.post.call_count == 2
 
 
 def test_cooldown_is_shared_across_threads():

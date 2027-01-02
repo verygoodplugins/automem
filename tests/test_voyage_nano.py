@@ -39,7 +39,7 @@ def test_only_query_uses_local_model(monkeypatch):
         assert p.generate_query_embedding("question") == [1]
         p._make_request.assert_not_called()
         assert p.generate_embedding("document") == [2]
-        p._make_request.assert_called_once_with(["document"])
+        p._make_request.assert_called_once_with(["document"], max_wait=p.query_max_retry_wait)
         assert p.generate_embeddings_batch(["batch"]) == [[2]]
         p._make_request.assert_called_with(["batch"])
         nano.return_value.embed.assert_called_once_with("question")
