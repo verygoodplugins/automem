@@ -191,6 +191,7 @@ class FakeGraph:
                         importance,
                         memory.get("last_accessed"),
                         memory.get("relevance_score"),
+                        memory.get("type"),
                     ]
                 )
             if "AS decay_count" in query:
