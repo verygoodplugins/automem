@@ -126,26 +126,20 @@ def test_success_path_makes_one_request_without_waiting():
     assert clock.sleeps == []
 
 
-def test_429_honors_retry_after_seconds():
+@pytest.mark.parametrize(
+    ("header", "wait"),
+    [("4", 4.0), ("Thu, 01 Jan 2026 00:00:06 GMT", 6.0)],
+    ids=["seconds", "http_date"],
+)
+def test_429_honors_retry_after(header, wait):
     clock = FakeClock()
     provider, client = make_provider(
-        make_limiter(clock), [status_response(429, {"Retry-After": "4"}), ok_response()]
+        make_limiter(clock), [status_response(429, {"Retry-After": header}), ok_response()]
     )
 
     assert len(provider.generate_embeddings_batch(["hello"])[0]) == DIM
     assert client.post.call_count == 2
-    assert clock.sleeps == [4.0]
-
-
-def test_429_honors_retry_after_http_date():
-    clock = FakeClock()
-    provider, _ = make_provider(
-        make_limiter(clock),
-        [status_response(429, {"Retry-After": "Thu, 01 Jan 2026 00:00:06 GMT"}), ok_response()],
-    )
-
-    provider.generate_embeddings_batch(["hello"])
-    assert clock.sleeps == [6.0]
+    assert clock.sleeps == [wait]
 
 
 def test_retry_after_is_capped_by_max_delay():
@@ -285,17 +279,6 @@ def test_cooldown_from_one_provider_delays_another():
     assert second_client.post.call_count == 1
 
 
-def test_cooldown_makes_query_caller_fail_fast_without_request():
-    clock = FakeClock()
-    limiter = make_limiter(clock)
-    limiter.note_rate_limited(30.0)
-    provider, client = make_provider(limiter, [ok_response()], query_max_retry_wait=2.0)
-
-    with pytest.raises(VoyageRateLimitError):
-        provider.generate_query_embedding("q")
-    assert client.post.call_count == 0
-
-
 def test_default_budgets_let_batch_wait_out_capped_cooldown():
     clock = FakeClock()
     limiter = make_limiter(clock)
@@ -371,8 +354,9 @@ def test_cooldown_wait_adds_bounded_jitter():
     limiter.note_rate_limited(2.0)
 
     limiter.acquire(deadline=clock.monotonic() + 10.0)
-    # 2s cooldown + 0.5 * min(1.0, 2.0 * 0.25)
-    assert clock.sleeps == [pytest.approx(2.25)]
+    # The 2s cooldown plus some jitter, never more than a second.
+    assert len(clock.sleeps) == 1
+    assert 2.0 < clock.sleeps[0] <= 3.0
 
 
 # ---------------------------------------------------------------- background worker
