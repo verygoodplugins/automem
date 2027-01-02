@@ -116,8 +116,7 @@ def _provider_retry_after(state: Any) -> float:
     that the provider failed on as a missing vector and not as an exception.
     """
     retry_after = getattr(state.embedding_provider, "retry_after", None)
-    seconds = retry_after() if callable(retry_after) else 0.0
-    return max(0.0, float(seconds)) if isinstance(seconds, (int, float)) else 0.0
+    return retry_after() if retry_after else 0.0
 
 
 def process_embedding_batch(

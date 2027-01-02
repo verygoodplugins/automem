@@ -61,8 +61,6 @@ def parse_retry_after(value: Optional[str], now: Optional[float] = None) -> Opti
         when = email.utils.parsedate_to_datetime(text)
     except (TypeError, ValueError, IndexError, OverflowError):
         return None
-    if when is None:
-        return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=timezone.utc)
     current = time.time() if now is None else now
@@ -105,11 +103,6 @@ class VoyageRateLimiter:
         self._next_slot = 0.0
         # End of a backoff that a caller gave up on. Only retry_after() reports it.
         self._backoff_until = 0.0
-
-    def cooldown_remaining(self) -> float:
-        """Return the seconds left in the shared cooldown (0 when none)."""
-        with self._lock:
-            return max(0.0, self._cooldown_until - self.clock())
 
     def retry_after(self) -> float:
         """Return the seconds until another request is worth making (0 when now).
@@ -168,12 +161,8 @@ class VoyageRateLimiter:
         self._sleep(delay)
 
 
+# Shared by all Voyage providers in this process.
 _shared_rate_limiter = VoyageRateLimiter(VOYAGE_REQUESTS_PER_MINUTE)
-
-
-def get_shared_rate_limiter() -> VoyageRateLimiter:
-    """Return the limiter shared by all Voyage providers in this process."""
-    return _shared_rate_limiter
 
 
 class VoyageEmbeddingProvider(EmbeddingProvider):
@@ -253,7 +242,7 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         self.max_retry_delay = (
             VOYAGE_RETRY_MAX_DELAY_SECONDS if max_retry_delay is None else max_retry_delay
         )
-        self.rate_limiter = rate_limiter or get_shared_rate_limiter()
+        self.rate_limiter = rate_limiter or _shared_rate_limiter
         self.input_type = input_type
         self.query_input_type = query_input_type
 

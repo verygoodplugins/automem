@@ -242,11 +242,7 @@ def test_retries_exhausted_raises_last_status_error():
         provider.generate_embedding("hello")
     assert client.post.call_count == 2
     # The final 429 still holds other callers back.
-    assert limiter_cooldown(provider) == pytest.approx(1.0)
-
-
-def limiter_cooldown(provider: VoyageEmbeddingProvider) -> float:
-    return provider.rate_limiter.cooldown_remaining()
+    assert provider.retry_after() == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------- sharing
@@ -262,7 +258,7 @@ def test_cooldown_from_one_provider_delays_another():
     first.max_retry_wait = 0.0
     with pytest.raises(VoyageRateLimitError):
         first.generate_embedding("a")
-    assert limiter.cooldown_remaining() == pytest.approx(8.0)
+    assert limiter.retry_after() == pytest.approx(8.0)
 
     second.generate_embedding("b")
     assert clock.sleeps == [8.0]
