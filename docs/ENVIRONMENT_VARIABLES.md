@@ -457,6 +457,23 @@ Background worker that checks FalkorDB ↔ Qdrant consistency.
 | `SYNC_CHECK_INTERVAL_SECONDS` | How often to check for drift | `3600` | 1 hour |
 | `SYNC_AUTO_REPAIR` | Auto-fix inconsistencies | `true` | Set `false` for dry-run mode |
 
+The check queues two kinds of memories for the embedding worker: those without a point in
+Qdrant, and those whose point was written for an older text. For the second kind it compares
+the text in FalkorDB with the `content_hash` of the point, or with its `content` when the
+point is older than that field. Each check reads all texts from FalkorDB and the `content`
+and `content_hash` of all points, in pages of 1,000. For 15,000 memories that took about
+0.3 seconds on a laptop, and about 1.3 seconds for 60,000.
+
+The first check after an upgrade can queue more memories than before, because older versions
+looked at no more than the first 10,000 (`RESULTSET_SIZE` of FalkorDB).
+`POST /admin/sync` with `{"dry_run": true}` shows the numbers without changing anything.
+
+The check cannot tell whether a vector itself is right. It does not see a placeholder or
+other wrong vector that was saved with the present text, nor other fields of a point that
+differ from the graph, such as tags after Qdrant refused an update that left the text as it
+was. `POST /admin/reembed` with `{"force": true}` repairs both, for the 10,000 newest
+memories at most (`RESULTSET_SIZE`).
+
 ### Recall Settings
 
 | Variable | Description | Default |
@@ -692,8 +709,8 @@ All vector writers preserve graph temporal bounds, archive state, relevance and
 hierarchical tag prefixes. Existing incomplete vector payloads are not repaired
 just by upgrading: run `POST /admin/reembed` with `{"force": true}` or
 `scripts/reembed_embeddings.py` against the intended deployment after taking a
-backup. `/admin/sync` only repairs missing points, so it cannot backfill payload
-fields on existing points. Reembedding preserves archived/expired state and
+backup. `/admin/sync` only repairs missing points and points of an older text, so it
+cannot backfill payload fields on other points. Reembedding preserves archived/expired state and
 recomputes prefixes from graph tags.
 
 Background retries suppress automatic placeholder fallback after a real provider
@@ -706,15 +723,15 @@ collection has, they leave the memory to the background worker. A PATCH that cha
 text also removes the vector of the old text. Until the memory has its new vector, semantic
 recall cannot find it, and `/health` reports `degraded` with `sync_status: drift_detected`.
 Recall with one of its tags does find it. Keyword search only fills the places that vector
-search leaves free, so a plain text query may not. Older versions saved a placeholder, which `/health` and the
-sync repair cannot see. If memories were edited or stored in a batch during a provider
-failure then, run `POST /admin/reembed` with `{"force": true}` once.
+search leaves free, so a plain text query may not. When Qdrant refuses the new vector, the
+PATCH succeeds too and leaves the memory to the worker. Older versions saved a placeholder,
+which `/health` and the sync repair cannot see. If memories were edited or stored in a batch
+during a provider failure then, run `POST /admin/reembed` with `{"force": true}` once.
 
 The background worker checks graph content before storage and again after Qdrant
 confirms the write. A content change invalidates that vector and retries with the
 current text. These refreshes share the configured attempt limit; repeated edits
 or a concurrent edit on the final attempt can exhaust the job. Such a write is
 counted as failed/exhausted, never successful. An exhausted job removes the point if it
-was written for another text than the memory has now, so that the sync repair finds the
-memory. If Qdrant refuses that too, the old point stays: use forced reembedding then,
-because missing-point sync alone cannot detect stale text.
+was written for another text than the memory has now. If Qdrant refuses that too, the old
+point stays, and recall uses it until the next sync check or `POST /admin/sync` finds it.

@@ -3644,6 +3644,7 @@ def test_sync_worker_ignores_metapattern_missing_vector(mock_state):
         "falkordb_count": 1,
         "qdrant_count": 1,
         "missing_count": 0,
+        "outdated_count": 0,
     }
 
 

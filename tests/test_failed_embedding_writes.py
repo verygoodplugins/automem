@@ -1,15 +1,18 @@
 """A vector that could not be generated ends up right or missing, never present but wrong.
 
-The sync check finds a memory without a point. It cannot see a point whose vector belongs to
-another text, and a placeholder that stands in for a failed provider is such a vector.
+The sync check finds a memory without a point, and a point that was written for another text
+(see `test_outdated_vectors.py`). It cannot see a placeholder that stands in for a failed
+provider, because that point names the present text.
 """
 
 import hashlib
 import math
+from contextvars import Context
 from queue import Empty, Queue
 from types import SimpleNamespace
 
 import pytest
+from qdrant_client import models
 
 import app as automem_app
 from automem.embedding import runtime_bindings
@@ -85,6 +88,8 @@ class FilteringQdrant(MockQdrantClient):
         ]
 
     def delete(self, collection_name, points_selector, wait=False):
+        if not isinstance(points_selector, models.Filter):
+            return super().delete(collection_name, points_selector)
         if self.before_delete is not None:
             self.before_delete()
         for id_ in self._matching(points_selector):
@@ -150,6 +155,11 @@ def stack(client, mock_state, auth_headers, monkeypatch):  # noqa: F811
         "embedding_queue": Queue(),
         "embedding_pending": set(),
         "embedding_inflight": set(),
+        "vector_writes": [],
+        "outdated_vectors": [],
+        "sync_last_run": None,
+        "sync_last_result": None,
+        "original_text_index_status": "unknown",
         "enrichment_queue": None,
     }.items():
         monkeypatch.setattr(APP_STATE, name, value)
@@ -161,8 +171,12 @@ def stack(client, mock_state, auth_headers, monkeypatch):  # noqa: F811
     monkeypatch.setattr(runtime_bindings, "EMBEDDING_RETRY_BACKOFF_SECONDS", 0)
     api = automem_app.app.test_client()  # unlike `client`, usable while it serves a request
 
+    def request(method, path, body=None, headers=auth_headers):
+        """Each request has a context of its own, as in the threads of a server."""
+        return Context().run(api.open, path, method=method, headers=headers, json=body)
+
     def patch(**body):
-        response = api.patch(f"/memory/{MEMORY_ID}", headers=auth_headers, json=body)
+        response = request("PATCH", f"/memory/{MEMORY_ID}", body)
         assert response.status_code == 200, response.json
 
     def run_worker():
@@ -210,7 +224,7 @@ def stack(client, mock_state, auth_headers, monkeypatch):  # noqa: F811
         "timestamp": "2026-11-01T00:00:00+00:00",
     }
     store_point(OLD_TEXT)
-    return SimpleNamespace(
+    yield SimpleNamespace(
         provider=provider,
         qdrant=qdrant,
         graph=graph,
@@ -219,9 +233,11 @@ def stack(client, mock_state, auth_headers, monkeypatch):  # noqa: F811
         point=point,
         assert_right=assert_right,
         store_point=store_point,
-        post=lambda path, body: api.post(path, headers=auth_headers, json=body),
-        health=lambda: api.get("/health").json,
+        request=request,
+        post=lambda path, body: request("POST", path, body),
+        health=lambda: request("GET", "/health").json,
     )
+    assert APP_STATE.vector_writes == [], "a request left its note behind"
 
 
 @pytest.mark.parametrize("failure", ["error", "wrong-size"])

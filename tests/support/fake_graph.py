@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List
@@ -202,6 +203,22 @@ class FakeGraph:
                 if _memory_type_allowed(memory, excluded_types)
             )
             return FakeResult([[count]])
+
+        # Texts that the sync check compares: first all of them in windows of node ids,
+        # then the ones of some memories again
+        if "MATCH (m:Memory)" in query and "RETURN max(id(m))" in query:
+            return FakeResult([[len(self.memories) - 1 if self.memories else None]])
+
+        if " ".join(query.split()).endswith("RETURN m.id AS id, m.content AS content"):
+            excluded_types = params.get("excluded_types") or []
+            rows = [
+                [memory_id, memory.get("content")]
+                for node_id, (memory_id, memory) in enumerate(self.memories.items())
+                if params.get("lo", 0) <= node_id < params.get("hi", math.inf)
+                and memory_id in params.get("ids", [memory_id])
+                and _memory_type_allowed(memory, excluded_types)
+            ]
+            return FakeResult(self._apply_result_limits(rows, query))
 
         # Text of a memory that the sync check queues again
         if query.strip() == "MATCH (m:Memory {id: $id}) RETURN m.content":
@@ -541,7 +558,7 @@ class FakeGraph:
         ):
             rows = []
             for memory_id, memory in self.memories.items():
-                if memory.get("content"):
+                if memory.get("content") and memory_id in params.get("ids", [memory_id]):
                     rows.append(
                         [
                             memory_id,

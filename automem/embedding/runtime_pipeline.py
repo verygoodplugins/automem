@@ -127,7 +127,7 @@ def process_embedding_batch(
     Generated vectors are cached during storage retries, unless a late Qdrant connection
     changes the vector size. Queue task accounting and duplicate suppression cover all
     attempts, including backoff. An exhausted memory must not keep the vector of an older
-    text: the sync check repairs a missing point, but cannot see an outdated one.
+    text: recall would use it until the sync check finds it and the provider works again.
     """
     if not batch:
         return
@@ -259,13 +259,22 @@ def store_embedding_in_qdrant(
     # the first read while Qdrant is applying this request, even if it was issued
     # earlier. Revalidate after our write so that race triggers a fresh retry.
     latest = graph.query("MATCH (m:Memory {id: $id}) RETURN m", {"id": memory_id})
-    if getattr(latest, "result_set", None):
-        latest_properties = getattr(latest.result_set[0][0], "properties", {})
-        latest_content = latest_properties.get("content", content)
-        if latest_content != content:
-            if not isinstance(latest_content, str):
-                raise RuntimeError(f"Memory {memory_id} has invalid content")
-            raise EmbeddingContentChanged(memory_id, latest_content)
+    if not getattr(latest, "result_set", None):
+        # Deleting the memory can have removed its point before this write arrived
+        remove_outdated_point(
+            memory_id=memory_id,
+            get_qdrant_client_fn=get_qdrant_client_fn,
+            get_memory_graph_fn=get_memory_graph_fn,
+            collection_name=collection_name,
+            logger=logger,
+        )
+        return False
+    latest_properties = getattr(latest.result_set[0][0], "properties", {})
+    latest_content = latest_properties.get("content", content)
+    if latest_content != content:
+        if not isinstance(latest_content, str):
+            raise RuntimeError(f"Memory {memory_id} has invalid content")
+        raise EmbeddingContentChanged(memory_id, latest_content)
     logger.info("Stored embedding for %s in Qdrant", memory_id)
     return True
 
@@ -278,12 +287,13 @@ def remove_outdated_point(
     collection_name: str,
     logger: Any,
 ) -> None:
-    """Delete a memory's point if it was written for another text than the graph has.
+    """Delete a memory's point if the graph has another text, or no longer has the memory.
 
     For a memory whose changed text could not be embedded. Recall would return the old text
-    from the old point, and the sync check, which looks for missing points only, would never
-    replace it. Only the version of the point that was read here is deleted, so one that
-    another writer stores meanwhile stays. Errors are only logged.
+    from the old point until the sync check has found it and a provider has embedded the new
+    one. Also for a point that was written after its memory had been deleted, which nothing
+    else would remove. Only the version of the point that was read here is deleted, so one that another
+    writer stores meanwhile stays. Errors are only logged.
     """
     try:
         qdrant_client = get_qdrant_client_fn()
@@ -300,11 +310,10 @@ def remove_outdated_point(
         if not points:
             return
         result = graph.query("MATCH (m:Memory {id: $id}) RETURN m", {"id": memory_id})
-        if not getattr(result, "result_set", None):
-            return  # deleting a memory also deletes its point
-        content = getattr(result.result_set[0][0], "properties", {}).get("content")
-        if not isinstance(content, str) or point_has_text(points[0], content):
-            return
+        if getattr(result, "result_set", None):
+            content = getattr(result.result_set[0][0], "properties", {}).get("content")
+            if not isinstance(content, str) or point_has_text(points[0], content):
+                return
         qdrant_client.delete(
             collection_name=collection_name,
             points_selector=point_revision_filter(memory_id, points[0].payload.get("content_hash")),

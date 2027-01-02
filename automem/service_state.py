@@ -194,8 +194,10 @@ class ServiceState:
     # The newer text of a pending memory that was edited after it was queued
     embedding_new_texts: Dict[str, str] = field(default_factory=dict)
     embedding_lock: Lock = field(default_factory=Lock)
-    # Memories that a request is storing with a vector from its caller, once per request
+    # Memories whose point a request is about to write itself, once per request
     vector_writes: List[str] = field(default_factory=list)
+    # Memories whose point had the vector of an older text at the last sync check
+    outdated_vectors: List[str] = field(default_factory=list)
     # Background sync worker
     sync_thread: Optional[Thread] = None
     sync_stop_event: Optional[Event] = None

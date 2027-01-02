@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional
 
 from flask import Blueprint, abort, jsonify, request
 
 from automem.config import RECALL_EXCLUDED_TYPES
 from automem.stores.vector_payload import build_qdrant_payload
-from automem.sync.accounting import fetch_falkor_memory_ids, fetch_qdrant_point_ids
+from automem.sync.accounting import find_vector_drift
 
 
 def _parse_metadata(raw: Any) -> Dict[str, Any]:
@@ -38,15 +38,6 @@ def _parse_tags(raw: Any) -> List[str]:
     return []
 
 
-def _get_all_qdrant_ids(
-    qdrant_client: Any,
-    collection_name: str,
-    excluded_types: Optional[Set[str]] = None,
-) -> Set[str]:
-    """Fetch all point IDs from Qdrant collection."""
-    return fetch_qdrant_point_ids(qdrant_client, collection_name, excluded_types)
-
-
 def create_admin_blueprint_full(
     require_admin_token: Callable[[], None],
     get_qdrant_client: Callable[[], Any],
@@ -56,6 +47,8 @@ def create_admin_blueprint_full(
     generate_real_embeddings_batch: Optional[Callable[..., List[List[float]]]],
     utc_now: Callable[[], str],
     logger: Any,
+    state: Any,
+    enqueue_embedding: Callable[[str, str], None],
 ) -> Blueprint:
     bp = Blueprint("admin", __name__)
 
@@ -215,14 +208,16 @@ def create_admin_blueprint_full(
 
     @bp.route("/admin/sync", methods=["POST"])
     def sync_missing() -> Any:
-        """Find memories in FalkorDB missing from Qdrant and embed them.
+        """Embed memories that Qdrant misses, or holds with the vector of an older text.
 
-        This is a non-destructive operation that only adds missing embeddings.
-        Existing Qdrant vectors are not modified.
+        Missing points are added before the response. Outdated ones are queued for the
+        embedding worker: this request embeds from one early snapshot, and saving that over
+        an existing point could undo an edit that has finished meanwhile. Vectors of the
+        present text are not modified.
 
         Request body (JSON, optional):
             batch_size: int (default: 32, max: 100)
-            dry_run: bool (default: False) - if True, only report missing count
+            dry_run: bool (default: False) - if True, only report the counts
 
         Returns:
             JSON with sync results including counts and timing.
@@ -244,14 +239,10 @@ def create_admin_blueprint_full(
             batch_size = 32
         dry_run = bool(payload.get("dry_run", False))
 
-        # Get vector-sync-eligible memory IDs from FalkorDB.
-        falkor_ids = fetch_falkor_memory_ids(graph, RECALL_EXCLUDED_TYPES)
-
-        # Get vector-sync-eligible point IDs from Qdrant.
-        qdrant_ids = _get_all_qdrant_ids(qdrant_client, collection_name, RECALL_EXCLUDED_TYPES)
-
-        # Find missing (in FalkorDB but not in Qdrant)
-        missing_ids = falkor_ids - qdrant_ids
+        drift = find_vector_drift(
+            graph, qdrant_client, collection_name, RECALL_EXCLUDED_TYPES, state
+        )
+        falkor_ids, qdrant_ids, missing_ids = drift.memory_ids, drift.point_ids, drift.missing
         orphaned_ids = qdrant_ids - falkor_ids  # In Qdrant but not FalkorDB
 
         if dry_run:
@@ -261,13 +252,15 @@ def create_admin_blueprint_full(
                     "falkordb_count": len(falkor_ids),
                     "qdrant_count": len(qdrant_ids),
                     "missing_count": len(missing_ids),
+                    "outdated_count": len(drift.outdated),
                     "orphaned_count": len(orphaned_ids),
                     "missing_sample": list(missing_ids)[:10],
+                    "outdated_sample": list(drift.outdated)[:10],
                     "orphaned_sample": list(orphaned_ids)[:10],
                 }
             )
 
-        if not missing_ids:
+        if not missing_ids and not drift.outdated:
             return jsonify(
                 {
                     "status": "already_synced",
@@ -280,6 +273,9 @@ def create_admin_blueprint_full(
 
         if generate_real_embeddings_batch is None:
             abort(503, description="Embedding provider is not configured")
+
+        for memory_id, content in drift.outdated.items():
+            enqueue_embedding(memory_id, content)
 
         # Fetch full memory data for missing IDs
         # Process in batches to avoid huge IN clauses
@@ -370,6 +366,7 @@ def create_admin_blueprint_full(
             "qdrant_count": len(qdrant_ids) + synced,
             "synced": synced,
             "failed": failed,
+            "outdated_count": len(drift.outdated),
             "orphaned_count": len(orphaned_ids),
         }
         if failed_ids_list:
