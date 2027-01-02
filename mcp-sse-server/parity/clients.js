@@ -20,6 +20,34 @@ const require = createRequire(import.meta.url);
 export const API_URL = process.env.AUTOMEM_PARITY_API_URL || 'http://localhost:8001';
 export const API_TOKEN = process.env.AUTOMEM_PARITY_API_TOKEN || 'test-token';
 
+/**
+ * Wait until AutoMem has finished its background work on what was just stored.
+ *
+ * Enrichment and embedding run after a store returns, and they change what a
+ * recall shows: summaries, tags, temporal edges and vector matches. Reading
+ * before they finish compares two moments, not two transports. A store marks its
+ * work as pending before it returns, so one idle reading of /health is enough.
+ */
+export async function waitForBackgroundWork({ timeoutMs = 60_000, intervalMs = 100 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    // The signal also covers a response that stalls half way.
+    const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now()));
+    const response = await fetch(`${API_URL}/health`, { signal });
+    if (!response.ok) throw new Error(`GET /health returned ${response.status}`);
+    const { enrichment, embedding } = await response.json();
+    const left = [enrichment, embedding].reduce(
+      (sum, queue) => sum + (queue?.pending ?? 0) + (queue?.inflight ?? 0),
+      0
+    );
+    if (left === 0) return;
+    if (Date.now() >= deadline) {
+      throw new Error(`AutoMem still had ${left} background jobs after ${timeoutMs} ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+}
+
 export async function connectBothTransports() {
   const closers = [];
   const closeAll = async () => {

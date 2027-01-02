@@ -145,6 +145,8 @@ def register_blueprints(
         generate_real_embeddings_batch_fn,
         utc_now_fn,
         logger,
+        state,
+        enqueue_embedding_fn,
     )
 
     backup_bp = create_backup_blueprint(

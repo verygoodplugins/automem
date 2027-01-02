@@ -30,12 +30,59 @@ are not migrated by this change.
   - Body: `{ "content": "...", "tags": ["tag"], "importance": 0.7, "metadata": {} }`
   - Response: `{ "status": "success", "memory_id": "...", ... }`
 
+  - To link an explicitly stated relationship in the same graph write, include
+    `associations` on a single store. For example, an existing bug led to this fix.
+
+    ```json
+    {
+      "content": "The parser fix rejects empty keys.",
+      "associations": [
+        {"target_id": "b032490b-13f1-41e6-a349-2c2d7bdabe4d", "type": "LEADS_TO", "direction": "in"}
+      ],
+      "idempotency_key": "432adeae-7ddc-4c48-b66b-bfbf47040261"
+    }
+    ```
+
+    Each of 1–10 links requires an existing memory UUID and an authorable
+    `type`. Direction defaults to `out` (new → existing). Use `in` for existing
+    → new. Optional `strength` ranges from 0 to 1 and defaults to 0.5.
+    Use the separate supersede workflow for `INVALIDATED_BY` and `EVOLVED_INTO`.
+    Use `/associate` for additional edge properties or links between existing memories.
+    Batch stores do not accept inline links.
+
+    A 201 response includes `associations` in request order with zero-based
+    `index`, `memory1_id` (source), `memory2_id` (destination), `relation_type`
+    and `strength`. Invalid or duplicate links (400) and missing targets (404)
+    leave the graph unchanged. Vector indexing and enrichment follow the graph write.
+
+    To retry after losing a response, supply a fresh UUID `idempotency_key` on
+    the first linked store and resend the same body. While the memory exists,
+    replay returns 200 with its ID, confirmed links and `replayed: true`, leaving
+    later edits intact. On replay, `qdrant` reports current point availability
+    (`present`, `missing` or `unknown`). Indexing may still be pending.
+    Replays never write vectors. Changed requests, missing links and changed strengths
+    return 409. Additional edge metadata is outside this check. While a supplied vector
+    is being written, replay returns 409 and can be retried with the same key. This
+    guard expires after two minutes if the writer crashes. Without
+    a key, each successful POST creates a memory. Older servers can ignore
+    `associations`, so check for the link results before assuming success.
+
+- POST `/memory/batch`
+  - Body: `{ "memories": [{ "content": "...", "tags": ["tag"], "importance": 0.7, "metadata": {}, "timestamp": "...", "type": "...", "confidence": 0.9, "t_valid": "...", "t_invalid": "..." }], "sync_embeddings": false }` (max 500; items do not accept `embedding`)
+  - Response: `{ "status": "success", "stored": N, "memory_ids": [...], "qdrant": "queued", "enrichment": "queued", "query_time_ms": 12.3 }`
+  - All memories are written to FalkorDB first. By default their vectors are then queued for the background embedding worker, like `POST /memory`, so the response does not wait on the embedding provider and `qdrant` is `"queued"` (`"unconfigured"` without Qdrant). Until the worker is done, semantic recall cannot find the new memories and `/health` reports `drift_detected`. A server without that worker, such as a WSGI server that imports `app:app`, embeds before it responds, as with `"sync_embeddings": true`.
+  - `"sync_embeddings": true` generates and upserts vectors before responding (still after the graph write). Benchmark ingestion uses it because it snapshots or evaluates immediately afterwards. `qdrant` is then `"stored (N)"`, `"stored (N), queued (M)"`, `"queued"` or `"queued (fallback)"`.
+  - Ordering: in the default path, enrichment is enqueued at the same time as the embedding queue, and waits up to `ENRICHMENT_EMBEDDING_WAIT_SECONDS` for a memory's pending vector. If that wait times out or is disabled, semantic neighbor links (`SIMILAR_TO`) may be missing. With `sync_embeddings: true`, enrichment is queued after vectors are stored, except for any `queued (fallback)` vectors. Sync mode also embeds without re-checking content after the upsert, so it assumes a single writer; a concurrent `PATCH` to the same memory during embedding can leave a stale vector until the next sync check. A `DELETE` during embedding can leave the vector of the deleted memory behind.
+
 - GET `/memory/{id}`
   - Response: `{ "status": "success", "memory": { ... } }`
   - Errors: `404` if memory is missing, `500` on query failure, `503` if graph database is unavailable.
 
 - PATCH `/memory/{id}`
+  - `content`, when provided, must be a non-empty string no longer than `MEMORY_CONTENT_HARD_LIMIT`. Invalid content returns `400` and leaves the memory unchanged.
   - Body: any subset of fields (`content`, `tags`, `importance`, `type`, `confidence`, `timestamp`, `metadata`)
+  - `importance` and `confidence` must be numbers between 0 and 1. Numeric strings are converted to numbers, as in POST.
+  - `updated_at` is set to the current time unless the body sends one (`400` if it is invalid); `timestamp` and `last_accessed` keep their values.
   - Response: `{ "status": "success", "memory_id": "..." }`
 
 - DELETE `/memory/{id}`
@@ -79,7 +126,7 @@ Recall
     - In `current` mode, inline `relations[].memory` payloads follow the same lifecycle rules. Obsolete or unverifiable targets retain only their `id`; edge type, strength, and provenance remain available. Use `history` mode to retrieve historical inline content.
     - `current_only` remains supported for backward compatibility and wins over `state_mode` when both resolve to a value. A malformed `state_mode` is still rejected with `400` even when `current_only` is supplied — the value is validated before precedence is applied.
     - `state_debug=true` includes suppression/replacement details in `state_filter`.
-  - **Context hints**: `context`, `language`, `active_path`, `context_tags`, `context_types`, `priority_ids`
+  - **Context hints** include `context`, `language`, `active_path`, `context_tags`, `context_types` and `priority_ids`. Free-text searches do not activate coding-style priority. For a coding task, send `language=go` or `active_path=src/main.go` to prioritize relevant coding preferences. Explicit language takes precedence over a language in `context`, then the file extension. A question like “Where should I go?” runs as an ordinary search.
   - **Metadata sidecar search**: Text queries can admit bounded metadata candidates when the query strongly matches whitelisted metadata values. This is enabled by default and controlled by `RECALL_METADATA_SEARCH_ENABLED`; no extra request parameter is required.
   - **Graph expansion**:
     - `expand_relations` - Follow graph edges from seed results to related memories
@@ -179,16 +226,26 @@ Admin
 - POST `/admin/reembed`
   - Headers: requires both API and Admin tokens.
   - Body: `{ "batch_size": 32, "limit": 100, "force": false }`
-  - Response: `{ "status": "complete", "processed": N, "failed": K }`
+  - Embeds the memories again, the newest first, and replaces their points. `limit` stops after that many of the newest ones; leave it out to cover all of them. This includes memories whose vector is already right, so each one costs an embedding, with or without `force`.
+  - Response: `{ "status": "complete", "processed": N, "failed": K, "total": T }`, sent when the last batch is done. For a large collection that can take many minutes. `failed_ids` lists up to 10 memories that failed.
 
 Consolidation
+
+The decay step in `decay` and `full` runs reads eligible memories in pages, including collections above FalkorDB's result limit. It checks the number read against the initial count before writing scores. If the count changes during the scan, `consolidation.success` can be `false` with an incomplete scan error. Retry when the collection is stable. Use `dry_run` to check `consolidation.steps.decay.processed` without updating scores.
+
+Decay scores all eligible memories in FalkorDB. It skips Qdrant updates for types in `RECALL_EXCLUDED_TYPES` (by default, `MetaPattern`). These skips do not count as failures.
+
+The decay result also includes `vector_sync_failures`, the number of Qdrant score updates that raised an error. Graph updates continue if a vector write fails. A zero count does not verify that every point exists, and a dry run makes no vector writes.
+
+The creative step in `creative` and `full` runs infers only `DISCOVERED` relationships. It skips pairs of decisions and pairs without comparable embeddings. To record a known conflict, supply `CONTRADICTS` explicitly when associating the memories. Existing relationships are unaffected by this change.
 
 - POST `/consolidate`
   - Body: `{ "mode": "full"|"decay"|"creative"|"cluster"|"forget", "dry_run": true }`
   - Response: `{ "status": "success", "consolidation": {...} }`
+  - Returns `409` with `{ "error": ..., "active_run": {...} }` if a run started through this endpoint is still in flight, instead of starting a second run.
 
 - GET `/consolidate/status`
-  - Response: `{ "status": "success", "next_runs": {...}, "history": [...] }`
+  - Response: `{ "status": "success", "next_runs": {...}, "history": [...], "active_run": null | {"run_id", "mode", "dry_run", "started_at"} }`
 
 Stream
 

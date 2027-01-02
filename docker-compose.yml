@@ -60,9 +60,13 @@ services:
     restart: unless-stopped
 
   flask-api:
-    build: .
+    build:
+      context: .
+      args:
+        VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
     ports:
-      - "${AUTOMEM_API_HOST_PORT:-8001}:8001" # Flask API
+      # Keep the development API and its test credentials local by default.
+      - "${AUTOMEM_API_BIND_ADDRESS:-127.0.0.1}:${AUTOMEM_API_HOST_PORT:-8001}:8001"
     env_file:
       # Lab harness overrides (scripts/lab/run_recall_test.py writes this file).
       # Required so SEARCH_*/RECALL_*/CONSOLIDATION_* config actually reaches the
@@ -87,8 +91,11 @@ services:
       VOYAGE_API_KEY: ${VOYAGE_API_KEY:-}
       VOYAGE_MODEL: ${VOYAGE_MODEL:-voyage-4}
       VOYAGE_INPUT_TYPES: ${VOYAGE_INPUT_TYPES:-query}
+      VOYAGE_NANO_QUERIES: ${VOYAGE_NANO_QUERIES:-0}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      # Pass this through only when it is set. The OpenAI SDK uses an empty value as
+      # the address, and every call then fails.
+      OPENAI_BASE_URL:
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-text-embedding-3-small}
       # Pass these through only when intentionally configured. This preserves
       # Ollama's runtime defaults for EMBEDDING_PROVIDER=ollama and prevents

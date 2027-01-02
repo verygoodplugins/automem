@@ -2,7 +2,9 @@
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier, Event
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
@@ -401,8 +403,8 @@ def test_openai_provider_initialization(mock_openai_client):
         assert call_kwargs["api_key"] == "test-key"
         assert "timeout" in call_kwargs
         assert "max_retries" in call_kwargs
-        # No base_url when using default OpenAI
-        assert "base_url" not in call_kwargs
+        assert call_kwargs["base_url"] == "https://api.openai.com/v1"
+        assert provider.provider_name() == "openai:text-embedding-3-small"
 
 
 def test_openai_provider_initialization_with_base_url(mock_openai_client):
@@ -894,6 +896,37 @@ def test_provider_selection_explicit_placeholder():
 
 
 # ==================== Integration Tests with app.py ====================
+
+
+def test_cold_recall_workers_construct_only_one_provider(monkeypatch):
+    import app
+
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+    monkeypatch.setattr(app.state, "embedding_provider", None)
+    ready = Barrier(3, timeout=5)
+    duplicate = Event()
+    instances = []
+
+    def construct(**kwargs):
+        provider = Mock()
+        instances.append(provider)
+        if len(instances) > 1:
+            duplicate.set()
+        # Hold the first constructor open so concurrent calls see a cold cache.
+        duplicate.wait(0.2)
+        return provider
+
+    def initialize(_):
+        ready.wait()
+        app.init_embedding_provider()
+        return app.state.embedding_provider
+
+    monkeypatch.setattr("automem.embedding.fastembed.FastEmbedProvider", construct)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        providers = list(pool.map(initialize, range(3)))
+
+    assert len(instances) == 1
+    assert all(provider is instances[0] for provider in providers)
 
 
 def test_init_embedding_provider_caching():

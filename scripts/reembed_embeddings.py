@@ -15,6 +15,7 @@ Environment:
     EMBEDDING_MODEL:    OpenAI model (default: text-embedding-3-small)
     VECTOR_SIZE:        Embedding dimension (default: 1024)
 """
+
 from __future__ import annotations
 
 import argparse
@@ -35,6 +36,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from automem.config import EMBEDDING_MODEL, VECTOR_SIZE
+from automem.stores.memory_reader import fetch_memory_rows, find_memory_ids
 from automem.stores.vector_payload import build_qdrant_payload
 
 logger = logging.getLogger("reembed")
@@ -114,34 +116,9 @@ def get_qdrant_client() -> Optional[QdrantClient]:
     return QdrantClient(url=url, api_key=api_key)
 
 
-def fetch_memories(graph: Any, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-    query = """
-        MATCH (m:Memory)
-        RETURN m.id AS id,
-               m.content AS content,
-               m.tags AS tags,
-               m.importance AS importance,
-               m.timestamp AS timestamp,
-               m.type AS type,
-               m.confidence AS confidence,
-               m.metadata AS metadata,
-               m.updated_at AS updated_at,
-               m.last_accessed AS last_accessed,
-               m.t_valid AS t_valid,
-               m.t_invalid AS t_invalid,
-               m.archived AS archived,
-               m.relevance_score AS relevance_score
-        ORDER BY m.timestamp
-    """
-    params: Dict[str, Any] = {}
-    if limit is not None and limit > 0:
-        query += " LIMIT $limit"
-        params["limit"] = limit
-
-    result = graph.query(query, params)
-    rows = getattr(result, "result_set", result)
+def fetch_memories(graph: Any, memory_ids: List[Any]) -> List[Dict[str, Any]]:
     memories: List[Dict[str, Any]] = []
-    for row in rows or []:
+    for row in fetch_memory_rows(graph, memory_ids):
         memories.append(
             {
                 "id": row[0],
@@ -160,7 +137,6 @@ def fetch_memories(graph: Any, limit: Optional[int] = None) -> List[Dict[str, An
                 "relevance_score": row[13] if len(row) > 13 else None,
             }
         )
-    logger.info("Loaded %d memories from FalkorDB", len(memories))
     return memories
 
 
@@ -177,12 +153,12 @@ def parse_metadata(raw: Any) -> Dict[str, Any]:
     return {}
 
 
-def chunked(iterable: List[Dict[str, Any]], size: int) -> Iterable[List[Dict[str, Any]]]:
+def chunked(iterable: List[Any], size: int) -> Iterable[List[Any]]:
     for idx in range(0, len(iterable), size):
         yield iterable[idx : idx + size]
 
 
-def reembed_memories(memories: List[Dict[str, Any]], batch_size: int, provider: Any) -> None:
+def reembed_memories(graph: Any, memory_ids: List[Any], batch_size: int, provider: Any) -> None:
     qdrant = get_qdrant_client()
     if qdrant is None:
         raise SystemExit(1)
@@ -192,15 +168,19 @@ def reembed_memories(memories: List[Dict[str, Any]], batch_size: int, provider: 
 
     logger.info(
         "Re-embedding %d memories (dimension: %d, batch_size: %d)",
-        len(memories),
+        len(memory_ids),
         vector_size,
         batch_size,
     )
 
-    total = len(memories)
+    total = len(memory_ids)
     processed = 0
 
-    for batch in chunked(memories, batch_size):
+    for batch_ids in chunked(memory_ids, batch_size):
+        # Not earlier, because the whole run can take long and memories can change meanwhile
+        batch = fetch_memories(graph, batch_ids)
+        if not batch:
+            continue
         texts = [m["content"] or "" for m in batch]
         logger.info("Embedding batch %d-%d of %d", processed + 1, processed + len(batch), total)
 
@@ -222,7 +202,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Re-embed memories into Qdrant")
     parser.add_argument("--batch-size", type=int, default=32, help="Embedding batch size")
     parser.add_argument(
-        "--limit", type=int, default=0, help="Optional limit of memories to process"
+        "--limit", type=int, default=0, help="Only this many of the oldest memories (0: all)"
     )
     args = parser.parse_args()
 
@@ -232,11 +212,11 @@ def main() -> None:
 
     graph = get_graph()
     limit = args.limit if args.limit > 0 else None
-    memories = fetch_memories(graph, limit=limit)
-    if not memories:
+    memory_ids = find_memory_ids(graph, newest_first=False, limit=limit)
+    if not memory_ids:
         logger.info("No memories found")
         return
-    reembed_memories(memories, batch_size=max(1, args.batch_size), provider=provider)
+    reembed_memories(graph, memory_ids, batch_size=max(1, args.batch_size), provider=provider)
 
 
 if __name__ == "__main__":

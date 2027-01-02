@@ -2,7 +2,10 @@
 
 import json
 import os
+import re
+import time
 from datetime import datetime, timedelta, timezone
+from queue import Queue
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -155,6 +158,9 @@ class MockQdrantClient:
         )
 
 
+APP_STATE = app.state  # the object that the routes were created with
+
+
 @pytest.fixture
 def mock_state(monkeypatch):
     """Create mock service state with graph and Qdrant."""
@@ -265,6 +271,38 @@ def test_viewer_bootstrap_response(client, mock_state, monkeypatch):
     body = response.get_data(as_text=True)
     assert "viewer.example.com" in body
     assert "server" in body
+
+
+@pytest.mark.parametrize(
+    "path, expected_route",
+    [
+        ("", ""),
+        ("graph/abc", "./graph/abc"),
+        ("a%20b", "./a%20b"),
+        # Text that would end the string or the script block.
+        ("x%22;alert(1);%2F%2F", "./x%22;alert(1);//"),
+        ("%3C%2Fscript%3E%3Cb%3E", "./%3C/script%3E%3Cb%3E"),
+        # Text that a browser would read as another address without the leading "./".
+        ("javascript:alert(1)", "./javascript:alert(1)"),
+        ("http:%2Fevil.example", "./http:/evil.example"),
+        ("%5C%5Cevil.example", "./%5C%5Cevil.example"),
+    ],
+)
+def test_viewer_bootstrap_keeps_path_inside_viewer(
+    client, mock_state, monkeypatch, path, expected_route
+):
+    """The request path is only ever a path below GRAPH_VIEWER_URL, never script or another site."""
+    _ = mock_state
+    monkeypatch.setenv("GRAPH_VIEWER_URL", "https://viewer.example.com")
+
+    response = client.get(f"/viewer/{path}")
+
+    assert response.status_code == 200
+    body = response.get_data(as_text=True)
+    assert body.count("</script>") == 1
+    literals = dict(re.findall(r"const (base|relPath) = (.*);", body))
+    assert json.loads(literals["base"]) == "https://viewer.example.com/"
+    assert json.loads(literals["relPath"]) == expected_route
 
 
 def test_viewer_asset_redirect(client, mock_state, monkeypatch):
@@ -1538,7 +1576,9 @@ def test_recall_current_only_batch_loads_relation_replacements(client, mock_stat
     replacement_queries = [
         query
         for query, params in mock_state.memory_graph.queries
-        if "RETURN source_id" in query and set(params.get("ids") or []) == set(old_ids)
+        if "INVALIDATED_BY|EVOLVED_INTO" in query
+        and "RETURN collect([source_id" in query
+        and set(params.get("ids") or []) == set(old_ids)
     ]
     assert len(replacement_queries) == 1
 
@@ -3065,6 +3105,107 @@ def test_update_memory_preserves_temporal_validity_in_graph_and_qdrant(
     assert payload["t_invalid"] == original_invalid
 
 
+def test_update_memory_sets_updated_at_to_now_in_graph_and_qdrant(client, mock_state, auth_headers):
+    memory_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeef0"
+    created = "2026-01-01T00:00:00+00:00"
+    accessed = "2026-01-02T00:00:00+00:00"
+    mock_state.memory_graph.memories[memory_id] = {
+        "id": memory_id,
+        "content": "Original content",
+        "tags": ["test"],
+        "importance": 0.5,
+        "timestamp": created,
+        "updated_at": created,
+        "last_accessed": accessed,
+        "metadata": "{}",
+    }
+    mock_state.qdrant.points[memory_id] = {
+        "vector": [0.1] * 768,
+        "payload": {
+            "content": "Original content",
+            "tags": ["test"],
+            "timestamp": created,
+            "updated_at": created,
+            "last_accessed": accessed,
+        },
+    }
+
+    before = datetime.now(timezone.utc)
+    response = client.patch(
+        f"/memory/{memory_id}", json={"tags": ["test", "edited"]}, headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    memory = mock_state.memory_graph.memories[memory_id]
+    assert datetime.fromisoformat(memory["updated_at"]) >= before
+    assert memory["timestamp"] == created
+    assert memory["last_accessed"] == accessed
+    payload = mock_state.qdrant.points[memory_id]["payload"]
+    assert payload["updated_at"] == memory["updated_at"]
+    assert payload["timestamp"] == created
+    assert payload["last_accessed"] == accessed
+
+
+def test_update_memory_keeps_caller_updated_at(client, mock_state, auth_headers):
+    memory_id = "eeeeeeee-eeee-eeee-eeee-eeeeeeeeeef1"
+    created = "2026-01-01T00:00:00+00:00"
+    sent = "2026-03-04T05:06:07+00:00"
+    mock_state.memory_graph.memories[memory_id] = {
+        "id": memory_id,
+        "content": "Original content",
+        "timestamp": created,
+        "updated_at": created,
+        "metadata": "{}",
+    }
+
+    response = client.patch(
+        f"/memory/{memory_id}",
+        json={"content": "Edited content", "updated_at": sent},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert mock_state.memory_graph.memories[memory_id]["updated_at"] == sent
+
+    response = client.patch(
+        f"/memory/{memory_id}", json={"updated_at": "not-a-time"}, headers=auth_headers
+    )
+    assert response.status_code == 400
+
+
+def test_recall_time_desc_places_edited_memory_first(client, mock_state, auth_headers):
+    mock_state.memory_graph.memories.clear()
+    now = datetime.now(timezone.utc)
+    older_ts = (now - timedelta(days=3)).isoformat()
+    newer_ts = (now - timedelta(days=1)).isoformat()
+    edited_id = "10000000-0000-0000-0000-0000000000e1"
+    later_id = "10000000-0000-0000-0000-0000000000e2"
+    for memory_id, ts in ((edited_id, older_ts), (later_id, newer_ts)):
+        mock_state.memory_graph.memories[memory_id] = {
+            "id": memory_id,
+            "content": f"Memory {memory_id}",
+            "tags": ["cursor"],
+            "importance": 0.1,
+            "timestamp": ts,
+            "updated_at": ts,
+            "last_accessed": ts,
+            "metadata": "{}",
+        }
+
+    response = client.patch(
+        f"/memory/{edited_id}", json={"content": "Corrected memory"}, headers=auth_headers
+    )
+    assert response.status_code == 200
+
+    response = client.get(
+        "/recall?time_query=last 7 days&tags=cursor&limit=10&sort=time_desc",
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    ids = [result["id"] for result in response.get_json()["results"]]
+    assert ids[:2] == [edited_id, later_id]
+
+
 @pytest.mark.usefixtures("mock_state")
 def test_update_memory_invalid_id(client, auth_headers):
     """Test updating with an invalid (non-UUID) memory ID returns 400."""
@@ -3508,6 +3649,7 @@ def test_sync_worker_ignores_metapattern_missing_vector(mock_state):
         "falkordb_count": 1,
         "qdrant_count": 1,
         "missing_count": 0,
+        "outdated_count": 0,
     }
 
 
@@ -3633,6 +3775,46 @@ def test_consolidate_status(client, mock_state, auth_headers):
     data = response.get_json()
     assert "status" in data
     assert "next_runs" in data  # API returns 'next_runs' not 'tasks'
+
+
+def test_consolidate_rejects_concurrent_run(client, mock_state, auth_headers, monkeypatch):
+    """A second POST while a run is in flight gets 409 and does not start another run."""
+    calls = []
+    observed = {}
+
+    class ReentrantConsolidator:
+        def __init__(self, graph, vector_store, **kwargs):
+            pass
+
+        def consolidate(self, mode="full", dry_run=True):
+            calls.append(mode)
+            if len(calls) == 1:
+                # Simulate a retried request arriving while this run is still executing.
+                other = app.app.test_client()
+                observed["status"] = other.get("/consolidate/status", headers=auth_headers)
+                observed["second"] = other.post(
+                    "/consolidate", json={"mode": "full"}, headers=auth_headers
+                )
+            return {"mode": mode, "dry_run": dry_run}
+
+    monkeypatch.setattr(
+        "automem.consolidation.runtime_bindings.MemoryConsolidator", ReentrantConsolidator
+    )
+
+    first = client.post("/consolidate", json={"mode": "full"}, headers=auth_headers)
+    assert first.status_code == 200
+    assert calls == ["full"]  # the retry did not start a second run
+
+    active = observed["status"].get_json()["active_run"]
+    assert active["mode"] == "full"
+    assert observed["second"].status_code == 409
+    assert observed["second"].get_json()["active_run"]["run_id"] == active["run_id"]
+
+    # The guard is released once the run finishes.
+    assert client.get("/consolidate/status", headers=auth_headers).get_json()["active_run"] is None
+    rerun = client.post("/consolidate", json={"mode": "full"}, headers=auth_headers)
+    assert rerun.status_code == 200
+    assert calls == ["full", "full"]
 
 
 # ==================== Test Enrichment ====================
@@ -4190,7 +4372,7 @@ def test_batch_store_requires_confirmed_graph_write(client, mock_state, auth_hea
 
 
 def test_batch_store_success_confirms_graph_ids(client, mock_state, auth_headers):
-    """Successful POST /memory/batch writes graph rows before vector upsert."""
+    """Opt-in synchronous batch embeddings still upsert vectors before responding."""
     mock_state.embedding_provider = FakeEmbeddingProvider([[0.4] * config.VECTOR_SIZE])
 
     response = client.post(
@@ -4202,7 +4384,8 @@ def test_batch_store_success_confirms_graph_ids(client, mock_state, auth_headers
                     "type": "Context",
                     "tags": ["issue-202"],
                 }
-            ]
+            ],
+            "sync_embeddings": True,
         },
         headers=auth_headers,
     )
@@ -4210,6 +4393,7 @@ def test_batch_store_success_confirms_graph_ids(client, mock_state, auth_headers
     assert response.status_code == 201
     data = response.get_json()
     assert data["status"] == "success"
+    assert data["qdrant"] == "stored (1)"
     [memory_id] = data["memory_ids"]
     assert memory_id in mock_state.memory_graph.memories
     assert memory_id in mock_state.qdrant.points
@@ -4243,7 +4427,10 @@ def test_batch_store_graph_params_exclude_caller_metadata_maps(client, mock_stat
 
     response = client.post(
         "/memory/batch",
-        json={"memories": [{"content": "Batch metadata key probe", "metadata": metadata}]},
+        json={
+            "memories": [{"content": "Batch metadata key probe", "metadata": metadata}],
+            "sync_embeddings": True,
+        },
         headers=auth_headers,
     )
 
@@ -4313,6 +4500,135 @@ def test_create_association_encodes_map_property_values(client, mock_state, auth
     assert row["props"]["observations"] == ["plain", json.dumps({"x-y": 2})]
     # Rows and props are maps with server-chosen keys; no caller-supplied map remains.
     assert _map_param_paths(list(row["props"].values())) == []
+
+
+class SlowFailingEmbeddingProvider(FailingEmbeddingProvider):
+    """Provider that blocks like a rate-limited API before failing."""
+
+    def __init__(self, delay_seconds):
+        super().__init__()
+        self.delay_seconds = delay_seconds
+
+    def generate_embedding(self, text):
+        time.sleep(self.delay_seconds)
+        return super().generate_embedding(text)
+
+    def generate_embeddings_batch(self, texts):
+        time.sleep(self.delay_seconds)
+        return super().generate_embeddings_batch(texts)
+
+
+def _queued_embeddings(state):
+    items = []
+    while not state.embedding_queue.empty():
+        items.append(state.embedding_queue.get_nowait())
+    return items
+
+
+def test_batch_store_queues_embeddings_without_calling_provider(
+    client, mock_state, auth_headers, monkeypatch
+):
+    """Default batch store persists the graph and returns without waiting on the provider."""
+    provider = SlowFailingEmbeddingProvider(delay_seconds=5)
+    mock_state.embedding_provider = provider
+    mock_state.embedding_queue = Queue()
+    # The route reads the state it was created with, which `mock_state` does not replace.
+    monkeypatch.setattr(APP_STATE, "embedding_queue", mock_state.embedding_queue)
+    contents = ["Queued batch one", "Queued batch two", "Queued batch three"]
+
+    started = time.perf_counter()
+    response = client.post(
+        "/memory/batch",
+        json={"memories": [{"content": c, "type": "Context"} for c in contents]},
+        headers=auth_headers,
+    )
+    elapsed = time.perf_counter() - started
+
+    assert response.status_code == 201, response.get_json()
+    assert elapsed < provider.delay_seconds
+    assert provider.batch_calls == []
+    assert provider.single_calls == []
+    data = response.get_json()
+    assert data["qdrant"] == "queued"
+    assert data["stored"] == len(contents)
+    memory_ids = data["memory_ids"]
+    assert all(mid in mock_state.memory_graph.memories for mid in memory_ids)
+    assert mock_state.qdrant.upsert_calls == []
+    assert _queued_embeddings(mock_state) == list(zip(memory_ids, contents))
+
+
+def test_batch_store_without_qdrant_skips_embeddings(client, mock_state, auth_headers):
+    """No vector store means nothing to embed or queue, as with POST /memory."""
+    provider = FailingEmbeddingProvider()
+    mock_state.embedding_provider = provider
+    mock_state.embedding_queue = Queue()
+    mock_state.qdrant = None
+
+    for sync_embeddings in (False, True):
+        response = client.post(
+            "/memory/batch",
+            json={"memories": [{"content": "No vector store"}], "sync_embeddings": sync_embeddings},
+            headers=auth_headers,
+        )
+        assert response.status_code == 201, response.get_json()
+        assert response.get_json()["qdrant"] == "unconfigured"
+    assert provider.batch_calls == []
+    assert provider.single_calls == []
+    assert mock_state.embedding_queue.empty()
+
+
+def test_batch_store_sync_embeddings_writes_graph_first(client, mock_state, auth_headers):
+    """Opt-in synchronous embedding starts only after every memory is persisted."""
+    seen_in_graph = []
+
+    class RecordingProvider(FakeEmbeddingProvider):
+        def generate_embeddings_batch(self, texts):
+            stored = {m["content"] for m in mock_state.memory_graph.memories.values()}
+            seen_in_graph.append(all(text in stored for text in texts))
+            return super().generate_embeddings_batch(texts)
+
+    mock_state.embedding_provider = RecordingProvider([[0.5] * config.VECTOR_SIZE] * 2)
+    response = client.post(
+        "/memory/batch",
+        json={
+            "memories": [{"content": "Sync first"}, {"content": "Sync second"}],
+            "sync_embeddings": True,
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 201, response.get_json()
+    assert seen_in_graph == [True]
+    assert set(response.get_json()["memory_ids"]) <= set(mock_state.qdrant.points)
+
+
+def test_batch_store_sync_embeddings_skipped_when_graph_write_fails(
+    client, mock_state, auth_headers
+):
+    """A failed graph write no longer wastes embedding provider calls."""
+    provider = FakeEmbeddingProvider([[0.3] * config.VECTOR_SIZE])
+    mock_state.embedding_provider = provider
+    mock_state.memory_graph = EmptyStoreResultGraph()
+
+    response = client.post(
+        "/memory/batch",
+        json={"memories": [{"content": "Doomed write"}], "sync_embeddings": True},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 500
+    assert provider.batch_calls == []
+
+
+def test_batch_store_rejects_non_boolean_sync_embeddings(client, mock_state, auth_headers):
+    response = client.post(
+        "/memory/batch",
+        json={"memories": [{"content": "Flag check"}], "sync_embeddings": "yes"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert mock_state.memory_graph.memories == {}
 
 
 def test_invalid_json_payload(client, mock_state, auth_headers):
@@ -5456,16 +5772,8 @@ def test_recall_current_only_supersession_chain_depth_bounded(client, mock_state
     assert data["results"][0]["state_replaces"] == source_id
 
 
-def test_recall_current_only_single_hop_fires_exactly_one_chain_round(
-    client, mock_state, auth_headers
-):
-    """A single-hop replacement costs exactly one extra chain query.
-
-    The resolver can't know the chain ended until it asks: after the
-    first-hop batch resolves old -> replacement, one additional (empty)
-    chain round runs against the replacement head before resolution
-    stops. So the single-hop case is first-hop + 1, not first-hop only.
-    """
+def test_recall_current_only_single_hop_needs_no_followup_query(client, mock_state, auth_headers):
+    """The first graph read confirms when a replacement has no successors."""
     mock_state.memory_graph.memories.clear()
     mock_state.memory_graph.relationships.clear()
     old_id = "ee000000-0000-0000-0000-000000000040"
@@ -5481,10 +5789,12 @@ def test_recall_current_only_single_hop_fires_exactly_one_chain_round(
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
-    # one first-hop batch + one (empty) chain round for the replacement head
-    assert len(replacement_queries) == 2
+    # The first hop verifies there are no successors in the same read.
+    assert len(replacement_queries) == 1
 
 
 def test_recall_current_only_no_replacements_fires_single_query(client, mock_state, auth_headers):
@@ -5498,7 +5808,9 @@ def test_recall_current_only_no_replacements_fires_single_query(client, mock_sta
 
     assert response.status_code == 200
     replacement_queries = [
-        query for query, _params in mock_state.memory_graph.queries if "RETURN source_id" in query
+        query
+        for query, _params in mock_state.memory_graph.queries
+        if "RETURN collect([source_id" in query
     ]
     assert len(replacement_queries) == 1
 
@@ -5575,3 +5887,32 @@ def test_recall_preference_explicit_invalidation_returns_replacement_only(
     data = response.get_json()
     assert [result["id"] for result in data["results"]] == [new_pref]
     assert data["state_filter"]["suppressed_count"] == 1
+
+
+def test_metadata_index_tracks_store_patch_and_batch(client, mock_state, auth_headers, monkeypatch):
+    from automem.stores import metadata_index as ix
+
+    monkeypatch.setattr(ix, "MODE", "shadow")
+    mock_state.embedding_provider = FakeEmbeddingProvider([[0.5] * config.VECTOR_SIZE])
+    payload = {"content": "index probe", "type": "Context", "metadata": {"project": "voyager"}}
+    created = client.post("/memory", json=payload, headers=auth_headers)
+    assert created.status_code == 201
+    memory_id = created.get_json()["memory_id"]
+    patched = client.patch(
+        f"/memory/{memory_id}", json={"metadata": {"project": "mercury"}}, headers=auth_headers
+    )
+    assert patched.status_code == 200
+    batch = client.post("/memory/batch", json={"memories": [payload]}, headers=auth_headers)
+    assert batch.status_code == 201
+    writes = [(q, p) for q, p in mock_state.memory_graph.queries if "metadata_values_v2 =" in q]
+    assert len(writes) == 3
+    for stmt, params in writes:
+        assert ix.LEGACY_MARKER in stmt
+        row = params["memories"][0] if "memories" in params else params
+        assert row[ix.FIELD] == ix.projection(row["metadata"])
+        assert row[ix.FIELD]
+    assert writes[0][1][ix.FIELD] != writes[1][1][ix.FIELD]
+    for response in (created, patched, batch):
+        assert ix.FIELD not in response.get_data(as_text=True)
+    for point in mock_state.qdrant.points.values():
+        assert ix.FIELD not in point["payload"]

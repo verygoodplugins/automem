@@ -30,7 +30,7 @@ def test_init_openai_passes_base_url_when_configured():
     assert state.openai_client is openai_client
 
 
-def test_init_openai_omits_base_url_when_unset():
+def test_init_openai_uses_default_base_url_when_blank():
     state = SimpleNamespace(openai_client=None)
     logger = Mock()
     openai_cls = Mock()
@@ -49,5 +49,8 @@ def test_init_openai_omits_base_url_when_unset():
         get_env_fn=env.get,
     )
 
-    openai_cls.assert_called_once_with(api_key="test-key")
+    openai_cls.assert_called_once_with(
+        api_key="test-key",
+        base_url="https://api.openai.com/v1",
+    )
     assert state.openai_client is openai_client

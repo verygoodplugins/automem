@@ -4,6 +4,9 @@ import hashlib
 import random
 from typing import Any, Callable, List, Optional
 
+# Any embedding model takes this, so a provider that fails on it is not working at all.
+PROVIDER_CHECK_TEXT = "test"
+
 
 def normalize_tags(value: Any) -> List[str]:
     if value is None:
@@ -22,7 +25,8 @@ def coerce_importance(value: Any) -> float:
         score = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError("'importance' must be a number") from exc
-    if score < 0 or score > 1:
+    # Written this way round so that NaN, which fails every comparison, is rejected.
+    if not 0 <= score <= 1:
         raise ValueError("'importance' must be between 0 and 1")
     return score
 
@@ -63,11 +67,18 @@ def generate_real_embedding(
     logger: Any,
     placeholder_embedding: Callable[[str], List[float]],
     query: bool = False,
+    allow_placeholder_fallback: bool = True,
 ) -> List[float]:
-    """Generate an embedding using the configured provider (query=True for search queries)."""
+    """Generate an embedding using the configured provider (query=True for search queries).
+
+    When the provider fails, the result is a placeholder, or an exception if
+    ``allow_placeholder_fallback`` is False. Pass False for a vector that is saved.
+    """
     init_embedding_provider()
 
     if state.embedding_provider is None:
+        if not allow_placeholder_fallback:
+            raise RuntimeError("No embedding provider available")
         logger.warning("No embedding provider available, using placeholder")
         return placeholder_embedding(content)
 
@@ -79,15 +90,23 @@ def generate_real_embedding(
         else:
             embedding = provider.generate_embedding(content)
         if not isinstance(embedding, list) or len(embedding) != expected_dim:
+            dims = len(embedding) if isinstance(embedding, list) else "invalid"
+            if not allow_placeholder_fallback:
+                raise ValueError(
+                    f"Provider {provider.provider_name()} returned {dims} dims "
+                    f"(expected {expected_dim})"
+                )
             logger.warning(
                 "Provider %s returned %s dims (expected %d); falling back to placeholder",
                 state.embedding_provider.provider_name(),
-                len(embedding) if isinstance(embedding, list) else "invalid",
+                dims,
                 expected_dim,
             )
             return placeholder_embedding(content)
         return embedding
     except Exception as exc:
+        if not allow_placeholder_fallback:
+            raise
         logger.warning("Failed to generate embedding: %s", str(exc))
         return placeholder_embedding(content)
 
@@ -101,8 +120,14 @@ def generate_real_embeddings_batch(
     placeholder_embedding: Callable[[str], List[float]],
     allow_placeholder_fallback: bool = True,
     allow_placeholder_provider: bool = False,
-) -> List[List[float]]:
-    """Generate multiple embeddings in a single batch for efficiency."""
+    allow_missing: bool = False,
+) -> List[Optional[List[float]]]:
+    """Generate multiple embeddings in a single batch for efficiency.
+
+    Without ``allow_placeholder_fallback``, an item that the provider fails on raises an
+    exception, or gives None if ``allow_missing`` is True. Then the items after it also
+    give None, without a call for each of them, if the provider has stopped working.
+    """
     init_embedding_provider()
 
     if not contents:
@@ -146,21 +171,43 @@ def generate_real_embeddings_batch(
             exc,
         )
 
+    def embed_one(content: str) -> List[float]:
+        embedding = provider.generate_embedding(content)
+        if not isinstance(embedding, list) or len(embedding) != expected_dim:
+            raise ValueError(
+                f"expected {expected_dim} dims, got "
+                f"{len(embedding) if isinstance(embedding, list) else 'invalid'}"
+            )
+        return embedding
+
     # Per-item fallback: single-input calls may succeed even when the batch
     # endpoint fails (e.g. Voyage hanging on multi-input requests).
-    results: List[List[float]] = []
+    results: List[Optional[List[float]]] = []
     placeholder_count = 0
     for content in contents:
         try:
-            embedding = provider.generate_embedding(content)
-            if not isinstance(embedding, list) or len(embedding) != expected_dim:
-                raise ValueError(
-                    f"expected {expected_dim} dims, got "
-                    f"{len(embedding) if isinstance(embedding, list) else 'invalid'}"
-                )
-            results.append(embedding)
+            results.append(embed_one(content))
         except Exception as exc:
             if not allow_placeholder_fallback:
+                if allow_missing:
+                    logger.warning("No embedding for item %d: %s", len(results) + 1, exc)
+                    results.append(None)
+                    untried = len(contents) - len(results)
+                    if untried:
+                        # Was this text refused, or does the provider fail on everything?
+                        # Counting failures cannot tell: refused texts can come in a row.
+                        try:
+                            embed_one(PROVIDER_CHECK_TEXT)
+                        except Exception as check_exc:
+                            logger.warning(
+                                "Provider %s is not working (%s); not trying %d more items",
+                                provider_name,
+                                check_exc,
+                                untried,
+                            )
+                            results.extend([None] * untried)
+                            break
+                    continue
                 raise RuntimeError(
                     f"Failed to generate provider embedding for item "
                     f"{len(results) + 1}/{len(contents)}"

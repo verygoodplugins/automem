@@ -3,10 +3,9 @@ name: MCP Transport Parity Audit
 # Diffs the MCP bridge against the local MCP server, both on one live AutoMem.
 # See docs/MCP_TRANSPORT_PARITY.md for the contract.
 #
-# Both serve the same package, so a full pass is expected. Recall text can still
-# differ on a live service because of enrichment timing and recency; a difference
-# in any other tool is a bug. That noise is why this stays manual. The required
-# per-PR contract tests run in CI's node-test job and need no live stack.
+# Both serve the same package, so a full pass is expected and any difference is a
+# bug. This stays manual because it needs a live stack. The required per-PR
+# contract tests run in CI's node-test job and need none.
 
 on:
   workflow_dispatch:

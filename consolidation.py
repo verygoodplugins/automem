@@ -9,6 +9,7 @@ Implements biological memory consolidation patterns:
 - Controlled forgetting with archival
 """
 
+import hashlib
 import json
 import logging
 import math
@@ -18,14 +19,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Set
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 try:  # pragma: no cover - optional dependency in tests
     from qdrant_client.http import models as qdrant_models
 except ImportError:  # pragma: no cover - degraded mode when qdrant is absent
     qdrant_models = None
 
-from automem.config import FILTERABLE_RELATIONS, IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
+from automem.backup import _resultset_cap
+from automem.config import (
+    IDENTITY_SYNTHESIS_ENABLED,
+    RECALL_EXCLUDED_TYPES,
+    normalize_relation_type,
+)
+from automem.utils.openai_endpoint import resolve_openai_base_url
 from automem.utils.time import _parse_iso_datetime
 
 logger = logging.getLogger(__name__)
@@ -101,20 +108,30 @@ def _load_embedding(raw: Any) -> Optional[List[float]]:
     return None
 
 
-def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> float:
-    """Compute cosine similarity between two vectors."""
+def _cluster_identity(memory_ids: Sequence[str]) -> tuple[str, str]:
+    """Derive a deterministic (cluster_id, cluster_signature) from member IDs."""
 
+    canonical = "\x00".join(sorted({str(mid) for mid in memory_ids}))
+    signature = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    cluster_id = str(uuid5(NAMESPACE_URL, f"automem:cluster:{signature}"))
+    return cluster_id, signature
+
+
+def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> Optional[float]:
+    """Return None when cosine is undefined. Orthogonal vectors have a valid score of zero."""
     if len(vec1) != len(vec2):
-        return 0.0
+        return None
 
     dot_product = sum(a * b for a, b in zip(vec1, vec2))
     norm_a = math.sqrt(sum(a * a for a in vec1))
     norm_b = math.sqrt(sum(b * b for b in vec2))
+    denominator = norm_a * norm_b
+    if not denominator or not math.isfinite(denominator):
+        return None
 
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-
-    similarity = dot_product / (norm_a * norm_b)
+    similarity = dot_product / denominator
+    if not math.isfinite(similarity):
+        return None
     return max(-1.0, min(1.0, similarity))
 
 
@@ -179,8 +196,10 @@ class MemoryConsolidator:
             if not api_key:
                 logger.warning("OPENAI_API_KEY not set; identity synthesis unavailable")
                 return None
-            base_url = (os.environ.get("OPENAI_BASE_URL") or "").strip() or None
-            return openai.OpenAI(api_key=api_key, **({"base_url": base_url} if base_url else {}))
+            return openai.OpenAI(
+                api_key=api_key,
+                base_url=resolve_openai_base_url(os.environ.get("OPENAI_BASE_URL")),
+            )
         except Exception:
             logger.exception("Failed to create OpenAI client")
             return None
@@ -388,6 +407,13 @@ class MemoryConsolidator:
 
         for idx, mem1 in enumerate(memories):
             for mem2 in memories[idx + 1 :]:
+                # Dissimilar decisions can both be true. Never turn this pair into
+                # a contradiction or let it fall through to a temporal discovery.
+                if mem1.type == mem2.type == "Decision":
+                    continue
+                if not mem1.embeddings or not mem2.embeddings:
+                    continue
+
                 existing_check = """
                     MATCH (m1:Memory {id: $id1})-[r]-(m2:Memory {id: $id2})
                     RETURN COUNT(r) as count
@@ -399,37 +425,22 @@ class MemoryConsolidator:
                 if existing_rows and existing_rows[0] and existing_rows[0][0]:
                     continue
 
-                similarity = 0.0
-                if mem1.embeddings and mem2.embeddings:
-                    try:
-                        similarity = _cosine_similarity(mem1.embeddings, mem2.embeddings)
-                        if math.isnan(similarity):
-                            similarity = 0.0
-                    except Exception:
-                        logger.debug(
-                            "Unable to compute similarity between %s and %s",
-                            mem1.id,
-                            mem2.id,
-                        )
-                        similarity = 0.0
+                try:
+                    similarity = _cosine_similarity(mem1.embeddings, mem2.embeddings)
+                except (ArithmeticError, TypeError, ValueError):
+                    logger.debug("Unable to compare embeddings for %s and %s", mem1.id, mem2.id)
+                    continue
+                if similarity is None:
+                    continue
 
-                connection_type: Optional[str] = None
                 connection_kind: Optional[str] = None
-                confidence = 0.0
-
-                if mem1.type == "Decision" and mem2.type == "Decision":
-                    if similarity < 0.3:
-                        connection_type = "CONTRASTS_WITH"
-                        confidence = 0.6
-                elif {mem1.type, mem2.type} == {
+                if {mem1.type, mem2.type} == {
                     "Insight",
                     "Pattern",
                 } and similarity > 0.5:
-                    connection_type = "DISCOVERED"
                     connection_kind = "explains"
                     confidence = 0.7
                 elif similarity > 0.7 and (mem1.type or "") != (mem2.type or ""):
-                    connection_type = "DISCOVERED"
                     connection_kind = "shares_theme"
                     confidence = min(1.0, similarity)
                 else:
@@ -437,16 +448,15 @@ class MemoryConsolidator:
                     t2 = _parse_iso_datetime(mem2.timestamp)
                     if t1 and t2:
                         if abs((t1 - t2).days) < 7 and similarity < 0.4:
-                            connection_type = "DISCOVERED"
                             connection_kind = "parallel_context"
                             confidence = 0.5
 
-                if connection_type:
+                if connection_kind:
                     associations.append(
                         {
                             "memory1_id": mem1.id,
                             "memory2_id": mem2.id,
-                            "type": connection_type,
+                            "type": "DISCOVERED",
                             "kind": connection_kind,
                             "confidence": confidence,
                             "similarity": similarity,
@@ -562,7 +572,7 @@ class MemoryConsolidator:
         for i in range(len(memories)):
             for j in range(i + 1, len(memories)):
                 similarity = _cosine_similarity(embeddings[i], embeddings[j])
-                if similarity >= self.similarity_threshold:
+                if similarity is not None and similarity >= self.similarity_threshold:
                     adjacency[i].add(j)
                     adjacency[j].add(i)
 
@@ -588,13 +598,15 @@ class MemoryConsolidator:
                 components.append([memories[i] for i in sorted(component)])
 
         for cluster_mems in components:
+            ordered_mems = sorted(cluster_mems, key=lambda m: m.id)
+
             # Calculate cluster theme
-            types = [m.type or "Memory" for m in cluster_mems]
-            dominant_type = max(set(types), key=types.count)
+            types = [m.type or "Memory" for m in ordered_mems]
+            dominant_type = max(sorted(set(types)), key=types.count)
 
             # Find temporal range
             timestamps = []
-            for m in cluster_mems:
+            for m in ordered_mems:
                 parsed = _parse_iso_datetime(m.timestamp)
                 if parsed:
                     timestamps.append(parsed)
@@ -604,14 +616,18 @@ class MemoryConsolidator:
             else:
                 time_span_days = 0
 
+            memory_ids = [m.id for m in ordered_mems]
+            cluster_id, cluster_signature = _cluster_identity(memory_ids)
+
             clusters.append(
                 {
-                    "cluster_id": str(uuid4()),
-                    "memory_ids": [m.id for m in cluster_mems],
-                    "size": len(cluster_mems),
+                    "cluster_id": cluster_id,
+                    "cluster_signature": cluster_signature,
+                    "memory_ids": memory_ids,
+                    "size": len(ordered_mems),
                     "dominant_type": dominant_type,
                     "time_span_days": time_span_days,
-                    "sample_content": cluster_mems[0].content[:100],
+                    "sample_content": ordered_mems[0].content[:100],
                     "created_at": datetime.now(timezone.utc).isoformat(),
                 }
             )
@@ -873,15 +889,14 @@ class MemoryConsolidator:
                 created = 0
                 for assoc in associations:
                     if not dry_run:
-                        # Map heuristic discovery types into internal relations.
+                        # Only inferred discoveries belong to this writer. Explicit
+                        # assertions such as CONTRADICTS go through the association API.
                         rel_type, rel_props = normalize_relation_type(
-                            str(assoc.get("type") or "RELATES_TO"),
+                            str(assoc.get("type") or ""),
                             {"kind": assoc.get("kind")} if assoc.get("kind") else {},
                         )
-                        if rel_type == "CONTRASTS_WITH":
-                            rel_type = "CONTRADICTS"
-                        if rel_type not in FILTERABLE_RELATIONS:
-                            rel_type = "RELATES_TO"
+                        if rel_type != "DISCOVERED":
+                            continue
 
                         # Build a typed MERGE with standard properties
                         set_clauses = [
@@ -893,12 +908,11 @@ class MemoryConsolidator:
                             "updated_at": assoc.get("discovered_at"),
                         }
                         kind = rel_props.get("kind")
-                        if rel_type == "DISCOVERED":
-                            set_clauses.append("r.origin = $origin")
-                            params["origin"] = "consolidation"
-                            if kind:
-                                set_clauses.append("r.kind = $kind")
-                                params["kind"] = kind
+                        set_clauses.append("r.origin = $origin")
+                        params["origin"] = "consolidation"
+                        if kind:
+                            set_clauses.append("r.kind = $kind")
+                            params["kind"] = kind
                         # Attach confidence/similarity when applicable
                         if assoc.get("confidence") is not None:
                             set_clauses.append("r.confidence = $confidence")
@@ -910,7 +924,7 @@ class MemoryConsolidator:
                         query = f"""
                             MATCH (m1:Memory {{id: $id1}})
                             MATCH (m2:Memory {{id: $id2}})
-                            MERGE (m1)-[r:{rel_type}]->(m2)
+                            MERGE (m1)-[r:DISCOVERED]->(m2)
                             SET {', '.join(set_clauses)}
                         """
                         try:
@@ -936,41 +950,56 @@ class MemoryConsolidator:
                 logger.info("Clustering similar memories...")
                 clusters = self.cluster_similar_memories()
 
-                # Create cluster meta-memories if significant
+                # Upsert cluster meta-memories if significant so reruns are idempotent
                 meta_created = 0
+                meta_updated = 0
                 for cluster in clusters:
                     if cluster["size"] >= 5 and not dry_run:
-                        # Create a meta-memory representing the cluster
+                        # Create or update a meta-memory representing the cluster
                         meta_content = f"Meta-pattern: {cluster['dominant_type']} cluster with {cluster['size']} memories over {cluster['time_span_days']} days. Theme: {cluster['sample_content']}"
 
                         meta_query = """
-                            CREATE (m:Memory:MetaMemory {
-                                id: $id,
-                                content: $content,
-                                type: 'MetaPattern',
-                                confidence: 0.8,
-                                cluster_size: $size,
-                                timestamp: $timestamp,
-                                relevance_score: 0.9
-                            })
+                            MERGE (m:Memory {id: $id})
+                            ON CREATE SET
+                                m.content = $content,
+                                m.type = 'MetaPattern',
+                                m.confidence = 0.8,
+                                m.cluster_size = $size,
+                                m.cluster_signature = $signature,
+                                m.timestamp = $timestamp,
+                                m.updated_at = $timestamp,
+                                m.relevance_score = 0.9,
+                                m.consolidation_count = 1
+                            ON MATCH SET
+                                m.content = $content,
+                                m.cluster_size = $size,
+                                m.cluster_signature = $signature,
+                                m.updated_at = $timestamp,
+                                m.relevance_score = 0.9,
+                                m.consolidation_count = coalesce(m.consolidation_count, 1) + 1
+                            SET m:MetaMemory
+                            RETURN m.consolidation_count = 1 AS created
                         """
 
-                        self.graph.query(
+                        meta_result = self.graph.query(
                             meta_query,
                             {
                                 "id": cluster["cluster_id"],
+                                "signature": cluster.get("cluster_signature"),
                                 "content": meta_content,
                                 "size": cluster["size"],
                                 "timestamp": cluster["created_at"],
                             },
                         )
+                        rows = getattr(meta_result, "result_set", meta_result) or []
+                        was_created = bool(rows[0][0]) if rows and rows[0] else True
 
-                        # Link meta-memory to cluster members
+                        # Link meta-memory to cluster members idempotently
                         for mem_id in cluster["memory_ids"]:
                             link_query = """
                                 MATCH (meta:MetaMemory {id: $meta_id})
                                 MATCH (m:Memory {id: $mem_id})
-                                CREATE (meta)-[:SUMMARIZES]->(m)
+                                MERGE (meta)-[:SUMMARIZES]->(m)
                             """
                             try:
                                 self.graph.query(
@@ -980,14 +1009,18 @@ class MemoryConsolidator:
                                         "mem_id": mem_id,
                                     },
                                 )
-                            except:
+                            except Exception:
                                 pass
 
-                        meta_created += 1
+                        if was_created:
+                            meta_created += 1
+                        else:
+                            meta_updated += 1
 
                 results["steps"]["cluster"] = {
                     "clusters_found": len(clusters),
                     "meta_memories_created": meta_created,
+                    "meta_memories_updated": meta_updated,
                     "sample_clusters": clusters[:2] if clusters else [],
                 }
 
@@ -1038,6 +1071,63 @@ class MemoryConsolidator:
 
         return results
 
+    def _read_decay_rows(self, importance_threshold: Optional[float]) -> List[Sequence[Any]]:
+        """Check the complete candidate set before writing any scores."""
+        filters = ["(m.archived IS NULL OR m.archived = false)"]
+        params: Dict[str, Any] = {}
+
+        if importance_threshold is not None:
+            filters.append("m.importance IS NOT NULL AND m.importance >= $importance_threshold")
+            params["importance_threshold"] = float(importance_threshold)
+
+        where_clause = " AND ".join(filters)
+        bounds = self._query_graph(
+            f"""
+            MATCH (m:Memory)
+            WHERE {where_clause}
+            RETURN count(m) AS decay_count, max(id(m)) AS last_id
+            """,
+            params,
+        )
+        expected, last = bounds[0]
+        if expected == 0:
+            return []
+
+        # LIMIT alone still scans and sorts the entire remaining collection.
+        # Use nonnegative [lo, hi) ranges. FalkorDB 4.14.12 returns an empty
+        # first page for id(m) > -1, even when node zero exists.
+        page_size = _resultset_cap(self.graph, 5000)
+        page_query = f"""
+            MATCH (m:Memory)
+            WHERE {where_clause} AND id(m) >= $lo AND id(m) < $hi
+            RETURN id(m) AS node_id, m.id AS id, m.timestamp AS timestamp,
+                   m.importance AS importance, m.last_accessed AS last_accessed,
+                   m.relevance_score AS old_score, m.type AS memory_type
+            ORDER BY node_id
+        """
+        rows: List[Sequence[Any]] = []
+        lo = 0
+        while lo <= last:
+            hi = min(lo + page_size, last + 1)
+            page = self._query_graph(page_query, {**params, "lo": lo, "hi": hi})
+            if not page:
+                # Archived, filtered or deleted nodes can leave a whole range empty.
+                lo = hi
+                continue
+            # The configured result cap may be unreadable. Even on a short page
+            # only advance past the rows we received.
+            for row in page:
+                if not lo <= row[0] < hi:
+                    raise RuntimeError("Decay scan returned out-of-order node IDs")
+                lo = row[0] + 1
+                rows.append(row)
+
+        if len(rows) != expected:
+            raise RuntimeError(
+                f"Incomplete decay scan: expected {expected} memories, read {len(rows)}"
+            )
+        return rows
+
     def _apply_decay(
         self, importance_threshold: Optional[float] = None, dry_run: bool = False
     ) -> Dict[str, Any]:
@@ -1047,6 +1137,7 @@ class MemoryConsolidator:
         """
         stats = {
             "processed": 0,
+            "vector_sync_failures": 0,
             "avg_relevance_before": 0,
             "avg_relevance_after": 0,
             "distribution": {
@@ -1057,47 +1148,22 @@ class MemoryConsolidator:
             },
         }
 
-        filters = ["(m.archived IS NULL OR m.archived = false)"]
-        params: Dict[str, Any] = {}
-
-        if importance_threshold is not None:
-            filters.append("m.importance IS NOT NULL AND m.importance >= $importance_threshold")
-            params["importance_threshold"] = float(importance_threshold)
-
-        where_clause = " AND ".join(filters)
-        all_query = f"""
-            MATCH (m:Memory)
-            WHERE {where_clause}
-            RETURN m.id as id, m.content as content,
-                   m.timestamp as timestamp, m.importance as importance,
-                   m.last_accessed as last_accessed,
-                   m.relevance_score as old_score
-        """
-
-        memories = self._query_graph(all_query, params)
+        memories = self._read_decay_rows(importance_threshold)
         if not memories:
             return stats
 
         total_before = 0
         total_after = 0
 
-        for row in memories:
+        for _, memory_id, timestamp, importance, last_accessed, old_score, memory_type in memories:
             stats["processed"] += 1
-
-            # Result set contains lists where each row is a list of values
-            # Order matches the RETURN clause: id, content, timestamp, importance, last_accessed, old_score
             memory = {
-                "id": row[0] if len(row) > 0 else None,
-                "content": row[1] if len(row) > 1 else None,
-                "timestamp": row[2] if len(row) > 2 else None,
-                "importance": row[3] if len(row) > 3 else None,
-                "last_accessed": row[4] if len(row) > 4 else None,
-                "old_score": row[5] if len(row) > 5 else None,
+                "id": memory_id,
+                "timestamp": timestamp,
+                "importance": importance,
+                "last_accessed": last_accessed,
             }
-
-            # Previous score
-            old_score = float(memory.get("old_score", 0.5)) if memory.get("old_score") else 0.5
-            total_before += old_score
+            total_before += float(old_score) if old_score else 0.5
 
             # Calculate new score
             new_score = self.calculate_relevance_score(memory)
@@ -1123,7 +1189,9 @@ class MemoryConsolidator:
             """
             self._query_graph(update_query, {"id": memory["id"], "score": new_score})
 
-            # Sync relevance_score to Qdrant so vector search results include it
+            # Match vector sync accounting. Internal summaries still need graph scores.
+            if isinstance(memory_type, str) and memory_type in RECALL_EXCLUDED_TYPES:
+                continue
             if self.vector_store:
                 try:
                     self.vector_store.set_payload(
@@ -1132,6 +1200,7 @@ class MemoryConsolidator:
                         payload={"relevance_score": new_score},
                     )
                 except Exception:
+                    stats["vector_sync_failures"] += 1
                     logger.warning(
                         "Vector store relevance sync failed for %s", memory["id"], exc_info=True
                     )

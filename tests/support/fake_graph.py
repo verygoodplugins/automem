@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List
@@ -87,7 +88,6 @@ class FakeGraph:
         self.sample_rows: List[List[Any]] = []
         self.existing_pairs: set[frozenset[str]] = set()
         self.cluster_rows: List[List[Any]] = []
-        self.decay_rows: List[List[Any]] = []
         self.forgetting_rows: List[List[Any]] = []
         self.deleted: List[str] = []
         self.archived: List[tuple[str, float]] = []
@@ -173,8 +173,31 @@ class FakeGraph:
         if "WHERE m.embeddings IS NOT NULL" in query:
             return FakeResult(self.cluster_rows)
 
-        if "m.relevance_score as old_score" in query:
-            return FakeResult(self.decay_rows)
+        if "AS decay_count" in query or "m.relevance_score AS old_score" in query:
+            eligible = []
+            for node_id, (mid, memory) in enumerate(self.memories.items()):
+                if "m.archived = false" in query and memory.get("archived"):
+                    continue
+                importance = memory.get("importance")
+                if "$importance_threshold" in query and (
+                    importance is None or importance < params["importance_threshold"]
+                ):
+                    continue
+                eligible.append(
+                    [
+                        node_id,
+                        mid,
+                        memory.get("timestamp"),
+                        importance,
+                        memory.get("last_accessed"),
+                        memory.get("relevance_score"),
+                        memory.get("type"),
+                    ]
+                )
+            if "AS decay_count" in query:
+                return FakeResult([[len(eligible), eligible[-1][0] if eligible else None]])
+            rows = [r for r in eligible if params["lo"] <= r[0] < params["hi"]]
+            return FakeResult(self._apply_result_limits(rows, query))
 
         if "m.relevance_score as score" in query and "m.last_accessed as last_accessed" in query:
             return FakeResult(self.forgetting_rows)
@@ -203,6 +226,37 @@ class FakeGraph:
             )
             return FakeResult([[count]])
 
+        # Texts that the sync check compares: first all of them in windows of node ids,
+        # then the ones of some memories again
+        if "MATCH (m:Memory)" in query and "RETURN max(id(m))" in query:
+            return FakeResult([[len(self.memories) - 1 if self.memories else None]])
+
+        if " ".join(query.split()).endswith("RETURN m.id AS id, m.content AS content"):
+            excluded_types = params.get("excluded_types") or []
+            rows = [
+                [memory_id, memory.get("content")]
+                for node_id, (memory_id, memory) in enumerate(self.memories.items())
+                if params.get("lo", 0) <= node_id < params.get("hi", math.inf)
+                and memory_id in params.get("ids", [memory_id])
+                and _memory_type_allowed(memory, excluded_types)
+            ]
+            return FakeResult(self._apply_result_limits(rows, query))
+
+        # Ids of the memories to embed again, in windows of node ids
+        if " ".join(query.split()).endswith("RETURN m.id AS id, m.timestamp AS timestamp"):
+            rows = [
+                [memory_id, memory.get("timestamp")]
+                for node_id, (memory_id, memory) in enumerate(self.memories.items())
+                if params["lo"] <= node_id < params["hi"]
+                and ("m.content IS NOT NULL" not in query or memory.get("content") is not None)
+            ]
+            return FakeResult(self._apply_result_limits(rows, query))
+
+        # Text of a memory that the sync check queues again
+        if query.strip() == "MATCH (m:Memory {id: $id}) RETURN m.content":
+            memory = self.memories.get(params.get("id"))
+            return FakeResult([] if memory is None else [[memory.get("content")]])
+
         # JIT canonical enrichment state check
         if "MATCH (m:Memory {id: $id}) RETURN m.enriched, m.processed" in query:
             memory_id = params.get("id")
@@ -211,7 +265,7 @@ class FakeGraph:
                 return FakeResult([])
             return FakeResult([[bool(memory.get("enriched")), bool(memory.get("processed"))]])
 
-        if "SET m.metadata" in query and (
+        if "SET m.metadata = " in query and (
             "m.enriched = true" in query or "m.enriched = $enriched" in query
         ):
             memory_id = str(params.get("id") or "")
@@ -424,6 +478,18 @@ class FakeGraph:
                 return FakeResult([["deleted"]])
             return FakeResult([])
 
+        if "WHERE id(m) = node_id" in query and "RETURN id(m), CASE" in query:
+            nodes = list(self.memories.values())
+            rows = []
+            for i in params["ids"]:
+                if i < len(nodes):
+                    data = nodes[i]
+                    if i not in params["keep"]:
+                        fields = ("id", "updated_at", "metadata", "archived")
+                        data = {field: data.get(field) for field in fields}
+                    rows.append([i, data])
+            return FakeResult(rows)
+
         if "MATCH (m:Memory) WHERE m.id IN $ids DETACH DELETE m" in query:
             deleted = []
             for memory_id in params.get("ids") or []:
@@ -438,15 +504,22 @@ class FakeGraph:
         if (
             "MATCH (m:Memory)" in query
             and "WHERE m.id IN $ids" in query
-            and "RETURN m.id, m.summary" in query
+            and "RETURN collect([m.id, m.summary" in query
         ):
             rows = []
             for memory_id in params.get("ids") or []:
                 memory = self.memories.get(str(memory_id))
-                if memory is None or memory.get("summary") is None:
+                if memory is None:
                     continue
-                rows.append([str(memory_id), memory.get("summary")])
-            return FakeResult(rows)
+                rows.append(
+                    [
+                        str(memory_id),
+                        memory.get("summary"),
+                        memory.get("enriched"),
+                        memory.get("processed"),
+                    ]
+                )
+            return FakeResult([[rows]])
 
         if "RETURN m, collect(replacement) AS state_replacements" in query:
             rows = []
@@ -517,11 +590,11 @@ class FakeGraph:
         ):
             rows = []
             for memory_id, memory in self.memories.items():
-                if memory.get("content"):
+                if memory_id in params.get("ids", [memory_id]):
                     rows.append(
                         [
                             memory_id,
-                            memory.get("content", ""),
+                            memory.get("content"),
                             memory.get("tags", []),
                             memory.get("importance", 0.5),
                             memory.get("timestamp"),
@@ -532,7 +605,7 @@ class FakeGraph:
                             memory.get("last_accessed"),
                         ]
                     )
-            return FakeResult(rows)
+            return FakeResult(self._apply_result_limits(rows, query))
 
         if "MATCH (m:Memory)" in query and "RETURN m.id AS id" in query:
             excluded_types = params.get("excluded_types") or []
@@ -693,17 +766,13 @@ class FakeGraph:
             return FakeResult(rows[: int(params.get("limit") or len(rows) or 1)])
 
         if (
-            "MATCH (m:Memory)-[r]->(related:Memory)" in query
+            "MATCH (m:Memory)-[r:INVALIDATED_BY|EVOLVED_INTO]->(related:Memory)" in query
             and "m.id IN $ids" in query
-            and "RETURN source_id" in query
+            and "RETURN collect([source_id" in query
             and "related" in query
         ):
             source_ids = [str(memory_id) for memory_id in (params.get("ids") or [])]
-            requested_types = {
-                str(rel_type).strip()
-                for rel_type in (params.get("types") or [])
-                if str(rel_type).strip()
-            }
+            requested_types = {"INVALIDATED_BY", "EVOLVED_INTO"}
             rows = []
             for source_id in source_ids:
                 for rel in self.relationships:
@@ -723,9 +792,14 @@ class FakeGraph:
                             rel.get("strength", 0.5),
                             rel.get("kind"),
                             FakeNode(related),
+                            sum(
+                                edge.get("id1") == related_id
+                                and edge.get("type") in requested_types
+                                for edge in self.relationships
+                            ),
                         ]
                     )
-            return FakeResult(rows)
+            return FakeResult([[rows]])
 
         # Recall-style graph query over memories
         if (

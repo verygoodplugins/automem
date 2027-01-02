@@ -244,6 +244,21 @@ def synthesize_identity(
     )
 
     try:
+        # gpt-6-luna supports reasoning_effort="none" (avoids reasoning tokens exhausting
+        # max_completion_tokens=500 and keeps temperature supported); other reasoning models
+        # reject temperature under default reasoning effort.
+        if model.startswith("gpt-6-luna"):
+            extra_kwargs: dict[str, Any] = {
+                "extra_body": {"reasoning_effort": "none"},
+                "temperature": 0.3,
+            }
+            fallback_kwargs: dict[str, Any] = {"temperature": 0.3}
+        elif model.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+            extra_kwargs = {}
+            fallback_kwargs = {}
+        else:
+            extra_kwargs = {"temperature": 0.3}
+            fallback_kwargs = {"temperature": 0.3}
         # Use max_completion_tokens (newer API) with max_tokens fallback
         try:
             response = openai_client.chat.completions.create(
@@ -255,8 +270,8 @@ def synthesize_identity(
                     },
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.3,
                 max_completion_tokens=500,
+                **extra_kwargs,
             )
         except TypeError:
             # Older clients that don't support max_completion_tokens
@@ -269,8 +284,8 @@ def synthesize_identity(
                     },
                     {"role": "user", "content": prompt},
                 ],
-                temperature=0.3,
                 max_tokens=500,
+                **fallback_kwargs,
             )
         raw_content = response.choices[0].message.content or ""
         identity_text = raw_content.strip()
@@ -374,15 +389,13 @@ def run_identity_consolidation(
         result["errors"].append(f"dedup: {exc}")
 
     # Step 2: Synthesize identities (only for new or changed entities)
-    ent_result = graph.query(
-        """
+    ent_result = graph.query("""
         MATCH (e:Entity)
         WHERE e.merged_into IS NULL
         OPTIONAL MATCH (e)-[ref:REFERENCED_IN]->()
         WITH e, count(ref) as ref_count
         RETURN e.id, e.identity_source_count, e.identity, ref_count
-        """
-    )
+        """)
     for row in getattr(ent_result, "result_set", []) or []:
         entity_id = row[0]
         stored_source_count = int(row[1] or 0)

@@ -1,12 +1,22 @@
 import json
+import os
+import sys
+import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
+
 import app
 import automem.api.recall as recall_api
 from automem.api.recall import handle_recall
-from automem.search.runtime_recall_helpers import _metadata_keyword_search, configure_recall_helpers
+from automem.search.runtime_recall_helpers import (
+    _metadata_keyword_search,
+    _metadata_match_score,
+    _metadata_rows,
+    configure_recall_helpers,
+)
 from automem.utils.scoring import _compute_metadata_score
 from automem.utils.text import _extract_keywords
 from tests.support.fake_graph import FakeGraph
@@ -14,6 +24,19 @@ from tests.support.fake_graph import FakeGraph
 
 def _serialize_node(node):
     return dict(getattr(node, "properties", node))
+
+
+@pytest.fixture(autouse=True)
+def restore_helpers(monkeypatch):
+    # These tests reconfigure process-wide callables, including the vector logger.
+    # Preserve the app bindings for API tests running after this module.
+    from inspect import signature
+
+    from automem.search import runtime_recall_helpers as helpers
+
+    for argument in signature(configure_recall_helpers).parameters:
+        name = f"_{argument}"
+        monkeypatch.setattr(helpers, name, getattr(helpers, name))
 
 
 def _configure_metadata_helpers(fetch_relations=None) -> None:
@@ -134,6 +157,59 @@ def test_metadata_match_type_uses_metadata_score_component() -> None:
     assert components["metadata"] == 0.8
     assert components["keyword"] == 0.0
     assert score > 0
+
+
+def test_prefetched_metadata_validates_misses_and_only_loads_matches(monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    hit = json.dumps({"source_agent": "hub-developer"})
+    miss = json.dumps({"original_content": "hub-developer"})
+    graph.memories["a"] = {"id": "a", "metadata": miss}
+    graph.memories["b"] = {"id": "b", "metadata": hit, "tags": ["current"]}
+    graph.query = Mock(wraps=graph.query)
+    rescan = Mock(return_value=[])
+    monkeypatch.setattr(helpers, "_metadata_rows", rescan)
+    rows = [(0, "a", None, miss, 1), (1, "b", None, hit, 1)]
+    found = _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=rows, tag_filters=["current"]
+    )
+    assert [row["id"] for row in found] == ["b"]
+    assert found[0]["memory"]["metadata"] == {"source_agent": "hub-developer"}
+    assert graph.memories["b"]["metadata"] == hit
+    assert graph.query.call_args.args[1] == {"ids": [0, 1], "keep": [1]}
+    graph.memories["b"]["tags"] = ["excluded"]
+    assert not _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=rows, exclude_tags=["excluded"]
+    )
+    rescan.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["metadata", "updated_at", "archived", "reused", "deleted"])
+def test_changed_prefetched_miss_rechecks_serial_search(monkeypatch, change):
+    from automem.search import runtime_recall_helpers as helpers
+
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    old = json.dumps({"original_content": "hub-developer"})
+    hit = json.dumps({"source_agent": "hub-developer"})
+    current = {"id": "a", "metadata": old}
+    if change == "metadata":
+        current["metadata"] = hit
+    elif change == "reused":
+        current["id"] = "b"
+    elif change != "deleted":
+        current[change] = True
+    if change != "deleted":
+        graph.memories[current["id"]] = current
+    rescan = Mock(return_value=[(current, 1)] if change == "metadata" else [])
+    monkeypatch.setattr(helpers, "_metadata_rows", rescan)
+    found = _metadata_keyword_search(
+        graph, "hub developer", 5, set(), prefetched_rows=[(0, "a", None, old, 1)]
+    )
+    rescan.assert_called_once()
+    assert [row["id"] for row in found] == (["a"] if change == "metadata" else [])
 
 
 def test_metadata_keyword_search_matches_whitelisted_hidden_metadata() -> None:
@@ -413,3 +489,312 @@ def test_metadata_keyword_search_respects_tag_filters() -> None:
     )
 
     assert [result["id"] for result in results] == ["allowed"]
+
+
+def test_metadata_scan_scores_distinct_parameterized_terms_once() -> None:
+    _configure_metadata_helpers()
+    graph = Mock()
+    graph.query.return_value.result_set = []
+    _metadata_rows(graph, "Café CAFÉ stream stream", 5, prefetch=True)
+    statement, params = graph.query.call_args.args
+    assert "UNWIND" not in statement
+    assert statement.index("SUM(hits)") < statement.index("WHERE score > 0")
+    assert statement.count("metadata_text CONTAINS") == 2
+    assert "CONTAINS $term0 " in statement and "CONTAINS $term1 " in statement
+    assert (params["term0"], params["term1"]) == ("cafe", "stream")
+    assert "cafe" not in statement and "stream" not in statement
+    assert "RETURN id(m), m.id, m.updated_at, m.metadata, score" in statement
+
+
+def test_metadata_scan_bounds_terms_and_skips_empty_queries() -> None:
+    _configure_metadata_helpers()
+    graph = Mock()
+    graph.query.return_value.result_set = []
+    assert _metadata_rows(graph, "!", 5) == []
+    graph.query.assert_not_called()
+    _metadata_rows(graph, " ".join(f"item{i}" for i in range(20)), 5)
+    statement, params = graph.query.call_args.args
+    assert statement.count("metadata_text CONTAINS") == 12
+    assert params["term11"] == "item11" and "term12" not in params
+    assert "RETURN m, score" in statement
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not os.getenv("AUTOMEM_TEST_FALKORDB_PORT"),
+    reason="set AUTOMEM_TEST_FALKORDB_PORT to a local test instance",
+)
+def test_prefetched_refresh_returns_only_full_matches_on_falkordb(monkeypatch):
+    from automem.search import runtime_recall_helpers as helpers
+
+    if not hasattr(sys.modules.get("falkordb"), "__path__"):
+        monkeypatch.delitem(sys.modules, "falkordb", raising=False)
+    from falkordb import FalkorDB
+
+    _configure_metadata_helpers()
+    graph = FalkorDB(
+        host="127.0.0.1", port=int(os.environ["AUTOMEM_TEST_FALKORDB_PORT"])
+    ).select_graph("metadata_refresh_" + uuid.uuid4().hex)
+    try:
+        hit = json.dumps({"source_agent": "hub-developer"})
+        miss = json.dumps({"original_content": "hub-developer"})
+        graph.query(
+            """CREATE (:Memory {id:'a', content:'first', metadata:$hit}),
+                      (:Memory {id:'b', content:'second', metadata:$miss})""",
+            {"hit": hit, "miss": miss},
+        )
+        rows = _metadata_rows(graph, "hub developer", 5, prefetch=True)
+        assert len(rows) == 2
+        scan = Mock(wraps=_metadata_rows)
+        monkeypatch.setattr(helpers, "_metadata_rows", scan)
+        found = _metadata_keyword_search(graph, "hub developer", 5, set(), prefetched_rows=rows)
+        assert [x["memory"]["content"] for x in found] == ["first"]
+        scan.assert_not_called()
+        graph.query("MATCH (m:Memory {id:'b'}) SET m.metadata=$hit", {"hit": hit})
+        found = _metadata_keyword_search(graph, "hub developer", 5, set(), prefetched_rows=rows)
+        assert {x["id"] for x in found} == {"a", "b"}
+        scan.assert_called_once()
+    finally:
+        graph.delete()
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not os.getenv("AUTOMEM_TEST_FALKORDB_PORT"),
+    reason="set AUTOMEM_TEST_FALKORDB_PORT to a local test instance",
+)
+def test_metadata_scan_preserves_tied_cutoff_on_falkordb(monkeypatch) -> None:
+    # The unit harness may have installed a stub in place of the real client.
+    if not hasattr(sys.modules.get("falkordb"), "__path__"):
+        monkeypatch.delitem(sys.modules, "falkordb", raising=False)
+    from falkordb import FalkorDB
+
+    _configure_metadata_helpers()
+    graph = FalkorDB(
+        host="127.0.0.1", port=int(os.environ["AUTOMEM_TEST_FALKORDB_PORT"])
+    ).select_graph("metadata_ties_" + uuid.uuid4().hex)
+    try:
+        graph.query("""UNWIND range(1,3700) AS i
+            CREATE (:Memory {id: toString(i), timestamp: '2026-01-01', importance: 1.0,
+                    metadata: CASE WHEN i % 4 = 0 THEN 'none'
+                                   WHEN i % 3 = 0 THEN 'alpha beta'
+                                   WHEN i % 2 = 0 THEN 'alpha' ELSE 'beta' END})""")
+        # Match the old projection in each mode. Even a different RETURN clause
+        # can change which tied rows reach the cutoff on FalkorDB 6.
+        for prefetch in (False, True):
+            expected = graph.query(
+                f"""MATCH (m:Memory)
+                WHERE m.metadata IS NOT NULL AND coalesce(m.archived, false) = false
+                    AND NOT coalesce(m.type, '') IN $excluded_types
+                WITH m, toLower(m.metadata) AS metadata_text
+                UNWIND $keywords AS kw
+                WITH m, metadata_text, kw,
+                    CASE WHEN metadata_text CONTAINS kw THEN 1 ELSE 0 END AS kw_score
+                WITH m, SUM(kw_score) AS score
+                WHERE score > 0
+                RETURN {"id(m), m.id, m.updated_at, m.metadata" if prefetch else "m"}, score
+                ORDER BY score DESC, m.importance DESC, m.timestamp DESC
+                LIMIT $limit""",
+                {"keywords": ["alpha", "beta"], "excluded_types": ["MetaPattern"], "limit": 200},
+            ).result_set
+            assert len(expected) == 200
+            rows = _metadata_rows(graph, "alpha beta", 5, prefetch=prefetch)
+
+            def candidates(results):
+                return sorted(
+                    (row[1] if prefetch else row[0].properties["id"], row[-1]) for row in results
+                )
+
+            assert candidates(rows) == candidates(expected)
+    finally:
+        graph.delete()
+
+
+def test_metadata_recall_rewards_cross_field_coverage_over_single_field_importance() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["combined-target"] = {
+        "id": "combined-target",
+        "content": "Unrelated body text.",
+        "tags": ["automem"],
+        "metadata": {"project": "falcon", "tool": "harbor"},
+        "importance": 0.28,
+        "timestamp": ts,
+    }
+    for i in range(30):
+        graph.memories[f"proj-{i}"] = {
+            "id": f"proj-{i}",
+            "content": f"Unrelated project note {i}.",
+            "tags": ["automem"],
+            "metadata": {"project": "falcon"},
+            "importance": 0.85,
+            "timestamp": ts,
+        }
+    for i in range(25):
+        graph.memories[f"src-{i}"] = {
+            "id": f"src-{i}",
+            "content": f"Unrelated source note {i}.",
+            "tags": ["automem"],
+            "metadata": {"source": "harbor"},
+            "importance": 0.85,
+            "timestamp": ts,
+        }
+
+    results = _metadata_keyword_search(
+        graph,
+        "falcon harbor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert len(results) == 5
+    assert results[0]["id"] == "combined-target"
+
+
+def test_metadata_recall_cross_field_does_not_promote_unrequested_or_skipped_fields() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["requested-only"] = {
+        "id": "requested-only",
+        "content": "Body A.",
+        "tags": ["automem"],
+        "metadata": {"project": "falcon"},
+        "importance": 0.8,
+        "timestamp": ts,
+    }
+    graph.memories["with-unrequested-and-skipped"] = {
+        "id": "with-unrequested-and-skipped",
+        "content": "Body B.",
+        "tags": ["automem"],
+        "metadata": {
+            "project": "falcon",
+            "tool": "harbor",
+            "original_content": "harbor",
+            "entities": {"organizations": ["harbor"]},
+        },
+        "importance": 0.2,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "project falcon harbor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert [result["id"] for result in results] == [
+        "requested-only",
+        "with-unrequested-and-skipped",
+    ]
+
+
+def test_metadata_recall_accepts_complete_token_in_multiword_value_and_rejects_fragments() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["multiword-target"] = {
+        "id": "multiword-target",
+        "content": "Unrelated body A.",
+        "tags": ["automem"],
+        "metadata": {"project": "sailor beacon"},
+        "importance": 0.5,
+        "timestamp": ts,
+    }
+    graph.memories["fragment-distractor"] = {
+        "id": "fragment-distractor",
+        "content": "Unrelated body B.",
+        "tags": ["automem"],
+        "metadata": {"project": "sai ail ilo lor"},
+        "importance": 0.95,
+        "timestamp": ts,
+    }
+    graph.memories["entity-distractor"] = {
+        "id": "entity-distractor",
+        "content": "Unrelated body C.",
+        "tags": ["automem"],
+        "metadata": {"entities": {"organizations": ["sailor beacon"]}},
+        "importance": 0.95,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "sailor",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert [result["id"] for result in results] == ["multiword-target"]
+
+
+def test_metadata_recall_still_rejects_short_unqualified_tokens_in_multiword_values() -> None:
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["short-token"] = {
+        "id": "short-token",
+        "content": "Unrelated body.",
+        "tags": ["automem"],
+        "metadata": {"project": "blog engine"},
+        "importance": 0.9,
+        "timestamp": ts,
+    }
+
+    results = _metadata_keyword_search(
+        graph,
+        "blog",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+
+    assert results == []
+
+
+def test_repeated_field_evidence_does_not_inflate_coverage() -> None:
+    query = "falcon harbor"
+    single, _ = _metadata_match_score(query, {"project": "falcon"})
+    duplicate, _ = _metadata_match_score(query, {"project": "falcon", "tool": "falcon"})
+    combined, _ = _metadata_match_score(query, {"project": "falcon", "tool": "harbor"})
+    assert 0 < single == duplicate < combined <= 1
+
+
+def test_single_token_evidence_is_bounded_to_short_values() -> None:
+    assert _metadata_match_score("sailor", {"project": "sailor green blue red"})[0] > 0
+    assert _metadata_match_score("sailor", {"project": "sailor green blue red amber"})[0] == 0
+
+
+def test_array_values_count_together_for_field_coverage() -> None:
+    query = "falcon harbor"
+    metadata = {"applies_to": ["falcon", "harbor"]}
+    single, _ = _metadata_match_score(query, metadata)
+    repeated, _ = _metadata_match_score(query, {**metadata, "tool": "falcon"})
+    assert 0 < single == repeated
+
+
+def test_explicit_fields_leave_room_for_complementary_evidence() -> None:
+    query = "project falcon tool harbor"
+    partial, _ = _metadata_match_score(query, {"project": "falcon"})
+    combined, _ = _metadata_match_score(query, {"project": "falcon", "tool": "harbor"})
+    assert 0 < partial < combined <= 1
+
+
+def test_more_matching_values_cannot_remove_a_coverage_bonus() -> None:
+    query = "project falcon tool harbor"
+    initial = {"project": "falcon-red", "tool": "harbor-blue"}
+    extra = {**initial, "project": ["falcon-red", "harbor-blue"]}
+    score, _ = _metadata_match_score(query, initial)
+    assert _metadata_match_score(query, extra)[0] == score > 0
+
+
+@pytest.mark.parametrize("query", ["falcon harbor", "source agent falcon harbor"])
+def test_source_agent_aliases_are_one_logical_field(query) -> None:
+    grouped = {"source_agents": ["falcon", "harbor"]}
+    split = {"source_agent": "falcon", "source_agents": ["harbor"]}
+    assert _metadata_match_score(query, grouped)[0] == _metadata_match_score(query, split)[0]

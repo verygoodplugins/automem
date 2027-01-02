@@ -74,8 +74,7 @@ def fetch_all_memories(graph) -> List[Dict[str, Any]]:
     offset = 0
     batch_size = 5000
     while True:
-        result = graph.query(
-            f"""
+        result = graph.query(f"""
             MATCH (m:Memory)
             OPTIONAL MATCH (m)-[r]-(other:Memory)
             WITH m, COUNT(DISTINCT r) as rel_count
@@ -89,8 +88,7 @@ def fetch_all_memories(graph) -> List[Dict[str, Any]]:
                    m.archived as archived,
                    rel_count
             SKIP {offset} LIMIT {batch_size}
-            """
-        )
+            """)
         if not result.result_set:
             break
         for row in result.result_set:

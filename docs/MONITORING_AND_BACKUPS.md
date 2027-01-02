@@ -458,6 +458,24 @@ Response:
 }
 ```
 
+The full response also has `vector_dimensions`. `status` is `degraded` while
+`vector_dimensions.provider` (the embedding provider's size) differs from
+`vector_dimensions.collection`: semantic recall does not work then, and new memories
+get no vector. `vector_dimensions.mismatch` only says that `VECTOR_SIZE` differs from
+the collection, which is fine when the collection's size was adopted.
+
+`status` is also `degraded` with `sync_status: drift_detected` while memories have no
+vector, for example after they were stored or edited during an embedding provider
+failure. The sync check queues them again every `SYNC_CHECK_INTERVAL_SECONDS`, and
+`POST /admin/sync` repairs them at once.
+
+The same status appears while `outdated_vector_count` is not zero. Those memories have the
+vector of an older text, for example after an edit while Qdrant was down. `/health` does not
+search for them: it knows the ones that the last sync check found and looks whether they are
+still outdated. So the number is 0 after a restart until the next check, and always with
+`SYNC_AUTO_REPAIR=false`. `POST /admin/sync` searches at once, reports `outdated_count` and
+queues them for the embedding worker. With `{"dry_run": true}` it only reports them.
+
 ### Railway Dashboard
 
 Monitor your services:

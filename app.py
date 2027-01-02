@@ -161,6 +161,7 @@ from automem.config import (
     CONSOLIDATION_TICK_SECONDS,
     DEFAULT_EXPAND_RELATIONS,
     EMBEDDING_MODEL,
+    ENRICHMENT_EMBEDDING_WAIT_SECONDS,
     ENRICHMENT_ENABLE_SUMMARIES,
     ENRICHMENT_FAILURE_BACKOFF_SECONDS,
     ENRICHMENT_IDLE_SLEEP_SECONDS,
@@ -315,6 +316,7 @@ _service_runtime = create_service_runtime(
     payload_schema_type_enum=PayloadSchemaType,
     get_init_falkordb_fn=lambda: init_falkordb,
     get_init_qdrant_fn=lambda: init_qdrant,
+    run_sync_check_fn=lambda: _run_sync_check(),
 )
 
 init_openai = _service_runtime.init_openai
@@ -348,6 +350,7 @@ _enrichment_queue_runtime = create_enrichment_queue_runtime(
     enrichment_idle_sleep_seconds=ENRICHMENT_IDLE_SLEEP_SECONDS,
     enrichment_max_attempts=ENRICHMENT_MAX_ATTEMPTS,
     enrichment_failure_backoff_seconds=ENRICHMENT_FAILURE_BACKOFF_SECONDS,
+    embedding_wait_timeout_seconds=ENRICHMENT_EMBEDDING_WAIT_SECONDS,
     empty_exc=Empty,
     enrich_memory_fn=lambda memory_id, forced=False: enrich_memory(memory_id, forced=forced),
     emit_event_fn=emit_event,
@@ -422,7 +425,10 @@ _embedding_runtime = create_embedding_runtime(
     utc_now_fn=utc_now,
     generate_real_embedding_fn=lambda content: _generate_real_embedding(content),
     generate_real_embeddings_batch_fn=lambda contents: _generate_real_embeddings_batch(
-        contents, allow_placeholder_fallback=False, allow_placeholder_provider=True
+        contents,
+        allow_placeholder_fallback=False,
+        allow_placeholder_provider=True,
+        allow_missing=True,
     ),
 )
 

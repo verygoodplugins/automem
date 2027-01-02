@@ -15,7 +15,12 @@ def _serialize_node(node: Any) -> Dict[str, Any]:
         return {"value": node}
 
     # Internal derived index fields are never part of the public memory object.
+    data.pop("inline_pending", None)
+    data.pop("inline_attempt", None)
+    data.pop("inline_digest", None)
     data.pop("original_search_text", None)
+    data.pop("metadata_grams_v1", None)
+    data.pop("metadata_values_v2", None)
 
     if "metadata" in data:
         data["metadata"] = _parse_metadata_field(data["metadata"])
@@ -34,7 +39,11 @@ def _summarize_relation_node(data: Dict[str, Any]) -> Dict[str, Any]:
     if "summary" not in summary and isinstance(content, str):
         snippet = content.strip()
         if len(snippet) > 160:
-            snippet = snippet[:157].rsplit(" ", 1)[0] + "…"
+            snippet = snippet[:157]
+            last_space = snippet.rfind(" ")
+            if last_space >= 80:  # text without spaces has no word to cut at
+                snippet = snippet[:last_space]
+            snippet += "…"
         summary["content"] = snippet
 
     tags = data.get("tags")

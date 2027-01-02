@@ -116,11 +116,25 @@ def test_permanent_failure_is_bounded_and_counted(monkeypatch):
     assert state.embedding_stats["failures"] == 6
 
 
+def graph_with(row):
+    """A graph with one memory: its largest node id, its place by age, and all its fields."""
+
+    def query(text, _params=None):
+        if "max(id(m))" in text:
+            return SimpleNamespace(result_set=[[0]])
+        if "id(m) >= $lo" in text:
+            return SimpleNamespace(result_set=[[row[0], row[4]]])
+        return SimpleNamespace(result_set=[row])
+
+    return Mock(query=Mock(side_effect=query))
+
+
 @pytest.mark.parametrize("endpoint", ["/admin/reembed", "/admin/sync"])
 def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
     from flask import Flask
 
     from automem.api import admin
+    from automem.sync.accounting import VectorDrift
 
     row = [
         "00000000-0000-0000-0000-000000000001",
@@ -138,11 +152,10 @@ def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
         True,
         0.4,
     ]
-    graph = Mock()
-    graph.query.return_value = SimpleNamespace(result_set=[row])
+    graph = graph_with(row)
     qdrant = Mock()
-    monkeypatch.setattr(admin, "fetch_falkor_memory_ids", lambda *a, **kw: {row[0]})
-    monkeypatch.setattr(admin, "_get_all_qdrant_ids", lambda *a, **kw: set())
+    drift = VectorDrift(memory_ids={row[0]}, point_ids=set(), missing={row[0]}, outdated={})
+    monkeypatch.setattr(admin, "find_vector_drift", lambda *a, **kw: drift)
     app = Flask(__name__)
     app.register_blueprint(
         admin.create_admin_blueprint_full(
@@ -154,6 +167,8 @@ def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
             generate_real_embeddings_batch=lambda *a, **kw: [[1.0]],
             utc_now=lambda: row[4],
             logger=LOG,
+            state=None,
+            enqueue_embedding=Mock(),
         )
     )
     response = app.test_client().post(endpoint, json={"force": True})
@@ -194,14 +209,12 @@ def test_reembedding_script_preserves_graph_state(monkeypatch):
         True,
         0.4,
     ]
-    graph = Mock()
-    graph.query.return_value = SimpleNamespace(result_set=[row])
-    memories = module.fetch_memories(graph)
+    graph = graph_with(row)
     qdrant = Mock()
     monkeypatch.setattr(module, "get_qdrant_client", lambda: qdrant)
     provider = Mock()
     provider.generate_embeddings_batch.return_value = [[1.0]]
-    module.reembed_memories(memories, 32, provider)
+    module.reembed_memories(graph, [row[0]], 32, provider)
     payload = qdrant.upsert.call_args.kwargs["points"][0].payload
     assert payload["t_valid"] == row[10]
     assert payload["t_invalid"] == row[11]

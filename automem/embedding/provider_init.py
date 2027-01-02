@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 from typing import Any
 
 # text-embedding-3-small native output is 1536d; it can be truncated to
@@ -82,7 +83,101 @@ def init_embedding_provider(
     vector_size_config: int,
     embedding_model: str,
 ) -> None:
-    """Initialize embedding provider with auto-selection fallback.
+    """Choose the embedding provider, unless there is one already."""
+    if state.embedding_provider is not None:
+        return
+
+    # Use effective dimension (auto-detected from existing collection or config default).
+    # If Qdrant hasn't set it (or config was changed in-process), align to vector_size_config.
+    if state.qdrant is None and state.effective_vector_size != vector_size_config:
+        state.effective_vector_size = vector_size_config
+    vector_size = state.effective_vector_size
+
+    _select_embedding_provider(
+        state=state, logger=logger, vector_size=vector_size, embedding_model=embedding_model
+    )
+    state.embedding_provider_vector_size = vector_size
+
+
+def embedding_provider_is_outdated(state: Any) -> bool:
+    """True when the provider was chosen for another size than the collection has.
+
+    Startup connects to Qdrant first, so that the provider is chosen for the size of
+    the existing collection. If Qdrant answers only later, it was chosen for
+    VECTOR_SIZE, and the collection's size is adopted afterwards.
+
+    This compares the size that was asked for, not ``provider.dimension()``: a size
+    without a local model gets one of another size, and choosing again cannot help.
+    A provider that was not chosen here has no recorded size and is left alone.
+    """
+    chosen_for = getattr(state, "embedding_provider_vector_size", None)
+    return (
+        state.embedding_provider is not None
+        and chosen_for is not None
+        and chosen_for != state.effective_vector_size
+    )
+
+
+def reselect_embedding_provider(*, state: Any, logger: Any, embedding_model: str) -> bool:
+    """Replace an outdated provider with the one that a restart would choose.
+
+    Returns False, and keeps the old one, when that failed and is worth another try.
+    Loading a model can take minutes if it has to be downloaded.
+    """
+    if not embedding_provider_is_outdated(state):
+        return True
+
+    current = state.embedding_provider
+    vector_size = state.effective_vector_size
+    logger.warning(
+        "Embedding provider %s was chosen for %dd before Qdrant answered, but the collection "
+        "has %dd. Choosing the provider again.",
+        current.provider_name(),
+        state.embedding_provider_vector_size,
+        vector_size,
+    )
+
+    # Other threads read state.embedding_provider without a lock, so it is replaced
+    # only once the new one is ready.
+    candidate = SimpleNamespace(embedding_provider=None)
+    try:
+        _select_embedding_provider(
+            state=candidate,
+            logger=logger,
+            vector_size=vector_size,
+            embedding_model=embedding_model,
+        )
+        chosen = candidate.embedding_provider
+        if chosen.provider_name() == "placeholder" and _provider_config() != "placeholder":
+            # These have the right size, so nothing would show that recall is broken, and
+            # the sync check would store them for good where a vector is missing.
+            raise RuntimeError("only placeholder embeddings are available")
+    except Exception as exc:
+        logger.error(
+            "No embedding provider for the %dd collection: %s. Until there is one, semantic "
+            "recall does not work and new memories get no vector.",
+            vector_size,
+            exc,
+        )
+        return False
+
+    state.embedding_provider = chosen
+    state.embedding_provider_vector_size = vector_size
+    return True
+
+
+def _provider_config() -> str:
+    return (os.getenv("EMBEDDING_PROVIDER", "auto") or "auto").strip().lower()
+
+
+def _select_embedding_provider(
+    *,
+    state: Any,
+    logger: Any,
+    vector_size: int,
+    embedding_model: str,
+) -> None:
+    """Set ``state.embedding_provider`` with auto-selection fallback.
 
     Priority order:
     1. Voyage API (if VOYAGE_API_KEY is set)
@@ -99,15 +194,7 @@ def init_embedding_provider(
     - "ollama": Use Ollama only, fail if unavailable
     - "placeholder": Use placeholder embeddings
     """
-    if state.embedding_provider is not None:
-        return
-
-    provider_config = (os.getenv("EMBEDDING_PROVIDER", "auto") or "auto").strip().lower()
-    # Use effective dimension (auto-detected from existing collection or config default).
-    # If Qdrant hasn't set it (or config was changed in-process), align to vector_size_config.
-    if state.qdrant is None and state.effective_vector_size != vector_size_config:
-        state.effective_vector_size = vector_size_config
-    vector_size = state.effective_vector_size
+    provider_config = _provider_config()
 
     # Explicit provider selection
     if provider_config == "voyage":

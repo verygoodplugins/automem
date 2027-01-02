@@ -81,8 +81,10 @@ def exercise_consolidation(monkeypatch, *, fail_writes=False):
     assert [memory["id"] for memory in result["deleted"]] == ["delete"]
     assert [memory["id"] for memory in result["archived"]] == ["archive"]
     assert [memory["id"] for memory in result["protected"]] == ["protected"]
-    graph.decay_rows = [["preserve", "content", None, 0.1, None, 0.5]]
-    assert consolidator._apply_decay()["processed"] == 1
+    graph.memories["preserve"] = {"importance": 0.1, "relevance_score": 0.5}
+    stats = consolidator._apply_decay()
+    assert stats["processed"] == 1
+    assert stats["vector_sync_failures"] == int(fail_writes)
     return store
 
 

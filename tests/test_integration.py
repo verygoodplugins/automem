@@ -186,6 +186,61 @@ def test_store_then_recall_real_smoke(api_client):
     api_client.delete(f"{api_client.base_url}/memory/{memory_id}")
 
 
+def test_vector_search_real(api_client):
+    """Stored memories are embedded in the background and found by meaning."""
+    unique_tag = f"itest-vector-{uuid.uuid4().hex[:10]}"
+    # No query shares a word with its memory, so keyword search cannot find it.
+    queries = {
+        "The cat slept on the warm windowsill": "a kitten having a nap",
+        "Quarterly invoices must be paid within thirty days": "when do customers owe us money",
+        "Sourdough bread needs an overnight rise": "how to make a loaf at home",
+    }
+    ids = {}
+
+    def recall(query):
+        response = api_client.get(
+            f"{api_client.base_url}/recall",
+            params={"query": query, "tags": unique_tag, "limit": 10},
+        )
+        assert response.status_code == 200
+        return response.json()["results"]
+
+    try:
+        for content in queries:
+            response = api_client.post(
+                f"{api_client.base_url}/memory",
+                json={"content": content, "tags": [unique_tag], "importance": 0.7},
+            )
+            assert response.status_code == 201
+            ids[content] = response.json()["memory_id"]
+
+        # Deleting a memory before it is embedded skips the embedding, so wait
+        # until Qdrant returns all of them.
+        deadline = time.monotonic() + 60
+        while True:
+            found = {r["id"] for r in recall("anything") if r["match_type"] == "vector"}
+            if found == set(ids.values()):
+                break
+            assert (
+                time.monotonic() < deadline
+            ), f"Only {len(found)} of {len(ids)} memories were found by vector search"
+            time.sleep(0.5)
+
+        if os.getenv("EMBEDDING_PROVIDER", "").strip().lower() == "placeholder":
+            pytest.skip("placeholder embeddings carry no meaning to search by")
+
+        for content, query in queries.items():
+            top = recall(query)[0]
+            assert top["match_type"] == "vector"
+            assert top["memory"]["content"] == content, (
+                f"{query!r} found {top['memory']['content']!r} first. "
+                "Placeholder embeddings carry no meaning: check the embedding provider."
+            )
+    finally:
+        for memory_id in ids.values():
+            api_client.delete(f"{api_client.base_url}/memory/{memory_id}")
+
+
 def test_recall_jit_related_fields_real(api_client):
     """Recall response should remain compatible with optional JIT enrichment fields."""
     memory_content = f"JIT compatibility integration {uuid.uuid4()}"
@@ -586,3 +641,35 @@ def test_error_handling_real(api_client):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_inline_store_real(api_client):
+    url = f"{api_client.base_url}/memory"
+    tag = f"inline-{uuid.uuid4()}"
+    target = api_client.post(url, json={"content": "Parser bug", "tags": [tag]}).json()["memory_id"]
+    try:
+        link = {"target_id": target, "type": "LEADS_TO", "direction": "in"}
+        body = {
+            "content": "Fix parser",
+            "tags": [tag],
+            "idempotency_key": str(uuid.uuid4()),
+            "associations": [link, dict(link, target_id=str(uuid.uuid4()))],
+        }
+        assert api_client.post(url, json=body).status_code == 404
+        assert len(api_client.get(f"{url}/by-tag", params={"tags": tag}).json()["memories"]) == 1
+        body["associations"][1] = {"target_id": target, "type": "PART_OF", "strength": 0.3}
+        created = api_client.post(url, json=body)
+        assert created.status_code == 201
+        mid = created.json()["memory_id"]
+        assert api_client.patch(f"{url}/{mid}", json={"importance": 0.7}).status_code == 200
+        replay = api_client.post(url, json=body)
+        assert replay.status_code == 200 and replay.json()["replayed"]
+        assert replay.json()["associations"] == created.json()["associations"]
+        assert replay.json()["memory_id"] == mid
+        memory = api_client.get(f"{url}/{mid}").json()["memory"]
+        assert memory["importance"] == pytest.approx(0.7)
+        assert "inline_digest" not in memory and "inline_attempt" not in memory
+        assert api_client.post(url, json=dict(body, content="different")).status_code == 409
+        assert len(api_client.get(f"{url}/by-tag", params={"tags": tag}).json()["memories"]) == 2
+    finally:
+        api_client.delete(f"{url}/by-tag", params={"tags": tag})

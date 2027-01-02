@@ -68,18 +68,76 @@ def test_calculate_relevance_score_accounts_for_relationships(dummy_graph) -> No
     assert 0 < boosted <= 1
 
 
-def test_discover_creative_associations_builds_connections(dummy_graph) -> None:
-    graph = dummy_graph
-    graph.sample_rows = [
-        ["decision-a", "Chose approach A", "Decision", [1.0, 0.0, 0.0], iso_days_ago(3)],
-        ["decision-b", "Chose approach B", "Decision", [0.0, 1.0, 0.0], iso_days_ago(4)],
-        ["insight", "Insight about A", "Insight", [0.9, 0.1, 0.0], iso_days_ago(5)],
+@pytest.mark.parametrize("second", [[0, 1], [1, 0], [-1, 0], None])
+def test_creative_skips_decision_pairs(dummy_graph, second) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Choose blue glaze for the mugs.", "Decision", [1, 0], iso_days_ago(3)],
+        ["b", "Schedule choir rehearsal for Tuesday.", "Decision", second, iso_days_ago(4)],
     ]
+    engine = MemoryConsolidator(dummy_graph)
+    for dry_run in (True, False):
+        result = engine.consolidate(mode="creative", dry_run=dry_run)
+        assert result["success"]
+        assert result["steps"]["creative"]["discovered"] == 0
+    assert dummy_graph.relationships == []
 
-    consolidator = MemoryConsolidator(graph)
-    associations = consolidator.discover_creative_associations(sample_size=3)
 
-    assert any(item["type"] == "CONTRASTS_WITH" for item in associations)
+@pytest.mark.parametrize("second", [None, [], [0, 0], [1], [float("nan"), 1], [float("inf"), 0]])
+def test_creative_skips_unusable_vectors(dummy_graph, second) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Ceramics class", "Insight", [1, 0], iso_days_ago(1)],
+        ["b", "Choir practice", "Pattern", second, iso_days_ago(2)],
+    ]
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert result["steps"]["creative"]["discovered"] == 0
+    assert dummy_graph.relationships == []
+
+
+def test_creative_missing_qdrant_vectors_do_not_create_links(dummy_graph) -> None:
+    class Unavailable:
+        def retrieve(self, **kwargs):
+            raise ConnectionError("unavailable")
+
+    dummy_graph.sample_rows = [
+        ["a", "Choose blue glaze", "Decision", None, iso_days_ago(1)],
+        ["b", "Schedule rehearsal", "Decision", None, iso_days_ago(2)],
+        ["c", "Photo shoot", "Context", None, iso_days_ago(3)],
+    ]
+    result = MemoryConsolidator(dummy_graph, vector_store=Unavailable()).consolidate(
+        mode="creative", dry_run=False
+    )
+    assert result["success"]
+    assert result["steps"]["creative"]["created"] == 0
+    assert dummy_graph.relationships == []
+
+
+def test_creative_preserves_valid_mixed_pairs(dummy_graph) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Book a ceramics class", "Decision", [1, 0], iso_days_ago(1)],
+        ["b", "Ceramics schedule", "Context", [1, 0], iso_days_ago(2)],
+        ["c", "Choir rehearsal", "Decision", [0, 1], iso_days_ago(3)],
+    ]
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert {(r["id1"], r["id2"], r["type"], r["kind"]) for r in dummy_graph.relationships} == {
+        ("a", "b", "DISCOVERED", "shares_theme"),
+        ("b", "c", "DISCOVERED", "parallel_context"),
+    }
+
+
+@pytest.mark.parametrize("kind", ["CONTRASTS_WITH", "CONTRADICTS", "UNKNOWN"])
+def test_creative_writer_rejects_non_discovery_edges(dummy_graph, monkeypatch, kind) -> None:
+    engine = MemoryConsolidator(dummy_graph)
+    monkeypatch.setattr(
+        engine,
+        "discover_creative_associations",
+        lambda **kwargs: [{"memory1_id": "a", "memory2_id": "b", "type": kind}],
+    )
+    result = engine.consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert result["steps"]["creative"]["created"] == 0
+    assert dummy_graph.relationships == []
 
 
 def test_consolidate_creative_writes_discovered_edges(dummy_graph) -> None:
@@ -195,7 +253,7 @@ def test_persist_full_consolidation_does_not_advance_skipped_identity() -> None:
     assert "full_last_run" in control_updates
 
 
-def test_get_openai_client_omits_whitespace_base_url(
+def test_get_openai_client_replaces_whitespace_base_url(
     monkeypatch: pytest.MonkeyPatch,
     dummy_graph,
 ) -> None:
@@ -214,7 +272,7 @@ def test_get_openai_client_omits_whitespace_base_url(
     client = MemoryConsolidator(dummy_graph)._get_openai_client()
 
     assert client is not None
-    assert calls == [{"api_key": "test-key"}]
+    assert calls == [{"api_key": "test-key", "base_url": "https://api.openai.com/v1"}]
 
 
 def build_forgetting_rows() -> List[List[Any]]:
@@ -289,10 +347,10 @@ def test_apply_controlled_forgetting_updates_graph_and_vector_store(dummy_graph)
 def test_apply_decay_updates_scores(dummy_graph) -> None:
     graph = dummy_graph
     graph.relationship_counts = {"a": 0, "b": 2}
-    graph.decay_rows = [
-        ["a", "Early note", iso_days_ago(10), 0.5, iso_days_ago(10), 0.5],
-        ["b", "Recent insight", iso_days_ago(1), 0.7, iso_days_ago(1), 0.9],
-    ]
+    graph.memories = {
+        "a": {"timestamp": iso_days_ago(10), "importance": 0.5, "relevance_score": 0.5},
+        "b": {"timestamp": iso_days_ago(1), "importance": 0.7, "relevance_score": 0.9},
+    }
 
     consolidator = MemoryConsolidator(graph)
     stats = consolidator._apply_decay()
@@ -314,7 +372,7 @@ class RecordingVectorStore(FakeVectorStore):
 @pytest.mark.parametrize("mode", ["decay", "full"])
 def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) -> None:
     graph = dummy_graph
-    graph.decay_rows = [["a", "Early note", iso_days_ago(10), 0.5, iso_days_ago(10), 0.9]]
+    graph.memories["a"] = {"timestamp": iso_days_ago(10), "importance": 0.5, "relevance_score": 0.9}
     store = RecordingVectorStore()
     consolidator = MemoryConsolidator(graph, vector_store=store)
 
@@ -332,6 +390,177 @@ def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) ->
     assert [points for _, points, _ in store.payloads] == [["a"]]
 
 
+@pytest.mark.parametrize(
+    "excluded,expected",
+    [
+        ({"MetaPattern"}, ["note", "legacy", "array", "custom"]),
+        ({"Internal"}, ["summary", "note", "legacy", "array"]),
+        (set(), ["summary", "note", "legacy", "array", "custom"]),
+    ],
+)
+def test_decay_exclusions_only_affect_vector_writes(dummy_graph, monkeypatch, excluded, expected):
+    monkeypatch.setattr(consolidation_module, "RECALL_EXCLUDED_TYPES", frozenset(excluded))
+    dummy_graph.resultset_cap = 2
+    dummy_graph.memories = {
+        "summary": {"type": "MetaPattern"},
+        "note": {"type": "Decision"},
+        "legacy": {},
+        "array": {"type": ["MetaPattern"]},  # Legacy PATCH accepted non-string types.
+        "custom": {"type": "Internal"},
+    }
+    store = RecordingVectorStore()
+    engine = MemoryConsolidator(dummy_graph, vector_store=store)
+    preview = engine._apply_decay(dry_run=True)
+    assert not dummy_graph.updated_scores and not store.payloads
+
+    stats = engine._apply_decay()
+    assert stats == preview
+    assert stats["processed"] == len(dummy_graph.memories)
+    assert stats["vector_sync_failures"] == 0
+    assert [mid for mid, _ in dummy_graph.updated_scores] == list(dummy_graph.memories)
+    assert [points[0] for _, points, _ in store.payloads] == expected
+
+
+def test_decay_still_reports_vector_failures_for_included_types(dummy_graph, monkeypatch):
+    monkeypatch.setattr(consolidation_module, "RECALL_EXCLUDED_TYPES", frozenset({"MetaPattern"}))
+    dummy_graph.memories = {"summary": {"type": "MetaPattern"}, "note": {"type": "Insight"}}
+
+    class FailingStore(RecordingVectorStore):
+        def set_payload(self, **kwargs):
+            super().set_payload(**kwargs)
+            raise ConnectionError("unavailable")
+
+    store = FailingStore()
+    stats = MemoryConsolidator(dummy_graph, vector_store=store)._apply_decay()
+    assert stats["vector_sync_failures"] == 1
+    assert [points for _, points, _ in store.payloads] == [["note"]]
+    assert len(dummy_graph.updated_scores) == 2
+
+
+def test_decay_includes_node_zero_without_a_negative_id_bound(dummy_graph) -> None:
+    # FalkorDB 4.14.12 returns no rows for an ID range starting at > -1.
+    dummy_graph.memories["only"] = {"importance": 0.8}
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="decay", dry_run=False)
+    assert result["success"]
+    assert [mid for mid, _ in dummy_graph.updated_scores] == ["only"]
+    pages = [(q, p) for q, p in dummy_graph.queries if "AS old_score" in q]
+    assert len(pages) == 1
+    query, params = pages[0]
+    assert "id(m) >= $lo" in query and params["lo"] == 0
+
+
+def test_decay_covers_more_than_ten_thousand_memories(dummy_graph) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 10_000
+    graph.memories = {
+        str(i): {"timestamp": iso_days_ago(i % 30), "importance": 0.8, "relevance_score": 0.9}
+        for i in range(10_003)
+    }
+    store = RecordingVectorStore()
+    engine = MemoryConsolidator(graph, vector_store=store)
+
+    preview = engine.consolidate(mode="decay", dry_run=True)
+    assert preview["steps"]["decay"]["processed"] == len(graph.memories)
+    ranges = [(p["lo"], p["hi"]) for q, p in graph.queries if "AS old_score" in q]
+    assert ranges == [(0, 5000), (5000, 10000), (10000, 10003)]
+    assert not graph.updated_scores and not store.payloads
+
+    applied = engine.consolidate(mode="decay", dry_run=False)
+    stats = applied["steps"]["decay"]
+    assert stats == preview["steps"]["decay"]
+    assert sum(stats["distribution"].values()) == len(graph.memories)
+    assert stats["avg_relevance_before"] == pytest.approx(0.9)
+    assert [mid for mid, _ in graph.updated_scores] == list(graph.memories)
+    assert [
+        (points[0], payload["relevance_score"]) for _, points, payload in store.payloads
+    ] == graph.updated_scores
+
+
+@pytest.mark.parametrize(
+    "threshold,expected",
+    [
+        (None, ["first", "low", "equal", "unset", "last"]),
+        (0.3, ["first", "equal", "last"]),
+        (1.0, []),
+    ],
+)
+def test_decay_keeps_filters_across_short_pages(dummy_graph, threshold, expected) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 2
+    graph.memories = {
+        "first": {"importance": 0.8},
+        "archived": {"importance": 1.0, "archived": True},
+        "low": {"importance": 0.1},
+        "equal": {"importance": 0.3, "archived": False},
+        "unset": {},
+        "last": {"importance": 0.9},
+    }
+    result = MemoryConsolidator(graph).consolidate(
+        mode="decay", dry_run=False, decay_threshold=threshold
+    )
+    assert result["success"]
+    assert result["steps"]["decay"]["processed"] == len(expected)
+    assert [mid for mid, _ in graph.updated_scores] == expected
+
+
+def test_decay_crosses_empty_ranges_and_an_unreported_cap(dummy_graph, monkeypatch) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 2
+    graph.memories = {"a": {}, "b": {}, "c": {}}
+    graph.memories.update({f"skip-{i}": {"archived": True} for i in range(5_001)})
+    graph.memories["last"] = {}
+
+    def denied(*args):
+        raise PermissionError("GRAPH.CONFIG denied")
+
+    monkeypatch.setattr(graph, "execute_command", denied)
+    stats = MemoryConsolidator(graph)._apply_decay()
+    assert stats["processed"] == 4
+    assert [mid for mid, _ in graph.updated_scores] == ["a", "b", "c", "last"]
+
+
+def test_decay_defers_new_appends_to_the_next_scan(dummy_graph, monkeypatch) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 1
+    graph.memories = {"a": {}, "b": {}}
+    query = graph.query
+
+    def append_after_first_page(statement, params=None):
+        result = query(statement, params)
+        if params and params.get("lo") == 0:
+            graph.memories["new"] = {}
+        return result
+
+    monkeypatch.setattr(graph, "query", append_after_first_page)
+    engine = MemoryConsolidator(graph)
+    assert engine._apply_decay()["processed"] == 2
+    assert [mid for mid, _ in graph.updated_scores] == ["a", "b"]
+    assert engine._apply_decay(dry_run=True)["processed"] == 3
+
+
+@pytest.mark.parametrize("repeat,error", [(False, "expected 2"), (True, "out-of-order")])
+def test_bad_decay_page_fails_before_writes(dummy_graph, monkeypatch, repeat, error) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 1
+    graph.memories = {"a": {"importance": 0.4}, "b": {"importance": 0.6}}
+    store = RecordingVectorStore()
+    query = graph.query
+
+    def corrupt_second_page(statement, params=None):
+        result = query(statement, params)
+        if params and params.get("lo") == 1:
+            if repeat:
+                return query(statement, {**params, "lo": 0, "hi": 1})
+            result.result_set = []
+        return result
+
+    monkeypatch.setattr(graph, "query", corrupt_second_page)
+    result = MemoryConsolidator(graph, vector_store=store).consolidate(mode="full", dry_run=False)
+    assert not result["success"]
+    assert error in result["error"]
+    assert not graph.updated_scores and not store.payloads
+
+
 def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) -> None:
     consolidator = MemoryConsolidator(dummy_graph)
 
@@ -346,3 +575,126 @@ def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) 
     assert result["error"] == "graph went away"
     started = datetime.fromisoformat(result["started_at"])
     assert datetime.fromisoformat(result["completed_at"]) >= started
+
+
+def test_cluster_similar_memories_uses_deterministic_signature(dummy_graph) -> None:
+    rows = [
+        ["m1", "Alpha one", [1.0, 0.0], "Insight"],
+        ["m2", "Alpha two", [0.99, 0.01], "Insight"],
+        ["m3", "Alpha three", [0.98, 0.02], "Pattern"],
+        ["m4", "Alpha four", [0.97, 0.03], "Insight"],
+        ["m5", "Alpha five", [0.96, 0.04], "Pattern"],
+    ]
+
+    dummy_graph.cluster_rows = list(rows)
+    first = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+
+    dummy_graph.cluster_rows = list(reversed(rows))
+    second = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert first[0]["cluster_id"] == second[0]["cluster_id"]
+    assert first[0]["cluster_signature"] == second[0]["cluster_signature"]
+    assert first[0]["memory_ids"] == ["m1", "m2", "m3", "m4", "m5"]
+    assert second[0]["memory_ids"] == ["m1", "m2", "m3", "m4", "m5"]
+
+    dummy_graph.cluster_rows = rows + [["m6", "Alpha six", [0.95, 0.05], "Insight"]]
+    expanded = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+    assert expanded[0]["cluster_id"] != first[0]["cluster_id"]
+    assert expanded[0]["cluster_signature"] != first[0]["cluster_signature"]
+
+
+def test_consolidate_cluster_is_idempotent_across_reruns() -> None:
+    """Re-running cluster consolidation on an unchanged graph must not duplicate MetaMemory nodes or SUMMARIZES edges."""
+
+    class MetaTrackingGraph:
+        def __init__(self, cluster_rows: List[List[Any]]) -> None:
+            self.cluster_rows = cluster_rows
+            self.meta_nodes: List[Dict[str, Any]] = []
+            self.summarizes_edges: List[tuple[str, str]] = []
+
+        def query(self, query: str, params: Dict[str, Any] | None = None) -> Any:
+            params = params or {}
+            if "WHERE m.embeddings IS NOT NULL" in query:
+                return SimpleNamespace(result_set=self.cluster_rows)
+
+            if "MetaMemory" in query and "SUMMARIZES" not in query:
+                if "MERGE" in query:
+                    existing = next(
+                        (node for node in self.meta_nodes if node["id"] == params["id"]),
+                        None,
+                    )
+                    if existing is None:
+                        node = {
+                            "id": params["id"],
+                            "content": params["content"],
+                            "cluster_size": params["size"],
+                            "cluster_signature": params.get("signature"),
+                            "timestamp": params["timestamp"],
+                            "consolidation_count": 1,
+                        }
+                        self.meta_nodes.append(node)
+                        return SimpleNamespace(result_set=[[True]])
+                    existing["content"] = params["content"]
+                    existing["cluster_size"] = params["size"]
+                    existing["cluster_signature"] = params.get("signature")
+                    existing["updated_at"] = params["timestamp"]
+                    existing["consolidation_count"] += 1
+                    return SimpleNamespace(result_set=[[False]])
+
+                # Unconditional CREATE duplicates nodes on every call
+                self.meta_nodes.append(
+                    {
+                        "id": params["id"],
+                        "content": params["content"],
+                        "cluster_size": params["size"],
+                        "timestamp": params["timestamp"],
+                    }
+                )
+                return SimpleNamespace(result_set=[])
+
+            if "SUMMARIZES" in query:
+                edge = (str(params["meta_id"]), str(params["mem_id"]))
+                if "MERGE" in query:
+                    if edge not in self.summarizes_edges:
+                        self.summarizes_edges.append(edge)
+                else:
+                    self.summarizes_edges.append(edge)
+                return SimpleNamespace(result_set=[])
+
+            return SimpleNamespace(result_set=[])
+
+    graph = MetaTrackingGraph(
+        [
+            ["m1", "Alpha one", [1.0, 0.0], "Insight"],
+            ["m2", "Alpha two", [0.99, 0.01], "Insight"],
+            ["m3", "Alpha three", [0.98, 0.02], "Pattern"],
+            ["m4", "Alpha four", [0.97, 0.03], "Insight"],
+            ["m5", "Alpha five", [0.96, 0.04], "Pattern"],
+        ]
+    )
+    consolidator = MemoryConsolidator(graph)
+
+    dry = consolidator.consolidate(mode="cluster", dry_run=True)
+    assert dry["success"] is True
+    assert graph.meta_nodes == []
+    assert graph.summarizes_edges == []
+
+    first = consolidator.consolidate(mode="cluster", dry_run=False)
+    assert first["success"] is True
+    assert first["steps"]["cluster"]["meta_memories_created"] == 1
+    assert first["steps"]["cluster"]["meta_memories_updated"] == 0
+    assert len(graph.meta_nodes) == 1
+    assert len(graph.summarizes_edges) == 5
+
+    second = consolidator.consolidate(mode="cluster", dry_run=False)
+    assert second["success"] is True
+    assert second["steps"]["cluster"]["meta_memories_created"] == 0
+    assert second["steps"]["cluster"]["meta_memories_updated"] == 1
+    assert len(graph.meta_nodes) == 1
+    assert len(graph.summarizes_edges) == 5
+    assert (
+        first["steps"]["cluster"]["sample_clusters"][0]["cluster_id"]
+        == second["steps"]["cluster"]["sample_clusters"][0]["cluster_id"]
+    )

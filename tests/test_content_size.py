@@ -85,6 +85,38 @@ class TestSummarizeContent:
         result = summarize_content(long_content, mock_client, "gpt-4o-mini", 300)
         assert result is None
 
+    def test_gpt_6_luna_sets_reasoning_effort_none_and_max_completion_tokens(self):
+        long_content = "x" * 600
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Short summary."))]
+        )
+
+        result = summarize_content(long_content, mock_client, "gpt-6-luna", 300)
+
+        assert result == "Short summary."
+        kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert kwargs["max_completion_tokens"] == 100
+        assert kwargs["extra_body"] == {"reasoning_effort": "none"}
+        assert kwargs["temperature"] == 0.3
+        assert "max_tokens" not in kwargs
+
+    def test_other_gpt_6_models_omit_reasoning_effort_none_and_temperature(self):
+        long_content = "x" * 600
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Short summary."))]
+        )
+
+        result = summarize_content(long_content, mock_client, "gpt-6.2-sol", 300)
+
+        assert result == "Short summary."
+        kwargs = mock_client.chat.completions.create.call_args.kwargs
+        assert kwargs["max_completion_tokens"] == 100
+        assert "extra_body" not in kwargs
+        assert "temperature" not in kwargs
+        assert "max_tokens" not in kwargs
+
 
 class TestMemoryStoreContentSize:
     """Integration tests for content size handling in store endpoint."""

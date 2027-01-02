@@ -8,7 +8,11 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify
 
-from automem.sync.accounting import count_falkor_memories, count_qdrant_points
+from automem.sync.accounting import (
+    count_falkor_memories,
+    count_qdrant_points,
+    find_outdated_vectors,
+)
 
 _MCP_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _MCP_HOST = re.compile(rf"{_MCP_LABEL}(?:\.{_MCP_LABEL})*")
@@ -104,6 +108,20 @@ def create_health_blueprint(
             except Exception:
                 pass
 
+        # The counts do not show a vector of an older text. Only the sync check looks for
+        # them, so see which ones of its last run are still there, and forget the others.
+        outdated_vectors = state.outdated_vectors
+        outdated_count = len(outdated_vectors)
+        if outdated_vectors and graph_available and qdrant_available:
+            try:
+                # Changed in place: a sync check that ends meanwhile sets a new list
+                outdated_vectors[:] = find_outdated_vectors(
+                    get_memory_graph(), get_qdrant_client(), collection_name, outdated_vectors
+                )
+                outdated_count = len(outdated_vectors)
+            except Exception:
+                pass
+
         # Index creation may be asynchronous or fail after connection. Query its
         # live state so the diagnostic cannot remain stuck at startup status.
         original_text_index = getattr(state, "original_text_index_status", "unknown")
@@ -120,23 +138,32 @@ def create_health_blueprint(
         # Determine sync status
         sync_status = "unknown"
         if memory_count is not None and vector_count is not None:
-            if memory_count == vector_count:
-                sync_status = "synced"
-            elif vector_count < memory_count:
+            if vector_count < memory_count or outdated_count:
                 sync_status = "drift_detected"
+            elif memory_count == vector_count:
+                sync_status = "synced"
             else:
                 # More vectors than memories (orphaned vectors)
                 sync_status = "orphaned_vectors"
 
+        effective_dim = getattr(state, "effective_vector_size", None)
+        # A provider of another size than the collection cannot search or store vectors.
+        # None until a provider is chosen; /health never chooses one.
+        provider = getattr(state, "embedding_provider", None)
+        provider_dim = provider.dimension() if provider is not None else None
+        required_dim = (
+            collection_vector_size if collection_vector_size is not None else effective_dim
+        )
+        provider_mismatch = provider_dim is not None and provider_dim != required_dim
+
         # Overall status considers sync
-        if not graph_available or not qdrant_available:
+        if not graph_available or not qdrant_available or provider_mismatch:
             status = "degraded"
         elif sync_status == "drift_detected" or original_text_index in {"unavailable", "failed"}:
             status = "degraded"
         else:
             status = "healthy"
 
-        effective_dim = getattr(state, "effective_vector_size", None)
         # Only report mismatch when the embedding provider has initialized
         # (effective_dim is set); suppresses false positives during startup.
         dim_mismatch = (
@@ -151,12 +178,14 @@ def create_health_blueprint(
             "qdrant": "connected" if qdrant_available else "disconnected",
             "memory_count": memory_count,
             "vector_count": vector_count,
+            "outdated_vector_count": outdated_count,
             "sync_status": sync_status,
             "original_text_index": original_text_index,
             "vector_dimensions": {
                 "configured": VECTOR_SIZE,
                 "effective": effective_dim,
                 "collection": collection_vector_size,
+                "provider": provider_dim,
                 "mismatch": dim_mismatch,
             },
             "enrichment": {

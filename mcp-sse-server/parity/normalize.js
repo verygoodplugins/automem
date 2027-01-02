@@ -55,6 +55,37 @@ const JSON_COUNT_RE = new RegExp(
 const LABEL_COUNT_RE = /((?:Memory|Vector) count: )\d+/g;
 
 /**
+ * Drop which earlier memories a PRECEDED_BY link points at, keeping its type and
+ * strength. Enrichment adds these links by itself, all with one timestamp, and
+ * AutoMem sorts and cuts a memory's links by that timestamp. The order, and so
+ * the links that survive the cut, can differ between two identical recalls.
+ */
+export function maskTemporalLinks(value) {
+  if (Array.isArray(value)) return value.map(maskTemporalLinks);
+  if (value && typeof value === 'object') {
+    if (value.type === 'PRECEDED_BY') return { type: value.type, strength: value.strength };
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, maskTemporalLinks(v)]));
+  }
+  return value;
+}
+
+/**
+ * maskTemporalLinks() for a text block. Everything else in the text, including
+ * its indentation, stays as it was, so a difference there is still caught. Text
+ * that this cannot write back exactly is left unchanged.
+ */
+export function maskTemporalLinksInText(text) {
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    return text;
+  }
+  const indent = [2, 0].find((spaces) => JSON.stringify(value, null, spaces) === text);
+  return indent === undefined ? text : JSON.stringify(maskTemporalLinks(value), null, indent);
+}
+
+/**
  * Strip how a tool error is framed, leaving the message itself. Both transports
  * return an isError result prefixed "Error: ". A JSON-RPC error is recorded by
  * the harness as "THREW: MCP error <code>: ".

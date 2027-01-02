@@ -581,13 +581,11 @@ def cmd_stats(args, graph, qdrant_client, qdrant_collection):
 
     # By month
     print(bold("\n--- Memories by Month ---"))
-    result = graph.query(
-        """
+    result = graph.query("""
         MATCH (m:Memory)
         RETURN substring(m.timestamp, 0, 7) as month, COUNT(*) as count
         ORDER BY month
-    """
-    )
+    """)
     month_rows = getattr(result, "result_set", []) or []
     max_count = max((r[1] for r in month_rows), default=1)
     for month, count in month_rows:
@@ -596,13 +594,11 @@ def cmd_stats(args, graph, qdrant_client, qdrant_collection):
 
     # By type
     print(bold("\n--- By Type ---"))
-    result = graph.query(
-        """
+    result = graph.query("""
         MATCH (m:Memory)
         RETURN m.type as type, COUNT(*) as count
         ORDER BY count DESC
-    """
-    )
+    """)
     for row in getattr(result, "result_set", []) or []:
         print(f"  {str(row[0] or '?'):>15}: {row[1]:>5}")
 

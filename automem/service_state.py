@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass, field
 from queue import Queue
 from threading import Event, Lock, Thread
-from typing import Any, Dict, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from falkordb import FalkorDB
 from qdrant_client import QdrantClient
@@ -159,6 +159,11 @@ class ServiceState:
     qdrant: Optional[QdrantClient] = None
     openai_client: Any = None  # Keep for backward compatibility (type classification, etc.)
     embedding_provider: Optional[EmbeddingProvider] = None
+    # Vector size the provider was chosen for. None if it was set from elsewhere.
+    embedding_provider_vector_size: Optional[int] = None
+    # Exists while the provider is chosen again after a late Qdrant connection, and is
+    # set once requests should no longer wait for that.
+    embedding_provider_recovery: Optional[Event] = None
     enrichment_queue: Optional[Queue] = None
     enrichment_thread: Optional[Thread] = None
     enrichment_stats: EnrichmentStats = field(default_factory=EnrichmentStats)
@@ -186,7 +191,13 @@ class ServiceState:
     embedding_thread: Optional[Thread] = None
     embedding_inflight: Set[str] = field(default_factory=set)
     embedding_pending: Set[str] = field(default_factory=set)
+    # The newer text of a pending memory that was edited after it was queued
+    embedding_new_texts: Dict[str, str] = field(default_factory=dict)
     embedding_lock: Lock = field(default_factory=Lock)
+    # Memories whose point a request is about to write itself, once per request
+    vector_writes: List[str] = field(default_factory=list)
+    # Memories whose point had the vector of an older text at the last sync check
+    outdated_vectors: List[str] = field(default_factory=list)
     # Background sync worker
     sync_thread: Optional[Thread] = None
     sync_stop_event: Optional[Event] = None

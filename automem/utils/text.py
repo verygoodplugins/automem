@@ -83,13 +83,14 @@ def _extract_keywords(text: str) -> List[str]:
     if not text:
         return []
 
-    words = re.findall(r"[A-Za-z0-9_\-]+", text.lower())
+    words = re.findall(r"[\w\-]+", text.lower())
     keywords: List[str] = []
     seen: set[str] = set()
 
     for word in words:
         cleaned = word.strip("-_")
-        if len(cleaned) < 3:
+        # Two characters is already a word in scripts such as Chinese.
+        if len(cleaned) < (3 if cleaned.isascii() else 2):
             continue
         if cleaned in SEARCH_STOPWORDS:
             continue
@@ -150,12 +151,20 @@ def summarize_content(
     try:
         system_prompt = SUMMARIZE_SYSTEM_PROMPT.format(target_length=target_length)
 
-        # Estimate tokens from target character length (~4 chars/token), cap at 150
-        token_limit = min(150, max(1, int(target_length / 4)))
+        # Names, numbers and punctuation average fewer than 4 chars/token, so allow for 3.
+        # A tighter limit cuts summaries off mid-sentence. Cap at 150.
+        token_limit = min(150, max(1, int(target_length / 3)))
 
-        # Build model-specific params (o-series and gpt-5 don't support temperature)
+        # Build model-specific params:
+        # gpt-6-luna defaults to medium reasoning effort, which can consume small token budgets;
+        # setting reasoning_effort="none" disables reasoning tokens and allows temperature.
+        # Other reasoning models (o-series, gpt-5, other gpt-6) omit temperature.
         extra_params: dict = {}
-        if model.startswith(("o", "gpt-5")):
+        if model.startswith("gpt-6-luna"):
+            extra_params["max_completion_tokens"] = token_limit
+            extra_params["extra_body"] = {"reasoning_effort": "none"}
+            extra_params["temperature"] = 0.3
+        elif model.startswith(("o", "gpt-5", "gpt-6")):
             extra_params["max_completion_tokens"] = token_limit
         else:
             extra_params["max_tokens"] = token_limit

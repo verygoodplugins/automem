@@ -5,6 +5,7 @@ from copy import deepcopy
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from automem.enrichment.runtime_helpers import EnrichmentWritePlan
+from automem.stores.metadata_index import label_clause, projection
 from automem.stores.vector_payload import content_fingerprint
 from automem.utils.entity_quality import validate_entity_value
 from automem.utils.graph import _serialize_node
@@ -113,6 +114,7 @@ def _persist_enrichment(
             "expected_summary": current.get("summary") or "",
             "expected_timestamp": current.get("timestamp") or "",
         }
+        update_payload["metadata_values_v2"] = projection(update_payload["metadata"])
         processed_clause = ", m.processed = true" if processed else ""
         result = graph.query(
             """
@@ -126,6 +128,7 @@ def _persist_enrichment(
             + write_clauses
             + """
             SET m.metadata = $metadata,
+                m.metadata_values_v2 = $metadata_values_v2,
                 m.tags = $tags,
                 m.tag_prefixes = $tag_prefixes,
                 m.summary = $summary,
@@ -133,6 +136,7 @@ def _persist_enrichment(
                 m.enriched_at = $enriched_at
             """
             + processed_clause
+            + label_clause("m")
             + " RETURN m",
             {**update_payload, **write_params},
         )

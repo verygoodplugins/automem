@@ -122,14 +122,12 @@ def analyze_memories(
     }
 
     try:
-        type_result = graph.query(
-            """
+        type_result = graph.query("""
             MATCH (m:Memory)
             WHERE m.type IS NOT NULL
             RETURN m.type, COUNT(m) as count, AVG(m.confidence) as avg_confidence
             ORDER BY count DESC
-            """
-        )
+            """)
 
         for mem_type, count, avg_conf in type_result.result_set:
             analytics["memory_types"][mem_type] = {
@@ -137,15 +135,13 @@ def analyze_memories(
                 "average_confidence": round(avg_conf, 3) if avg_conf else 0,
             }
 
-        pattern_result = graph.query(
-            """
+        pattern_result = graph.query("""
             MATCH (p:Pattern)
             WHERE p.confidence > 0.6
             RETURN p.type, p.content, p.confidence, p.observations
             ORDER BY p.confidence DESC
             LIMIT 10
-            """
-        )
+            """)
 
         for p_type, content, confidence, observations in pattern_result.result_set:
             analytics["patterns"].append(
@@ -157,14 +153,12 @@ def analyze_memories(
                 }
             )
 
-        pref_result = graph.query(
-            """
+        pref_result = graph.query("""
             MATCH (m1:Memory)-[r:PREFERS_OVER]->(m2:Memory)
             RETURN m1.content, m2.content, r.context, r.strength
             ORDER BY r.strength DESC
             LIMIT 10
-            """
-        )
+            """)
 
         for preferred, over, context, strength in pref_result.result_set:
             analytics["preferences"].append(
@@ -177,14 +171,12 @@ def analyze_memories(
             )
 
         try:
-            temporal_result = graph.query(
-                """
+            temporal_result = graph.query("""
                 MATCH (m:Memory)
                 WHERE m.timestamp IS NOT NULL
                 RETURN m.timestamp, m.importance
                 LIMIT 100
-                """
-            )
+                """)
 
             hour_data = defaultdict(lambda: {"count": 0, "total_importance": 0})
 
@@ -205,8 +197,7 @@ def analyze_memories(
         except Exception:
             logger.debug("Temporal insights extraction failed", exc_info=True)
 
-        conf_result = graph.query(
-            """
+        conf_result = graph.query("""
             MATCH (m:Memory)
             WHERE m.confidence IS NOT NULL
             RETURN
@@ -216,20 +207,17 @@ def analyze_memories(
                     ELSE 'high'
                 END as level,
                 COUNT(m) as count
-            """
-        )
+            """)
 
         for level, count in conf_result.result_set:
             analytics["confidence_distribution"][level] = count
 
-        entity_result = graph.query(
-            """
+        entity_result = graph.query("""
             MATCH (m:Memory)
             WHERE m.content IS NOT NULL
             RETURN m.content
             LIMIT 100
-            """
-        )
+            """)
 
         entity_counts: Dict[str, Dict[str, int]] = {
             "tools": {},
