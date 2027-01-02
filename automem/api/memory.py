@@ -1963,12 +1963,13 @@ def create_memory_blueprint_full(
         qdrant_client = get_qdrant_client()
         if qdrant_client is None:
             qdrant_status = "unconfigured"
-        elif not sync_embeddings:
+        elif sync_embeddings or state.embedding_queue is None:
+            # Without a queue no worker runs, as when a WSGI server imports `app:app`
+            qdrant_status = _store_batch_embeddings_sync(qdrant_client, validated)
+        else:
             for v in validated:
                 enqueue_embedding(v["id"], v["content"])
             qdrant_status = "queued"
-        else:
-            qdrant_status = _store_batch_embeddings_sync(qdrant_client, validated)
 
         elapsed_ms = round((time.perf_counter() - query_start) * 1000, 2)
         logger.info(

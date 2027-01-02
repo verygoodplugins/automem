@@ -158,6 +158,9 @@ class MockQdrantClient:
         )
 
 
+APP_STATE = app.state  # the object that the routes were created with
+
+
 @pytest.fixture
 def mock_state(monkeypatch):
     """Create mock service state with graph and Qdrant."""
@@ -4522,11 +4525,15 @@ def _queued_embeddings(state):
     return items
 
 
-def test_batch_store_queues_embeddings_without_calling_provider(client, mock_state, auth_headers):
+def test_batch_store_queues_embeddings_without_calling_provider(
+    client, mock_state, auth_headers, monkeypatch
+):
     """Default batch store persists the graph and returns without waiting on the provider."""
     provider = SlowFailingEmbeddingProvider(delay_seconds=5)
     mock_state.embedding_provider = provider
     mock_state.embedding_queue = Queue()
+    # The route reads the state it was created with, which `mock_state` does not replace.
+    monkeypatch.setattr(APP_STATE, "embedding_queue", mock_state.embedding_queue)
     contents = ["Queued batch one", "Queued batch two", "Queued batch three"]
 
     started = time.perf_counter()

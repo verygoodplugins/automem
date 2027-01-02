@@ -497,6 +497,16 @@ def test_batch_stores_what_it_could_embed_and_queues_the_rest(stack):
     assert stack.provider.single_calls == ["alpha", "beta"]  # once each, calls cost money
 
 
+def test_batch_embeds_by_itself_when_no_worker_runs(stack, monkeypatch):
+    """A WSGI server that imports `app:app` starts no worker, so a queued job would be lost."""
+    monkeypatch.setattr(APP_STATE, "embedding_queue", None)
+
+    response = stack.post("/memory/batch", {"memories": [{"content": "alpha"}]})
+
+    assert response.json["qdrant"] == "stored (1)"
+    stack.assert_right(response.json["memory_ids"][0])
+
+
 def test_configured_placeholder_provider_still_stores_its_vectors(stack, monkeypatch):
     monkeypatch.setattr(APP_STATE, "embedding_provider", SwitchableProvider("placeholder"))
 
