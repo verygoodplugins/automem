@@ -42,17 +42,19 @@ class FakeGraph:
 
     def query(self, text: str, params: Dict[str, Any] | None = None) -> SimpleNamespace:
         params = params or {}
-        if "count(" in text:
+        if "count(" in text and "relationships(path)" not in text:
             return SimpleNamespace(result_set=[[len(self.nodes)]])
         if "relationships(path)" in text:
             rows = []
             for source, target, rel_type, props in self.edges:
                 if params["id"] not in (source, target):
                     continue
-                other = target if source == params["id"] else source
                 rel = SimpleNamespace(properties=dict(props))
-                rows.append([self.nodes[other], rel_type, rel, source, target])
-            return SimpleNamespace(result_set=rows)
+                rows.append([self.nodes[source], self.nodes[target], rel_type, rel])
+            if "count(" in text:
+                return SimpleNamespace(result_set=[[len(rows)]])
+            self.neighbor_query = text
+            return SimpleNamespace(result_set=rows[: params["limit"]])
         if "{id: $id}" in text:
             node = self.nodes.get(params["id"])
             return SimpleNamespace(result_set=[[node]] if node else [])
@@ -195,6 +197,67 @@ def test_neighbors_still_cap_depth_and_semantic_limit():
     assert response.get_json()["meta"]["depth"] == 3
     # 20 neighbours plus one slot for the center node itself.
     assert qdrant.search_limits == [21]
+
+
+def _hub(neighbor_count: int) -> FakeGraph:
+    names = [f"n{i}" for i in range(neighbor_count)]
+    return FakeGraph(
+        [_node(CENTER), *(_node(name) for name in names)],
+        [(CENTER, name, "SIMILAR_TO", {"score": 0.9}) for name in names],
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "returned", "limit", "truncated"),
+    [
+        ("", 100, 100, True),
+        ("?limit=10", 10, 10, True),
+        ("?limit=119", 119, 119, True),
+        ("?limit=120", 120, 120, False),
+        ("?limit=9999", 120, 500, False),
+    ],
+)
+def test_neighbors_say_when_a_hub_was_cut_short(query, returned, limit, truncated):
+    data = _client(_hub(120)).get(f"/graph/neighbors/{CENTER}{query}").get_json()
+
+    assert len(data["graph_neighbors"]) == returned
+    assert data["meta"]["limit"] == limit
+    assert data["meta"]["total"] == 120
+    assert data["meta"]["truncated"] is truncated
+
+
+def test_neighbors_keep_the_nearest_then_strongest_rows():
+    graph = _hub(1)
+    _client(graph).get(f"/graph/neighbors/{CENTER}")
+
+    order = graph.neighbor_query.split("ORDER BY")[1]
+    assert order.index("hop") < order.index("r.strength") < order.index("newest DESC")
+
+
+def test_neighbors_read_each_relationship_once_and_rank_only_numbers():
+    graph = _hub(1)
+    _client(graph).get(f"/graph/neighbors/{CENTER}?depth=2")
+
+    # Grouping by the edge alone: with the neighbor in the key, the edge into a hub comes
+    # back once per leaf behind it and fills the limit.
+    assert "WITH r, min(i) as hop" in graph.neighbor_query
+    order = graph.neighbor_query.split("ORDER BY")[1]
+    for prop in ("strength", "score", "confidence", "similarity", "count"):
+        assert order.count(f"r.{prop}") == order.count(f"toFloatOrNull(r.{prop})") > 0
+
+
+def test_neighbors_leave_out_nodes_that_are_not_memories():
+    entity = _node("entity")
+    entity.labels = ["Entity"]
+    graph = FakeGraph(
+        [_node(CENTER), entity, _node("other")],
+        [(CENTER, "entity", "MENTIONS", {}), (CENTER, "other", "RELATES_TO", {})],
+    )
+
+    data = _client(graph).get(f"/graph/neighbors/{CENTER}").get_json()
+
+    assert [node["id"] for node in data["graph_neighbors"]] == ["other"]
+    assert len(data["edges"]) == 2
 
 
 def _strict_json(response) -> Any:
