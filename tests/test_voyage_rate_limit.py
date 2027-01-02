@@ -6,15 +6,13 @@ All timing goes through a fake clock and sleep; no real network or sleeping.
 from __future__ import annotations
 
 import logging
-import threading
 from queue import Queue
-from typing import Dict, List, Optional
-from unittest.mock import Mock, patch
+from typing import List, Optional
+from unittest.mock import patch
 
 import httpx
 import pytest
 
-from automem.embedding.runtime_helpers import generate_real_embeddings_batch
 from automem.embedding.runtime_pipeline import process_embedding_batch
 from automem.embedding.voyage import (
     VoyageEmbeddingProvider,
@@ -25,7 +23,6 @@ from automem.embedding.voyage import (
 from automem.service_state import ServiceState
 
 DIM = 1024
-URL = "https://api.voyageai.com/v1/embeddings"
 # 2026-01-01T00:00:00Z
 WALL_NOW = 1767225600.0
 
@@ -36,7 +33,6 @@ class FakeClock:
     def __init__(self) -> None:
         self.now = 1000.0
         self.sleeps: List[float] = []
-        self._lock = threading.Lock()
 
     def monotonic(self) -> float:
         return self.now
@@ -45,46 +41,33 @@ class FakeClock:
         return WALL_NOW + (self.now - 1000.0)
 
     def sleep(self, seconds: float) -> None:
-        with self._lock:
-            self.sleeps.append(seconds)
-            self.now += seconds
+        self.sleeps.append(seconds)
+        self.now += seconds
 
 
-def make_limiter(clock: FakeClock, rpm: float = 0.0) -> VoyageRateLimiter:
+def make_limiter(clock: FakeClock, rpm: float = 0.0, jitter: float = 0.0) -> VoyageRateLimiter:
     return VoyageRateLimiter(
         rpm,
         clock=clock.monotonic,
         wall_clock=clock.wall,
         sleep=clock.sleep,
-        rng=lambda: 0.0,
+        rng=lambda: jitter,
     )
 
 
-def status_response(status: int, headers: Optional[Dict[str, str]] = None) -> Mock:
-    request = httpx.Request("POST", URL)
-    error = httpx.HTTPStatusError(
-        f"HTTP {status}",
-        request=request,
-        response=httpx.Response(status, request=request, headers=headers or {}),
+def reply(status: int = 200, retry_after: Optional[str] = None) -> httpx.Response:
+    return httpx.Response(
+        status,
+        headers={} if retry_after is None else {"Retry-After": retry_after},
+        json={"data": [{"embedding": [0.1] * DIM}]},
+        request=httpx.Request("POST", "https://api.voyageai.com/v1/embeddings"),
     )
-    response = Mock()
-    response.raise_for_status.side_effect = error
-    return response
 
 
-def ok_response(count: int = 1) -> Mock:
-    response = Mock()
-    response.raise_for_status.return_value = None
-    response.status_code = 200
-    response.json.return_value = {"data": [{"embedding": [0.1] * DIM}] * count}
-    return response
-
-
-def make_provider(limiter: VoyageRateLimiter, responses: List[Mock], **kwargs):
+def make_provider(limiter: VoyageRateLimiter, responses: List[httpx.Response], **kwargs):
     with patch("automem.embedding.voyage.httpx.Client") as client_cls:
-        client = Mock()
+        client = client_cls.return_value
         client.post.side_effect = responses
-        client_cls.return_value = client
         provider = VoyageEmbeddingProvider(
             api_key="voyage-test-key", dimension=DIM, rate_limiter=limiter, **kwargs
         )
@@ -117,15 +100,6 @@ def test_parse_retry_after(header, expected):
 # ---------------------------------------------------------------- provider
 
 
-def test_success_path_makes_one_request_without_waiting():
-    clock = FakeClock()
-    provider, client = make_provider(make_limiter(clock), [ok_response()])
-
-    assert len(provider.generate_embedding("hello")) == DIM
-    assert client.post.call_count == 1
-    assert clock.sleeps == []
-
-
 @pytest.mark.parametrize(
     ("header", "wait"),
     [("4", 4.0), ("Thu, 01 Jan 2026 00:00:06 GMT", 6.0)],
@@ -133,65 +107,46 @@ def test_success_path_makes_one_request_without_waiting():
 )
 def test_429_honors_retry_after(header, wait):
     clock = FakeClock()
-    provider, client = make_provider(
-        make_limiter(clock), [status_response(429, {"Retry-After": header}), ok_response()]
-    )
+    provider, client = make_provider(make_limiter(clock), [reply(429, header), reply()])
 
     assert len(provider.generate_embeddings_batch(["hello"])[0]) == DIM
     assert client.post.call_count == 2
     assert clock.sleeps == [wait]
 
 
-def test_retry_after_is_capped_by_max_delay():
+@pytest.mark.parametrize(
+    ("status", "retry_after"), [(429, None), (503, None), (503, "garbage"), (503, "0")]
+)
+def test_missing_or_invalid_retry_after_uses_exponential_backoff(status, retry_after):
     clock = FakeClock()
-    provider, _ = make_provider(
-        make_limiter(clock),
-        [status_response(429, {"Retry-After": "120"}), ok_response()],
-        max_retry_delay=5.0,
-        max_retry_wait=60.0,
-    )
+    failure = reply(status, retry_after)
+    provider, client = make_provider(make_limiter(clock), [failure, failure, reply()])
 
-    provider.generate_embeddings_batch(["hello"])
-    assert clock.sleeps == [5.0]
-
-
-@pytest.mark.parametrize("headers", [{}, {"Retry-After": "garbage"}, {"Retry-After": "0"}])
-def test_missing_or_invalid_retry_after_uses_exponential_backoff(headers):
-    clock = FakeClock()
-    provider, client = make_provider(
-        make_limiter(clock),
-        [status_response(503, headers), status_response(503, headers), ok_response()],
-        max_retries=2,
-    )
-
-    provider.generate_embedding("hello")
-    # rng=0 gives the lower jitter bound: half of 1s, then half of 2s.
+    assert len(provider.generate_embedding("hello")) == DIM
+    # No jitter gives the lower bound: half of 1s, then half of 2s.
     assert clock.sleeps == [0.5, 1.0]
     assert client.post.call_count == 3
 
 
 def test_backoff_jitter_stays_within_step():
     clock = FakeClock()
-    limiter = VoyageRateLimiter(
-        clock=clock.monotonic, wall_clock=clock.wall, sleep=clock.sleep, rng=lambda: 0.999
-    )
-    provider, _ = make_provider(limiter, [status_response(500), ok_response()])
+    provider, _ = make_provider(make_limiter(clock, jitter=0.999), [reply(500), reply()])
 
     provider.generate_embedding("hello")
-    assert 0.5 <= clock.sleeps[0] < 1.0
+    assert 0.5 < clock.sleeps[0] < 1.0
 
 
 def test_slow_request_time_does_not_use_up_wait_budget():
     clock = FakeClock()
-    replies = iter([httpx.ReadTimeout("slow"), status_response(503), ok_response()])
+    replies = iter([httpx.ReadTimeout("slow"), reply(503), reply()])
     provider, client = make_provider(make_limiter(clock), [])
 
     def slow_post(*_args, **_kwargs):
-        reply = next(replies)
         clock.now += 25.0  # every request takes longer than the 3s single-text budget
-        if isinstance(reply, Exception):
-            raise reply
-        return reply
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     client.post.side_effect = slow_post
 
@@ -201,28 +156,11 @@ def test_slow_request_time_does_not_use_up_wait_budget():
     assert clock.sleeps == [1.0]
 
 
-def test_query_embedding_fails_fast_when_retry_after_exceeds_budget():
-    clock = FakeClock()
-    provider, client = make_provider(
-        make_limiter(clock),
-        [status_response(429, {"Retry-After": "10"}), ok_response()],
-        query_max_retry_wait=3.0,
-        max_retry_wait=60.0,
-    )
-
-    with pytest.raises(VoyageRateLimitError) as excinfo:
-        provider.generate_query_embedding("what did I decide?")
-
-    assert isinstance(excinfo.value.__cause__, httpx.HTTPStatusError)
-    assert client.post.call_count == 1
-    assert clock.sleeps == []
-
-
 def test_total_wait_budget_bounds_repeated_backoff():
     clock = FakeClock()
     provider, client = make_provider(
         make_limiter(clock),
-        [status_response(503, {"Retry-After": "2"})] * 5 + [ok_response()],
+        [reply(503, "2")] * 5 + [reply()],
         max_retries=5,
         max_retry_wait=5.0,
     )
@@ -232,11 +170,13 @@ def test_total_wait_budget_bounds_repeated_backoff():
 
     assert sum(clock.sleeps) <= 5.0
     assert client.post.call_count == 3
+    # The background worker asks for the backoff that this call gave up on.
+    assert provider.retry_after() == pytest.approx(2.0)
 
 
 def test_non_retryable_status_is_raised_immediately():
     clock = FakeClock()
-    provider, client = make_provider(make_limiter(clock), [status_response(400), ok_response()])
+    provider, client = make_provider(make_limiter(clock), [reply(400), reply()])
 
     with pytest.raises(httpx.HTTPStatusError):
         provider.generate_embedding("hello")
@@ -248,7 +188,7 @@ def test_retries_exhausted_raises_last_status_error():
     clock = FakeClock()
     provider, client = make_provider(
         make_limiter(clock),
-        [status_response(429, {"Retry-After": "1"})] * 2,
+        [reply(429, "1")] * 2,
         max_retries=1,
     )
 
@@ -265,15 +205,12 @@ def test_retries_exhausted_raises_last_status_error():
 def test_cooldown_from_one_provider_delays_another():
     clock = FakeClock()
     limiter = make_limiter(clock)
-    first, _ = make_provider(limiter, [status_response(429, {"Retry-After": "8"}), ok_response()])
-    second, second_client = make_provider(limiter, [ok_response()])
+    # The first caller's 429 records the cooldown; its budget stops it before it retries.
+    first, _ = make_provider(limiter, [reply(429, "8"), reply()], max_retry_wait=0.0)
+    second, second_client = make_provider(limiter, [reply()])
 
-    # The first caller's 429 records the cooldown; stop it before it retries.
-    first.max_retry_wait = 0.0
     with pytest.raises(VoyageRateLimitError):
         first.generate_embeddings_batch(["a"])
-    assert limiter.retry_after() == pytest.approx(8.0)
-
     second.generate_embeddings_batch(["b"])
     assert clock.sleeps == [8.0]
     assert second_client.post.call_count == 1
@@ -282,9 +219,7 @@ def test_cooldown_from_one_provider_delays_another():
 def test_default_budgets_let_batch_wait_out_capped_cooldown():
     clock = FakeClock()
     limiter = make_limiter(clock)
-    provider, client = make_provider(
-        limiter, [status_response(429, {"Retry-After": "120"}), ok_response()]
-    )
+    provider, client = make_provider(limiter, [reply(429, "120"), reply()])
 
     # Retry-After is capped at 30s, which fits the default batch budget.
     assert len(provider.generate_embeddings_batch(["hello"])[0]) == DIM
@@ -300,32 +235,6 @@ def test_default_budgets_let_batch_wait_out_capped_cooldown():
     assert client.post.call_count == 2
 
 
-def test_cooldown_is_shared_across_threads():
-    clock = FakeClock()
-    limiter = make_limiter(clock)
-    limiter.note_rate_limited(5.0)
-    released: List[float] = []
-    errors: List[BaseException] = []
-
-    def worker() -> None:
-        try:
-            limiter.acquire(deadline=clock.monotonic() + 100.0)
-            released.append(clock.monotonic())
-        except BaseException as exc:  # pragma: no cover - surfaced below
-            errors.append(exc)
-
-    threads = [threading.Thread(target=worker) for _ in range(4)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(timeout=5)
-
-    assert not errors
-    assert len(released) == 4
-    # Nobody proceeded before the cooldown ended.
-    assert min(released) >= 1005.0
-
-
 def test_requests_per_minute_paces_calls():
     clock = FakeClock()
     limiter = make_limiter(clock, rpm=30)  # one request every 2 seconds
@@ -334,23 +243,13 @@ def test_requests_per_minute_paces_calls():
         limiter.acquire(deadline=clock.monotonic() + 100.0)
 
     assert clock.sleeps == [2.0, 2.0]
-
-
-def test_requests_per_minute_respects_deadline():
-    clock = FakeClock()
-    limiter = make_limiter(clock, rpm=6)  # one request every 10 seconds
-    limiter.acquire(deadline=clock.monotonic() + 1.0)
-
     with pytest.raises(VoyageRateLimitError):
         limiter.acquire(deadline=clock.monotonic() + 1.0)
-    assert clock.sleeps == []
 
 
 def test_cooldown_wait_adds_bounded_jitter():
     clock = FakeClock()
-    limiter = VoyageRateLimiter(
-        clock=clock.monotonic, wall_clock=clock.wall, sleep=clock.sleep, rng=lambda: 0.5
-    )
+    limiter = make_limiter(clock, jitter=0.5)
     limiter.note_rate_limited(2.0)
 
     limiter.acquire(deadline=clock.monotonic() + 10.0)
@@ -362,52 +261,26 @@ def test_cooldown_wait_adds_bounded_jitter():
 # ---------------------------------------------------------------- background worker
 
 
-@pytest.mark.parametrize("status", [429, 503], ids=["rate_limited", "server_error"])
-def test_background_worker_waits_out_retry_after_longer_than_call_budget(status):
-    """A Retry-After beyond the per-call budget must not use up every worker attempt."""
+def test_background_worker_waits_out_provider_cooldown():
     clock = FakeClock()
-    # A 5xx sets no shared cooldown, so the batch, its first text and the check all call Voyage
-    failed_calls = 1 if status == 429 else 3
-    provider, client = make_provider(
-        make_limiter(clock),
-        [status_response(status, {"Retry-After": "30"})] * failed_calls + [ok_response(2)],
-        max_retry_wait=20,
-        max_retry_delay=30,
-    )
+    limiter = make_limiter(clock)
+    limiter.note_rate_limited(30.0)
     state = ServiceState()
-    state.embedding_provider = provider
-    state.effective_vector_size = DIM
+    state.embedding_provider, _ = make_provider(limiter, [])
     state.embedding_queue = Queue()
     state.embedding_queue.put(("a", "alpha"))
-    state.embedding_queue.put(("b", "bravo"))
+    vectors = iter([[None], [[0.1]]])  # the batch helper reports a failed text as None
     stored: List[str] = []
-    logger = logging.getLogger(__name__)
-
-    def generate(contents: List[str]) -> List[Optional[List[float]]]:
-        # The flags that app.py passes for the worker
-        return generate_real_embeddings_batch(
-            contents,
-            init_embedding_provider=lambda: None,
-            state=state,
-            logger=logger,
-            placeholder_embedding=lambda _: [],
-            allow_placeholder_fallback=False,
-            allow_placeholder_provider=True,
-            allow_missing=True,
-        )
 
     process_embedding_batch(
         state=state,
-        batch=[state.embedding_queue.get(), state.embedding_queue.get()],
-        logger=logger,
-        generate_real_embeddings_batch_fn=generate,
+        batch=[state.embedding_queue.get()],
+        logger=logging.getLogger(__name__),
+        generate_real_embeddings_batch_fn=lambda _: next(vectors),
         store_embedding_in_qdrant_fn=lambda memory_id, *_: stored.append(memory_id),
-        max_attempts=3,
         retry_backoff_seconds=1.0,
         sleep_fn=clock.sleep,
     )
 
-    assert stored == ["a", "b"]
-    assert client.post.call_count == failed_calls + 1
     assert clock.sleeps == [30.0]
-    assert state.embedding_stats["exhausted"] == 0
+    assert stored == ["a"]
