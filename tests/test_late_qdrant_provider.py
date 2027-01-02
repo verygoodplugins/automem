@@ -8,7 +8,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from flask import Flask
+from flask import Flask, g
 
 import app as automem_app
 from automem import config, service_runtime_bindings
@@ -21,6 +21,7 @@ from automem.embedding.runtime_helpers import (
 from automem.embedding.runtime_pipeline import process_embedding_batch
 from automem.service_runtime_bindings import create_service_runtime
 from automem.service_state import ServiceState
+from automem.sync.runtime_worker import run_sync_check
 from automem.utils.validation import VectorDimensionMismatchError, get_effective_vector_size
 from tests.test_api_endpoints import auth_headers, client, mock_state  # noqa: F401
 
@@ -115,7 +116,6 @@ def server(monkeypatch):
     monkeypatch.setattr(FakeLocalModel, "download_fails", False)
     monkeypatch.setattr(FakeLocalModel, "on_load", None)
     monkeypatch.setattr(InlineThread, "started", [])
-    monkeypatch.setattr(service_runtime_bindings, "REPAIR_DELAY_SECONDS", 0)
 
     state = ServiceState(effective_vector_size=768)
     qdrant = FakeQdrant(size=1024)
@@ -233,28 +233,6 @@ def test_late_connection_repairs_missing_vectors_with_the_new_provider(server):
     assert provider_sizes == [1024]
 
 
-def test_repair_lets_the_request_that_connected_finish_first(server, monkeypatch):
-    """It may be about to store a vector that its caller sent, which a repair would replace."""
-    missing = {"stored by the request that connected"}
-    repaired = []
-    runtime = server.build(
-        thread_cls=InlineThread, run_sync_check_fn=lambda: repaired.append(set(missing))
-    )
-    server.start(runtime)
-    server.state.sync_thread = object()
-    server.qdrant.reachable = True
-
-    def request_finishes(_seconds):
-        assert server.state.embedding_provider_recovery.is_set()  # so it does not wait for us
-        missing.clear()
-
-    monkeypatch.setattr(service_runtime_bindings, "sleep", request_finishes)
-
-    runtime.get_qdrant_client()
-
-    assert repaired == [set()]
-
-
 def test_every_late_connection_repairs_missing_vectors(server):
     """A parallel attempt that fails can drop a fresh connection; memories miss out again."""
     run_sync_check = MagicMock()
@@ -340,8 +318,6 @@ def test_failed_choice_is_repeated_in_the_background(server, monkeypatch):
     pauses = []
 
     def during_pause(seconds):
-        if seconds != service_runtime_bindings.RESELECT_RETRY_SECONDS:
-            return
         pauses.append(seconds)
         health = server.health(runtime)
         assert health["status"] == "degraded"
@@ -603,20 +579,23 @@ def test_app_runs_its_sync_check_after_a_late_connection(monkeypatch):
 
 
 @pytest.fixture
-def store_batch(client, mock_state, auth_headers, monkeypatch):
-    """Store two memories and return the response, the stored points and the queued ids.
-
-    ``mock_state`` replaces only ``app.state``. The batch route also reads the state it was
-    created with, and in a server the two are one object, so put them back together.
-    """
+def route_state(mock_state, monkeypatch):
+    """``mock_state`` replaces only ``app.state``, but some routes read the state that they
+    were created with. In a server the two are one object, so put them back together."""
     monkeypatch.setattr(automem_app, "state", APP_STATE)
+    monkeypatch.setattr(APP_STATE, "memory_graph", mock_state.memory_graph)
+    monkeypatch.setattr(APP_STATE, "qdrant", mock_state.qdrant)
+    return APP_STATE
+
+
+@pytest.fixture
+def store_batch(client, route_state, auth_headers, monkeypatch):
+    """Store two memories and return the response, the stored points and the queued ids."""
 
     def run(provider, chosen_for, effective):
         recovery = Event()  # one is running, and requests no longer wait for it
         recovery.set()
         for name, value in {
-            "memory_graph": mock_state.memory_graph,
-            "qdrant": mock_state.qdrant,
             "embedding_provider": provider,
             "embedding_provider_vector_size": chosen_for,
             "embedding_provider_recovery": recovery,
@@ -637,7 +616,7 @@ def store_batch(client, mock_state, auth_headers, monkeypatch):
             },
         )
         assert response.status_code == 201, response.json
-        return response.json, mock_state.qdrant.points, APP_STATE.embedding_pending
+        return response.json, APP_STATE.qdrant.points, APP_STATE.embedding_pending
 
     return run
 
@@ -676,3 +655,116 @@ def test_batch_store_keeps_its_vectors_when_the_provider_fits(store_batch):
         id_: [1.0] * 1024 for id_ in body["memory_ids"]
     }
     assert pending == set()
+
+
+OWN_VECTOR = {"content": "text", "type": "Insight", "embedding": [0.5] * 768}
+
+
+@pytest.fixture
+def store_own_vector(client, route_state, auth_headers, monkeypatch):
+    """Store a memory with a vector from its caller, and run something while it is written."""
+    monkeypatch.setattr(route_state, "effective_vector_size", 768)
+    write = route_state.qdrant.upsert
+
+    def run(during_write, error=None):
+        def upsert(**kwargs):
+            during_write(lambda: write(**kwargs))
+            if error is not None:
+                raise error
+            return write(**kwargs)
+
+        monkeypatch.setattr(route_state.qdrant, "upsert", upsert)
+        response = client.post("/memory", headers=auth_headers, json=OWN_VECTOR)
+        assert response.status_code == 201
+
+    return run
+
+
+@pytest.fixture
+def sync_check(route_state):
+    """Run the real sync check and return how many memories it takes for ones without a vector."""
+
+    def run():
+        run_sync_check(
+            state=route_state,
+            logger=MagicMock(),
+            get_memory_graph_fn=lambda: route_state.memory_graph,
+            get_qdrant_client_fn=lambda: route_state.qdrant,
+            collection_name=COLLECTION,
+            utc_now_fn=lambda: "now",
+            enqueue_embedding_fn=MagicMock(),
+        )
+        assert route_state.sync_last_result["falkordb_count"] == 1
+        return route_state.sync_last_result["missing_count"]
+
+    return run
+
+
+def test_repair_skips_a_memory_whose_own_vector_is_being_stored(
+    store_own_vector, sync_check, route_state
+):
+    """The worker would replace the caller's vector, and the request reports it as stored."""
+    missing = []
+
+    store_own_vector(lambda _write: missing.append(sync_check()))
+
+    assert missing == [0]
+    assert route_state.vector_writes == []
+
+
+def test_repair_skips_a_memory_that_another_request_stored_too(
+    store_own_vector, sync_check, route_state
+):
+    """Requests with one idempotency key share the id, and the other one can end first."""
+    missing = []
+
+    def during_write(_write):
+        other = automem_app.app
+        with other.app_context(), other.test_request_context("/memory", method="POST"):
+            (g.vector_write,) = route_state.vector_writes
+            route_state.vector_writes += [g.vector_write]
+        missing.append(sync_check())
+
+    store_own_vector(during_write)
+
+    assert missing == [0]
+    assert route_state.vector_writes == []
+
+
+def test_repair_skips_a_vector_that_arrives_during_its_scan(
+    store_own_vector, sync_check, route_state, monkeypatch
+):
+    missing = []
+    scan = route_state.qdrant.scroll
+
+    def during_write(write):
+        notes = list(route_state.vector_writes)
+
+        def scroll(**kwargs):
+            found = scan(**kwargs)
+            write()
+            route_state.vector_writes.clear()  # the request ends
+            return found
+
+        monkeypatch.setattr(route_state.qdrant, "scroll", scroll)
+        missing.append(sync_check())
+        route_state.vector_writes += notes  # for the real end of this request
+
+    store_own_vector(during_write)
+
+    assert missing == [0]
+
+
+def test_repair_covers_an_own_vector_that_was_not_stored(store_own_vector, sync_check):
+    store_own_vector(lambda _write: None, error=ConnectionError("gone"))
+
+    assert sync_check() == 1
+
+
+def test_failed_store_leaves_no_write_behind(client, route_state, auth_headers, monkeypatch):
+    monkeypatch.setattr(route_state, "effective_vector_size", 768)
+    monkeypatch.setattr(route_state.memory_graph, "query", MagicMock(side_effect=OSError("down")))
+
+    assert client.post("/memory", headers=auth_headers, json=OWN_VECTOR).status_code == 500
+
+    assert route_state.vector_writes == []

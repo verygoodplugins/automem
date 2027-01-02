@@ -5,7 +5,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from flask import Blueprint, abort, jsonify, request
+from flask import Blueprint, abort, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from automem.api.inline_associations import plan_inline_store
@@ -662,6 +662,13 @@ def create_memory_blueprint_full(
 ) -> Blueprint:
     bp = Blueprint("memory", __name__)
 
+    @bp.teardown_request
+    def end_vector_write(_exc: Optional[BaseException]) -> None:
+        memory_id = g.pop("vector_write", None)
+        if memory_id is not None:
+            with state.embedding_lock:
+                state.vector_writes.remove(memory_id)
+
     @bp.route("/memory", methods=["POST"])
     def store() -> Any:
         query_start = time.perf_counter()
@@ -811,6 +818,11 @@ def create_memory_blueprint_full(
                 abort(400, description=f"Invalid last_accessed: {exc}")
         else:
             last_accessed = updated_at
+
+        if embedding is not None:
+            g.vector_write = memory_id
+            with state.embedding_lock:
+                state.vector_writes.append(memory_id)
 
         try:
             graph_result = graph.query(

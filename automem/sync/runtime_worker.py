@@ -70,9 +70,13 @@ def run_sync_check(
 
     try:
         falkor_ids = fetch_falkor_memory_ids(graph, RECALL_EXCLUDED_TYPES)
+        # A repair would replace a vector that a caller sent and that is still being written.
+        # Read between the two scans: a write that has ended by now is in the second one.
+        with state.embedding_lock:
+            vector_writes = set(state.vector_writes)
         qdrant_ids = fetch_qdrant_point_ids(qdrant, collection_name, RECALL_EXCLUDED_TYPES)
 
-        missing_ids = falkor_ids - qdrant_ids
+        missing_ids = falkor_ids - qdrant_ids - vector_writes
 
         state.sync_last_run = utc_now_fn()
         state.sync_last_result = {
