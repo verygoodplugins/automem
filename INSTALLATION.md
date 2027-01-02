@@ -955,6 +955,8 @@ curl -X POST https://your-automem.railway.app/admin/reembed \
 
 Perfect for migrations or after updating embedding model.
 
+The example covers the 100 newest memories. Leave out `limit` to embed all of them again.
+
 ---
 
 ## Migration
