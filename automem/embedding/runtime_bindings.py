@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from automem.config import EMBEDDING_MAX_ATTEMPTS, EMBEDDING_RETRY_BACKOFF_SECONDS
 from automem.embedding.runtime_pipeline import embedding_worker as _embedding_worker_runtime
@@ -50,7 +50,7 @@ def create_embedding_runtime(
     point_struct_cls: Any,
     utc_now_fn: Callable[[], str],
     generate_real_embedding_fn: Callable[[str], List[float]],
-    generate_real_embeddings_batch_fn: Callable[[List[str]], List[List[float]]],
+    generate_real_embeddings_batch_fn: Callable[[List[str]], List[Optional[List[float]]]],
 ) -> EmbeddingRuntimeBindings:
     def init_embedding_pipeline() -> None:
         _init_embedding_pipeline_runtime(

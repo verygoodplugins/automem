@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import Any, Callable, List, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 from automem.stores.vector_payload import (
     build_qdrant_payload,
@@ -114,7 +114,7 @@ def process_embedding_batch(
     state: Any,
     batch: List[Tuple[str, str]],
     logger: Any,
-    generate_real_embeddings_batch_fn: Callable[[List[str]], List[List[float]]],
+    generate_real_embeddings_batch_fn: Callable[[List[str]], List[Optional[List[float]]]],
     store_embedding_in_qdrant_fn: Callable[[str, str, List[float]], Any],
     max_attempts: int = 3,
     retry_backoff_seconds: float = 1.0,
@@ -123,6 +123,7 @@ def process_embedding_batch(
 ) -> None:
     """Retry failed items only, retaining ownership until success or exhaustion.
 
+    The provider can fail on single texts. Their vectors are None, and the others are stored.
     Generated vectors are cached during storage retries, unless a late Qdrant connection
     changes the vector size. Queue task accounting and duplicate suppression cover all
     attempts, including backoff. An exhausted memory must not keep the vector of an older
@@ -161,16 +162,27 @@ def process_embedding_batch(
                     if len(generated) != len(need_vectors):
                         raise ValueError("Embedding provider returned an unexpected vector count")
                     vectors.update(
-                        (mid, vector) for (mid, _), vector in zip(need_vectors, generated)
+                        (mid, vector)
+                        for (mid, _), vector in zip(need_vectors, generated)
+                        if vector is not None
                     )
+                    missing = [mid for mid, _ in need_vectors if mid not in vectors]
+                    if missing:
+                        error = RuntimeError(
+                            f"No embedding for {len(missing)} of {len(need_vectors)} memories"
+                        )
+                        count("failures", len(missing), error)
+                        logger.warning("No embedding for %s (attempt %d)", missing, attempt + 1)
                 except Exception as exc:
                     count("failures", len(need_vectors), exc)
                     logger.exception(
                         "Failed to generate batch embeddings (attempt %d)", attempt + 1
                     )
-                    continue
             failed = []
             for memory_id, content in remaining:
+                if memory_id not in vectors:
+                    failed.append((memory_id, content))
+                    continue
                 try:
                     stored = store_embedding_in_qdrant_fn(memory_id, content, vectors[memory_id])
                     count("skipped" if stored is False else "successes")
