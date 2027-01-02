@@ -4,6 +4,9 @@ import hashlib
 import random
 from typing import Any, Callable, List, Optional
 
+# Any embedding model takes this, so a provider that fails on it is not working at all.
+PROVIDER_CHECK_TEXT = "test"
+
 
 def normalize_tags(value: Any) -> List[str]:
     if value is None:
@@ -122,7 +125,8 @@ def generate_real_embeddings_batch(
     """Generate multiple embeddings in a single batch for efficiency.
 
     Without ``allow_placeholder_fallback``, an item that the provider fails on raises an
-    exception, or gives None if ``allow_missing`` is True.
+    exception, or gives None if ``allow_missing`` is True. Then the items after it also
+    give None, without a call for each of them, if the provider has stopped working.
     """
     init_embedding_provider()
 
@@ -167,24 +171,42 @@ def generate_real_embeddings_batch(
             exc,
         )
 
+    def embed_one(content: str) -> List[float]:
+        embedding = provider.generate_embedding(content)
+        if not isinstance(embedding, list) or len(embedding) != expected_dim:
+            raise ValueError(
+                f"expected {expected_dim} dims, got "
+                f"{len(embedding) if isinstance(embedding, list) else 'invalid'}"
+            )
+        return embedding
+
     # Per-item fallback: single-input calls may succeed even when the batch
     # endpoint fails (e.g. Voyage hanging on multi-input requests).
     results: List[Optional[List[float]]] = []
     placeholder_count = 0
     for content in contents:
         try:
-            embedding = provider.generate_embedding(content)
-            if not isinstance(embedding, list) or len(embedding) != expected_dim:
-                raise ValueError(
-                    f"expected {expected_dim} dims, got "
-                    f"{len(embedding) if isinstance(embedding, list) else 'invalid'}"
-                )
-            results.append(embedding)
+            results.append(embed_one(content))
         except Exception as exc:
             if not allow_placeholder_fallback:
                 if allow_missing:
                     logger.warning("No embedding for item %d: %s", len(results) + 1, exc)
                     results.append(None)
+                    untried = len(contents) - len(results)
+                    if untried:
+                        # Was this text refused, or does the provider fail on everything?
+                        # Counting failures cannot tell: refused texts can come in a row.
+                        try:
+                            embed_one(PROVIDER_CHECK_TEXT)
+                        except Exception as check_exc:
+                            logger.warning(
+                                "Provider %s is not working (%s); not trying %d more items",
+                                provider_name,
+                                check_exc,
+                                untried,
+                            )
+                            results.extend([None] * untried)
+                            break
                     continue
                 raise RuntimeError(
                     f"Failed to generate provider embedding for item "

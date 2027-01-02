@@ -425,7 +425,10 @@ _embedding_runtime = create_embedding_runtime(
     utc_now_fn=utc_now,
     generate_real_embedding_fn=lambda content: _generate_real_embedding(content),
     generate_real_embeddings_batch_fn=lambda contents: _generate_real_embeddings_batch(
-        contents, allow_placeholder_fallback=False, allow_placeholder_provider=True
+        contents,
+        allow_placeholder_fallback=False,
+        allow_placeholder_provider=True,
+        allow_missing=True,
     ),
 )
 

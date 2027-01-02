@@ -675,7 +675,13 @@ After the full run, verify the service health and run a representative recall. `
 `EMBEDDING_MAX_ATTEMPTS` defaults to `3`, including the initial attempt.
 `EMBEDDING_RETRY_BACKOFF_SECONDS` defaults to `1`; failed items wait 1, then
 2 seconds before subsequent attempts. Generated vectors are reused when only
-Qdrant storage fails, and successful items are not replayed. Failed items stay
+Qdrant storage fails, and successful items are not replayed. When the provider
+fails on a batch, the worker embeds its texts one by one, stores those that work
+and retries only the others, so a text that the provider always refuses does not
+hold back the rest. When a text fails, a short test text shows whether the
+provider works at all. If it does not, the remaining texts wait for the next
+attempt without a call for each of them. `POST /memory/batch` does the same, and
+leaves the memories without a vector to the worker. Failed items stay
 inflight until success or exhaustion, so duplicate API enqueues do not create
 concurrent retries. `/health.embedding` exposes successes, failed attempts,
 retries, exhausted memories, skipped deleted memories, last error and queue counts.
