@@ -231,6 +231,8 @@ Admin
 
 Consolidation
 
+The creative step in `creative` and `full` runs infers only `DISCOVERED` relationships. It skips pairs of decisions and pairs without comparable embeddings. To record a known conflict, supply `CONTRADICTS` explicitly when associating the memories. Existing relationships are unaffected by this change.
+
 - POST `/consolidate`
   - Body: `{ "mode": "full"|"decay"|"creative"|"cluster"|"forget", "dry_run": true }`
   - Response: `{ "status": "success", "consolidation": {...} }`

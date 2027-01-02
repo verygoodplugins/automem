@@ -26,7 +26,7 @@ try:  # pragma: no cover - optional dependency in tests
 except ImportError:  # pragma: no cover - degraded mode when qdrant is absent
     qdrant_models = None
 
-from automem.config import FILTERABLE_RELATIONS, IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
+from automem.config import IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
 from automem.utils.openai_endpoint import resolve_openai_base_url
 from automem.utils.time import _parse_iso_datetime
 
@@ -112,20 +112,21 @@ def _cluster_identity(memory_ids: Sequence[str]) -> tuple[str, str]:
     return cluster_id, signature
 
 
-def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> float:
-    """Compute cosine similarity between two vectors."""
-
+def _cosine_similarity(vec1: Sequence[float], vec2: Sequence[float]) -> Optional[float]:
+    """Return None when cosine is undefined. Orthogonal vectors have a valid score of zero."""
     if len(vec1) != len(vec2):
-        return 0.0
+        return None
 
     dot_product = sum(a * b for a, b in zip(vec1, vec2))
     norm_a = math.sqrt(sum(a * a for a in vec1))
     norm_b = math.sqrt(sum(b * b for b in vec2))
+    denominator = norm_a * norm_b
+    if not denominator or not math.isfinite(denominator):
+        return None
 
-    if norm_a == 0 or norm_b == 0:
-        return 0.0
-
-    similarity = dot_product / (norm_a * norm_b)
+    similarity = dot_product / denominator
+    if not math.isfinite(similarity):
+        return None
     return max(-1.0, min(1.0, similarity))
 
 
@@ -401,6 +402,13 @@ class MemoryConsolidator:
 
         for idx, mem1 in enumerate(memories):
             for mem2 in memories[idx + 1 :]:
+                # Dissimilar decisions can both be true. Never turn this pair into
+                # a contradiction or let it fall through to a temporal discovery.
+                if mem1.type == mem2.type == "Decision":
+                    continue
+                if not mem1.embeddings or not mem2.embeddings:
+                    continue
+
                 existing_check = """
                     MATCH (m1:Memory {id: $id1})-[r]-(m2:Memory {id: $id2})
                     RETURN COUNT(r) as count
@@ -412,37 +420,22 @@ class MemoryConsolidator:
                 if existing_rows and existing_rows[0] and existing_rows[0][0]:
                     continue
 
-                similarity = 0.0
-                if mem1.embeddings and mem2.embeddings:
-                    try:
-                        similarity = _cosine_similarity(mem1.embeddings, mem2.embeddings)
-                        if math.isnan(similarity):
-                            similarity = 0.0
-                    except Exception:
-                        logger.debug(
-                            "Unable to compute similarity between %s and %s",
-                            mem1.id,
-                            mem2.id,
-                        )
-                        similarity = 0.0
+                try:
+                    similarity = _cosine_similarity(mem1.embeddings, mem2.embeddings)
+                except (ArithmeticError, TypeError, ValueError):
+                    logger.debug("Unable to compare embeddings for %s and %s", mem1.id, mem2.id)
+                    continue
+                if similarity is None:
+                    continue
 
-                connection_type: Optional[str] = None
                 connection_kind: Optional[str] = None
-                confidence = 0.0
-
-                if mem1.type == "Decision" and mem2.type == "Decision":
-                    if similarity < 0.3:
-                        connection_type = "CONTRASTS_WITH"
-                        confidence = 0.6
-                elif {mem1.type, mem2.type} == {
+                if {mem1.type, mem2.type} == {
                     "Insight",
                     "Pattern",
                 } and similarity > 0.5:
-                    connection_type = "DISCOVERED"
                     connection_kind = "explains"
                     confidence = 0.7
                 elif similarity > 0.7 and (mem1.type or "") != (mem2.type or ""):
-                    connection_type = "DISCOVERED"
                     connection_kind = "shares_theme"
                     confidence = min(1.0, similarity)
                 else:
@@ -450,16 +443,15 @@ class MemoryConsolidator:
                     t2 = _parse_iso_datetime(mem2.timestamp)
                     if t1 and t2:
                         if abs((t1 - t2).days) < 7 and similarity < 0.4:
-                            connection_type = "DISCOVERED"
                             connection_kind = "parallel_context"
                             confidence = 0.5
 
-                if connection_type:
+                if connection_kind:
                     associations.append(
                         {
                             "memory1_id": mem1.id,
                             "memory2_id": mem2.id,
-                            "type": connection_type,
+                            "type": "DISCOVERED",
                             "kind": connection_kind,
                             "confidence": confidence,
                             "similarity": similarity,
@@ -575,7 +567,7 @@ class MemoryConsolidator:
         for i in range(len(memories)):
             for j in range(i + 1, len(memories)):
                 similarity = _cosine_similarity(embeddings[i], embeddings[j])
-                if similarity >= self.similarity_threshold:
+                if similarity is not None and similarity >= self.similarity_threshold:
                     adjacency[i].add(j)
                     adjacency[j].add(i)
 
@@ -892,15 +884,14 @@ class MemoryConsolidator:
                 created = 0
                 for assoc in associations:
                     if not dry_run:
-                        # Map heuristic discovery types into internal relations.
+                        # Only inferred discoveries belong to this writer. Explicit
+                        # assertions such as CONTRADICTS go through the association API.
                         rel_type, rel_props = normalize_relation_type(
-                            str(assoc.get("type") or "RELATES_TO"),
+                            str(assoc.get("type") or ""),
                             {"kind": assoc.get("kind")} if assoc.get("kind") else {},
                         )
-                        if rel_type == "CONTRASTS_WITH":
-                            rel_type = "CONTRADICTS"
-                        if rel_type not in FILTERABLE_RELATIONS:
-                            rel_type = "RELATES_TO"
+                        if rel_type != "DISCOVERED":
+                            continue
 
                         # Build a typed MERGE with standard properties
                         set_clauses = [
@@ -912,12 +903,11 @@ class MemoryConsolidator:
                             "updated_at": assoc.get("discovered_at"),
                         }
                         kind = rel_props.get("kind")
-                        if rel_type == "DISCOVERED":
-                            set_clauses.append("r.origin = $origin")
-                            params["origin"] = "consolidation"
-                            if kind:
-                                set_clauses.append("r.kind = $kind")
-                                params["kind"] = kind
+                        set_clauses.append("r.origin = $origin")
+                        params["origin"] = "consolidation"
+                        if kind:
+                            set_clauses.append("r.kind = $kind")
+                            params["kind"] = kind
                         # Attach confidence/similarity when applicable
                         if assoc.get("confidence") is not None:
                             set_clauses.append("r.confidence = $confidence")
@@ -929,7 +919,7 @@ class MemoryConsolidator:
                         query = f"""
                             MATCH (m1:Memory {{id: $id1}})
                             MATCH (m2:Memory {{id: $id2}})
-                            MERGE (m1)-[r:{rel_type}]->(m2)
+                            MERGE (m1)-[r:DISCOVERED]->(m2)
                             SET {', '.join(set_clauses)}
                         """
                         try:
