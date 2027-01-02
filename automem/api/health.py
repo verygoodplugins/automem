@@ -128,15 +128,24 @@ def create_health_blueprint(
                 # More vectors than memories (orphaned vectors)
                 sync_status = "orphaned_vectors"
 
+        effective_dim = getattr(state, "effective_vector_size", None)
+        # A provider of another size than the collection cannot search or store vectors.
+        # None until a provider is chosen; /health never chooses one.
+        provider = getattr(state, "embedding_provider", None)
+        provider_dim = provider.dimension() if provider is not None else None
+        required_dim = (
+            collection_vector_size if collection_vector_size is not None else effective_dim
+        )
+        provider_mismatch = provider_dim is not None and provider_dim != required_dim
+
         # Overall status considers sync
-        if not graph_available or not qdrant_available:
+        if not graph_available or not qdrant_available or provider_mismatch:
             status = "degraded"
         elif sync_status == "drift_detected" or original_text_index in {"unavailable", "failed"}:
             status = "degraded"
         else:
             status = "healthy"
 
-        effective_dim = getattr(state, "effective_vector_size", None)
         # Only report mismatch when the embedding provider has initialized
         # (effective_dim is set); suppresses false positives during startup.
         dim_mismatch = (
@@ -157,6 +166,7 @@ def create_health_blueprint(
                 "configured": VECTOR_SIZE,
                 "effective": effective_dim,
                 "collection": collection_vector_size,
+                "provider": provider_dim,
                 "mismatch": dim_mismatch,
             },
             "enrichment": {

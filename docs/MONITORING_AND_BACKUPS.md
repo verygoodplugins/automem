@@ -458,6 +458,12 @@ Response:
 }
 ```
 
+The full response also has `vector_dimensions`. `status` is `degraded` while
+`vector_dimensions.provider` (the embedding provider's size) differs from
+`vector_dimensions.collection`: semantic recall does not work then, and new memories
+get no vector. `vector_dimensions.mismatch` only says that `VECTOR_SIZE` differs from
+the collection, which is fine when the collection's size was adopted.
+
 ### Railway Dashboard
 
 Monitor your services:

@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from threading import Lock
-from typing import Any, Callable
+from threading import Event, Lock, Thread
+from time import sleep
+from typing import Any, Callable, Optional
 
+from automem.embedding.provider_init import embedding_provider_is_outdated
 from automem.embedding.provider_init import (
     init_embedding_provider as _init_embedding_provider_runtime,
 )
+from automem.embedding.provider_init import reselect_embedding_provider
 from automem.service_runtime import get_memory_graph as _get_memory_graph_runtime
 from automem.service_runtime import get_qdrant_client as _get_qdrant_client_runtime
 from automem.service_runtime import init_openai as _init_openai_runtime
@@ -15,6 +18,12 @@ from automem.stores.runtime_clients import (
 )
 from automem.stores.runtime_clients import init_falkordb as _init_falkordb_runtime
 from automem.stores.runtime_clients import init_qdrant as _init_qdrant_runtime
+
+# After a late Qdrant connection, requests wait this long for a matching provider. Loading a
+# local model from the cache usually fits in, downloading one does not.
+PROVIDER_WAIT_SECONDS = 5.0
+# Pause before a failed choice is repeated.
+RESELECT_RETRY_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -48,6 +57,8 @@ def create_service_runtime(
     payload_schema_type_enum: Any,
     get_init_falkordb_fn: Callable[[], Callable[[], None]],
     get_init_qdrant_fn: Callable[[], Callable[[], None]],
+    run_sync_check_fn: Optional[Callable[[], None]] = None,
+    thread_cls: Any = Thread,
 ) -> ServiceRuntimeBindings:
     def init_openai() -> None:
         _init_openai_runtime(
@@ -69,6 +80,11 @@ def create_service_runtime(
                 vector_size_config=vector_size_config_fn(),
                 embedding_model=embedding_model_fn(),
             )
+        if embedding_provider_is_outdated(get_state_fn()):
+            recovery = start_late_qdrant_recovery()
+            if not recovery.wait(timeout=PROVIDER_WAIT_SECONDS):
+                # It takes long, so later requests need not find that out again.
+                recovery.set()
 
     def init_falkordb() -> None:
         _init_falkordb_runtime(
@@ -93,12 +109,50 @@ def create_service_runtime(
         )
 
     def init_qdrant() -> None:
+        state = get_state_fn()
+        was_connected = state.qdrant is not None
         _init_qdrant_runtime(
-            state=get_state_fn(),
+            state=state,
             logger=logger,
             qdrant_client_cls=qdrant_client_cls,
             ensure_collection_fn=ensure_qdrant_collection,
         )
+        # Startup connects to Qdrant before it chooses a provider, so a provider that is
+        # already there means that Qdrant was late.
+        if not was_connected and state.qdrant is not None and state.embedding_provider is not None:
+            start_late_qdrant_recovery()
+
+    recovery_start_lock = Lock()
+
+    def start_late_qdrant_recovery() -> Event:
+        """Recover in the background, because any request can connect, also /health."""
+        state = get_state_fn()
+        with recovery_start_lock:
+            if state.embedding_provider_recovery is not None:
+                return state.embedding_provider_recovery
+            recovery = state.embedding_provider_recovery = Event()
+        thread_cls(target=lambda: recover_from_late_qdrant(state, recovery), daemon=True).start()
+        return recovery
+
+    def recover_from_late_qdrant(state: Any, recovery: Event) -> None:
+        """Do what startup could not do without Qdrant."""
+        try:
+            while not reselect_embedding_provider(
+                state=state, logger=logger, embedding_model=embedding_model_fn()
+            ):
+                recovery.set()
+                sleep(RESELECT_RETRY_SECONDS)
+            recovery.set()
+            # Memories stored without Qdrant were not queued for a vector, and others used up
+            # their attempts while no provider fitted. Queue them now and not at the next
+            # hourly check. No sync worker means no auto-repair.
+            if run_sync_check_fn is not None and state.sync_thread is not None:
+                run_sync_check_fn()
+        except Exception:
+            logger.exception("Recovery after a late Qdrant connection failed")
+        finally:
+            recovery.set()
+            state.embedding_provider_recovery = None
 
     def get_memory_graph() -> Any:
         return _get_memory_graph_runtime(

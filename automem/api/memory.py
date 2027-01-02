@@ -5,7 +5,7 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Set
 
-from flask import Blueprint, abort, jsonify, request
+from flask import Blueprint, abort, g, jsonify, request
 from flask.typing import ResponseReturnValue
 
 from automem.api.inline_associations import plan_inline_store
@@ -18,6 +18,7 @@ from automem.config import (
     MEMORY_SUMMARY_TARGET_LENGTH,
     normalize_memory_type,
 )
+from automem.embedding.provider_init import embedding_provider_is_outdated
 from automem.stores.metadata_index import label_clause, projection
 from automem.stores.vector_payload import build_qdrant_payload, content_fingerprint
 from automem.utils.entity_extraction import _slugify
@@ -661,6 +662,13 @@ def create_memory_blueprint_full(
 ) -> Blueprint:
     bp = Blueprint("memory", __name__)
 
+    @bp.teardown_request
+    def end_vector_write(_exc: Optional[BaseException]) -> None:
+        memory_id = g.pop("vector_write", None)
+        if memory_id is not None:
+            with state.embedding_lock:
+                state.vector_writes.remove(memory_id)
+
     @bp.route("/memory", methods=["POST"])
     def store() -> Any:
         query_start = time.perf_counter()
@@ -810,6 +818,11 @@ def create_memory_blueprint_full(
                 abort(400, description=f"Invalid last_accessed: {exc}")
         else:
             last_accessed = updated_at
+
+        if embedding is not None:
+            g.vector_write = memory_id
+            with state.embedding_lock:
+                state.vector_writes.append(memory_id)
 
         try:
             graph_result = graph.query(
@@ -1690,7 +1703,13 @@ def create_memory_blueprint_full(
         contents = [v["content"] for v in validated]
         embeddings: List[Optional[List[float]]] = [None] * len(validated)
 
-        if generate_real_embeddings_batch:
+        # After a late Qdrant connection the provider may not fit the collection yet. These
+        # calls would then return placeholders, and nothing replaces a stored vector later.
+        # Without a vector the memories go to the worker, which stores no placeholders.
+        vector_size = state.effective_vector_size
+        if embedding_provider_is_outdated(state):
+            logger.info("No fitting embedding provider yet; queueing the batch for the worker")
+        elif generate_real_embeddings_batch:
             try:
                 batch_result = generate_real_embeddings_batch(contents)
                 if len(batch_result) != len(contents):
@@ -1772,6 +1791,8 @@ def create_memory_blueprint_full(
         qdrant_client = get_qdrant_client()
         qdrant_status = "unconfigured"
         if qdrant_client is not None:
+            if state.effective_vector_size != vector_size:
+                embeddings = [None] * len(validated)  # the collection's size was just adopted
             points = []
             for v, emb in zip(validated, embeddings, strict=True):
                 if emb is not None:
