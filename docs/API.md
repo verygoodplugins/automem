@@ -231,6 +231,10 @@ Admin
 
 Consolidation
 
+The decay step in `decay` and `full` runs reads eligible memories in pages, including collections above FalkorDB's result limit. It checks the number read against the initial count before writing scores. If the count changes during the scan, `consolidation.success` can be `false` with an incomplete scan error. Retry when the collection is stable. Use `dry_run` to check `consolidation.steps.decay.processed` without updating scores.
+
+The decay result also includes `vector_sync_failures`, the number of Qdrant score updates that raised an error. Graph updates continue if a vector write fails. A zero count does not verify that every point exists, and a dry run makes no vector writes.
+
 The creative step in `creative` and `full` runs infers only `DISCOVERED` relationships. It skips pairs of decisions and pairs without comparable embeddings. To record a known conflict, supply `CONTRADICTS` explicitly when associating the memories. Existing relationships are unaffected by this change.
 
 - POST `/consolidate`

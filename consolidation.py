@@ -26,6 +26,7 @@ try:  # pragma: no cover - optional dependency in tests
 except ImportError:  # pragma: no cover - degraded mode when qdrant is absent
     qdrant_models = None
 
+from automem.backup import _resultset_cap
 from automem.config import IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
 from automem.utils.openai_endpoint import resolve_openai_base_url
 from automem.utils.time import _parse_iso_datetime
@@ -1066,6 +1067,62 @@ class MemoryConsolidator:
 
         return results
 
+    def _read_decay_rows(self, importance_threshold: Optional[float]) -> List[Sequence[Any]]:
+        """Check the complete candidate set before writing any scores."""
+        filters = ["(m.archived IS NULL OR m.archived = false)"]
+        params: Dict[str, Any] = {}
+
+        if importance_threshold is not None:
+            filters.append("m.importance IS NOT NULL AND m.importance >= $importance_threshold")
+            params["importance_threshold"] = float(importance_threshold)
+
+        where_clause = " AND ".join(filters)
+        bounds = self._query_graph(
+            f"""
+            MATCH (m:Memory)
+            WHERE {where_clause}
+            RETURN count(m) AS decay_count, max(id(m)) AS last_id
+            """,
+            params,
+        )
+        expected, last = bounds[0]
+        if expected == 0:
+            return []
+
+        # LIMIT alone still scans and sorts the entire remaining collection.
+        # Bound both ends of each scan and exclude new IDs beyond the initial max.
+        page_size = _resultset_cap(self.graph, 5000)
+        page_query = f"""
+            MATCH (m:Memory)
+            WHERE {where_clause} AND id(m) > $after AND id(m) <= $end
+            RETURN id(m) AS node_id, m.id AS id, m.timestamp AS timestamp,
+                   m.importance AS importance, m.last_accessed AS last_accessed,
+                   m.relevance_score AS old_score
+            ORDER BY node_id
+        """
+        rows: List[Sequence[Any]] = []
+        after = -1
+        while after < last:
+            end = min(after + page_size, last)
+            page = self._query_graph(page_query, {**params, "after": after, "end": end})
+            if not page:
+                # Archived, filtered or deleted nodes can leave a whole range empty.
+                after = end
+                continue
+            # The configured result cap may be unreadable. Even on a short page
+            # only advance past the rows we received.
+            for row in page:
+                if not after < row[0] <= end:
+                    raise RuntimeError("Decay scan returned out-of-order node IDs")
+                after = row[0]
+                rows.append(row)
+
+        if len(rows) != expected:
+            raise RuntimeError(
+                f"Incomplete decay scan: expected {expected} memories, read {len(rows)}"
+            )
+        return rows
+
     def _apply_decay(
         self, importance_threshold: Optional[float] = None, dry_run: bool = False
     ) -> Dict[str, Any]:
@@ -1075,6 +1132,7 @@ class MemoryConsolidator:
         """
         stats = {
             "processed": 0,
+            "vector_sync_failures": 0,
             "avg_relevance_before": 0,
             "avg_relevance_after": 0,
             "distribution": {
@@ -1085,47 +1143,22 @@ class MemoryConsolidator:
             },
         }
 
-        filters = ["(m.archived IS NULL OR m.archived = false)"]
-        params: Dict[str, Any] = {}
-
-        if importance_threshold is not None:
-            filters.append("m.importance IS NOT NULL AND m.importance >= $importance_threshold")
-            params["importance_threshold"] = float(importance_threshold)
-
-        where_clause = " AND ".join(filters)
-        all_query = f"""
-            MATCH (m:Memory)
-            WHERE {where_clause}
-            RETURN m.id as id, m.content as content,
-                   m.timestamp as timestamp, m.importance as importance,
-                   m.last_accessed as last_accessed,
-                   m.relevance_score as old_score
-        """
-
-        memories = self._query_graph(all_query, params)
+        memories = self._read_decay_rows(importance_threshold)
         if not memories:
             return stats
 
         total_before = 0
         total_after = 0
 
-        for row in memories:
+        for _, memory_id, timestamp, importance, last_accessed, old_score in memories:
             stats["processed"] += 1
-
-            # Result set contains lists where each row is a list of values
-            # Order matches the RETURN clause: id, content, timestamp, importance, last_accessed, old_score
             memory = {
-                "id": row[0] if len(row) > 0 else None,
-                "content": row[1] if len(row) > 1 else None,
-                "timestamp": row[2] if len(row) > 2 else None,
-                "importance": row[3] if len(row) > 3 else None,
-                "last_accessed": row[4] if len(row) > 4 else None,
-                "old_score": row[5] if len(row) > 5 else None,
+                "id": memory_id,
+                "timestamp": timestamp,
+                "importance": importance,
+                "last_accessed": last_accessed,
             }
-
-            # Previous score
-            old_score = float(memory.get("old_score", 0.5)) if memory.get("old_score") else 0.5
-            total_before += old_score
+            total_before += float(old_score) if old_score else 0.5
 
             # Calculate new score
             new_score = self.calculate_relevance_score(memory)
@@ -1160,6 +1193,7 @@ class MemoryConsolidator:
                         payload={"relevance_score": new_score},
                     )
                 except Exception:
+                    stats["vector_sync_failures"] += 1
                     logger.warning(
                         "Vector store relevance sync failed for %s", memory["id"], exc_info=True
                     )
