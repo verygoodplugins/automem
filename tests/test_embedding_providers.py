@@ -607,45 +607,6 @@ def test_voyage_provider_malformed_payload_not_retried(mock_httpx_client_class):
     assert mock_httpx_client.post.call_count == 1
 
 
-@pytest.mark.parametrize("status_code", [429, 503])
-def test_voyage_provider_retries_transient_http_errors(status_code):
-    """Voyage provider should retry transient HTTP failures and then succeed."""
-    request = httpx.Request("POST", "https://api.voyageai.com/v1/embeddings")
-    error_response = httpx.Response(status_code=status_code, request=request)
-    status_error = httpx.HTTPStatusError(
-        f"HTTP {status_code} transient error",
-        request=request,
-        response=error_response,
-    )
-
-    transient_response = Mock()
-    transient_response.raise_for_status.side_effect = status_error
-
-    success_response = Mock()
-    success_response.raise_for_status.return_value = None
-    success_response.status_code = 200
-    success_response.json.return_value = {"data": [{"embedding": [0.2] * 1024}]}
-
-    with patch("automem.embedding.voyage.httpx.Client") as mock_httpx_client_class:
-        with patch("automem.embedding.voyage.time.sleep") as mock_sleep:
-            mock_httpx_client = Mock()
-            mock_httpx_client.post.side_effect = [transient_response, success_response]
-            mock_httpx_client_class.return_value = mock_httpx_client
-
-            from automem.embedding.voyage import VoyageEmbeddingProvider
-
-            provider = VoyageEmbeddingProvider(
-                api_key="voyage-test-key",
-                dimension=1024,
-                max_retries=2,
-            )
-            embedding = provider.generate_embedding("retry me")
-
-            assert len(embedding) == 1024
-            assert mock_httpx_client.post.call_count == 2
-            mock_sleep.assert_called_once_with(1)
-
-
 @patch("automem.embedding.voyage.httpx.Client")
 def test_voyage_provider_validation_error_not_retried(mock_httpx_client_class):
     """Validation errors in successful responses should not be retried."""

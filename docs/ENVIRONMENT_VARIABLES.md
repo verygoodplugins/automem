@@ -88,6 +88,11 @@ AutoMem supports five embedding backends with automatic fallback.
 | `VOYAGE_MODEL` | Voyage embedding model | `voyage-4` | `voyage-4`, `voyage-4-large`, `voyage-4-lite` |
 | `VOYAGE_NANO_QUERIES` | Opt into local Voyage 4 Nano query embeddings at Docker build time and runtime. See the deployment notes below. | `0` | `0`, `1` |
 | `VOYAGE_INPUT_TYPES` | Voyage `input_type` roles. `query` (default) sends `input_type=query` on recall only and works on existing stores with no re-embed. `off` sends no `input_type`. `both` also embeds stored memories as `document`; switching an existing store to or from `both` requires a full re-embed (`scripts/reembed_embeddings.py`) | `query` | `query`, `off`, `both` |
+| `VOYAGE_MAX_RETRIES` | Retries after the first Voyage request for 429, 5xx, and network errors | `2` | `0`, `2`, `4` |
+| `VOYAGE_RETRY_MAX_DELAY_SECONDS` | Cap on any single Voyage wait: a `Retry-After` value, a backoff step, or the shared 429 cooldown | `30` | `10`, `30`, `60` |
+| `VOYAGE_MAX_RETRY_WAIT_SECONDS` | Seconds each Voyage batch request (up to 128 texts per request) may spend waiting on cooldown, pacing, and backoff before it fails (background embedding, re-embedding, batch store). Larger inputs get one budget per request (a 500-memory `sync_embeddings` store makes four); keep it above `VOYAGE_RETRY_MAX_DELAY_SECONDS`, otherwise bulk re-embedding fails batch after batch during a long cooldown | `35` | `20`, `35`, `60` |
+| `VOYAGE_QUERY_MAX_RETRY_WAIT_SECONDS` | Wait budget for single-text calls (recall queries, `PATCH /memory/<id>`, and the one-by-one fallback for a failed batch), so they fail fast instead of blocking a request thread | `3` | `0`, `3`, `10` |
+| `VOYAGE_REQUESTS_PER_MINUTE` | Optional process-wide pacing for all Voyage requests; `0` disables it. The gap between requests is `60 / value` seconds, and a call that would wait longer than its budget for its turn fails. With the default budgets use at least `20`: below that, recall queries can fail, and one text that Voyage refuses can leave the rest of its background batch without vectors, because the one-by-one fallback cannot wait for its turn | `0` | `0`, `60`, `300` |
 | `OPENAI_API_KEY` | API key (OpenAI or compatible provider) | - | `sk-proj-...` |
 | `OPENAI_BASE_URL` | Custom base URL for OpenAI-compatible APIs (embeddings and classification/enrichment LLM calls) | - | `https://openrouter.ai/api/v1` |
 | `OLLAMA_BASE_URL` | Ollama API base URL | `http://localhost:11434` | `http://localhost:11434` |
@@ -152,6 +157,7 @@ Set `OLLAMA_BASE_URL` when the Ollama server is not at `http://localhost:11434`.
 - Voyage 4 family supports output dimensions `256`, `512`, `1024`, or `2048`
 - Set `VECTOR_SIZE` to one of the supported Voyage dimensions
 - Voyage's free tier covers typical AutoMem usage. See the maintained [Voyage pricing page](https://docs.voyageai.com/docs/pricing) for current limits and rates.
+- Rate limits: every Voyage call in the process shares one limiter. A 429 starts a cooldown that all callers wait out, using `Retry-After` (seconds or HTTP date) when present and jittered exponential backoff otherwise. A `Retry-After` of `0` or a past date is treated as missing, so the backoff applies. 5xx responses back off per call. A call that would wait longer than its budget fails immediately. HTTP request time does not count toward the budget. Batch requests (background embedding, re-embedding, batch store) use `VOYAGE_MAX_RETRY_WAIT_SECONDS` for each request of up to 128 texts, not for a whole store or run; single-text calls (recall queries, `PATCH /memory/<id>`, and the one-by-one fallback for a failed batch) use `VOYAGE_QUERY_MAX_RETRY_WAIT_SECONDS`. A recall whose query embedding fails this way still returns, but it searches with a placeholder vector, so its semantic matches are not meaningful until the cooldown ends. Set `VOYAGE_REQUESTS_PER_MINUTE` below your Voyage account limit to pace requests before Voyage rejects them.
 
 **OpenAI-Compatible Providers (OpenRouter, LiteLLM, Azure, vLLM, etc.):**
 
@@ -690,7 +696,9 @@ After the full run, verify the service health and run a representative recall. `
 
 `EMBEDDING_MAX_ATTEMPTS` defaults to `3`, including the initial attempt.
 `EMBEDDING_RETRY_BACKOFF_SECONDS` defaults to `1`; failed items wait 1, then
-2 seconds before subsequent attempts. Generated vectors are reused when only
+2 seconds before subsequent attempts. While Voyage is rate limited, or has asked for a
+longer wait than one call may take, the next attempt waits that out instead when it
+is longer. Generated vectors are reused when only
 Qdrant storage fails, and successful items are not replayed. When the provider
 fails on a batch, the worker embeds its texts one by one, stores those that work
 and retries only the others, so a text that the provider always refuses does not

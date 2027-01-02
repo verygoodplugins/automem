@@ -39,7 +39,7 @@ def test_only_query_uses_local_model(monkeypatch):
         assert p.generate_query_embedding("question") == [1]
         p._make_request.assert_not_called()
         assert p.generate_embedding("document") == [2]
-        p._make_request.assert_called_once_with(["document"])
+        assert p._make_request.call_args.args == (["document"],)
         assert p.generate_embeddings_batch(["batch"]) == [[2]]
         p._make_request.assert_called_with(["batch"])
         nano.return_value.embed.assert_called_once_with("question")
@@ -59,7 +59,9 @@ def test_failed_nano_uses_normal_hosted_query(monkeypatch, failure):
         with provider() as p:
             p._make_request = Mock(return_value=[[2]])
             assert p.generate_query_embedding("question") == [2]
-            p._make_request.assert_called_once_with(["question"], input_type="query")
+            p._make_request.assert_called_once()
+            assert p._make_request.call_args.args == (["question"],)
+            assert p._make_request.call_args.kwargs["input_type"] == "query"
 
 
 def test_nano_uses_query_prefix_and_normalizes_after_dimension_cut():

@@ -34,6 +34,14 @@ class EmbeddingProvider(ABC):
         """
         return self.generate_embedding(text)
 
+    def retry_after(self) -> float:
+        """Return the seconds until another request is worth making.
+
+        The background embedding worker waits at least this long before its next attempt.
+        Providers that track a rate limit override this.
+        """
+        return 0.0
+
     @abstractmethod
     def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
         """Generate embeddings for multiple texts in a single batch.
