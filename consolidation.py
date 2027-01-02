@@ -27,7 +27,11 @@ except ImportError:  # pragma: no cover - degraded mode when qdrant is absent
     qdrant_models = None
 
 from automem.backup import _resultset_cap
-from automem.config import IDENTITY_SYNTHESIS_ENABLED, normalize_relation_type
+from automem.config import (
+    IDENTITY_SYNTHESIS_ENABLED,
+    RECALL_EXCLUDED_TYPES,
+    normalize_relation_type,
+)
 from automem.utils.openai_endpoint import resolve_openai_base_url
 from automem.utils.time import _parse_iso_datetime
 
@@ -1098,7 +1102,7 @@ class MemoryConsolidator:
             WHERE {where_clause} AND id(m) >= $lo AND id(m) < $hi
             RETURN id(m) AS node_id, m.id AS id, m.timestamp AS timestamp,
                    m.importance AS importance, m.last_accessed AS last_accessed,
-                   m.relevance_score AS old_score
+                   m.relevance_score AS old_score, m.type AS memory_type
             ORDER BY node_id
         """
         rows: List[Sequence[Any]] = []
@@ -1151,7 +1155,7 @@ class MemoryConsolidator:
         total_before = 0
         total_after = 0
 
-        for _, memory_id, timestamp, importance, last_accessed, old_score in memories:
+        for _, memory_id, timestamp, importance, last_accessed, old_score, memory_type in memories:
             stats["processed"] += 1
             memory = {
                 "id": memory_id,
@@ -1185,7 +1189,9 @@ class MemoryConsolidator:
             """
             self._query_graph(update_query, {"id": memory["id"], "score": new_score})
 
-            # Sync relevance_score to Qdrant so vector search results include it
+            # Match vector sync accounting. Internal summaries still need graph scores.
+            if isinstance(memory_type, str) and memory_type in RECALL_EXCLUDED_TYPES:
+                continue
             if self.vector_store:
                 try:
                     self.vector_store.set_payload(

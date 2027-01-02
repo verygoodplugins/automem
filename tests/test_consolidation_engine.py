@@ -390,6 +390,53 @@ def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) ->
     assert [points for _, points, _ in store.payloads] == [["a"]]
 
 
+@pytest.mark.parametrize(
+    "excluded,expected",
+    [
+        ({"MetaPattern"}, ["note", "legacy", "array", "custom"]),
+        ({"Internal"}, ["summary", "note", "legacy", "array"]),
+        (set(), ["summary", "note", "legacy", "array", "custom"]),
+    ],
+)
+def test_decay_exclusions_only_affect_vector_writes(dummy_graph, monkeypatch, excluded, expected):
+    monkeypatch.setattr(consolidation_module, "RECALL_EXCLUDED_TYPES", frozenset(excluded))
+    dummy_graph.resultset_cap = 2
+    dummy_graph.memories = {
+        "summary": {"type": "MetaPattern"},
+        "note": {"type": "Decision"},
+        "legacy": {},
+        "array": {"type": ["MetaPattern"]},  # Legacy PATCH accepted non-string types.
+        "custom": {"type": "Internal"},
+    }
+    store = RecordingVectorStore()
+    engine = MemoryConsolidator(dummy_graph, vector_store=store)
+    preview = engine._apply_decay(dry_run=True)
+    assert not dummy_graph.updated_scores and not store.payloads
+
+    stats = engine._apply_decay()
+    assert stats == preview
+    assert stats["processed"] == len(dummy_graph.memories)
+    assert stats["vector_sync_failures"] == 0
+    assert [mid for mid, _ in dummy_graph.updated_scores] == list(dummy_graph.memories)
+    assert [points[0] for _, points, _ in store.payloads] == expected
+
+
+def test_decay_still_reports_vector_failures_for_included_types(dummy_graph, monkeypatch):
+    monkeypatch.setattr(consolidation_module, "RECALL_EXCLUDED_TYPES", frozenset({"MetaPattern"}))
+    dummy_graph.memories = {"summary": {"type": "MetaPattern"}, "note": {"type": "Insight"}}
+
+    class FailingStore(RecordingVectorStore):
+        def set_payload(self, **kwargs):
+            super().set_payload(**kwargs)
+            raise ConnectionError("unavailable")
+
+    store = FailingStore()
+    stats = MemoryConsolidator(dummy_graph, vector_store=store)._apply_decay()
+    assert stats["vector_sync_failures"] == 1
+    assert [points for _, points, _ in store.payloads] == [["note"]]
+    assert len(dummy_graph.updated_scores) == 2
+
+
 def test_decay_includes_node_zero_without_a_negative_id_bound(dummy_graph) -> None:
     # FalkorDB 4.14.12 returns no rows for an ID range starting at > -1.
     dummy_graph.memories["only"] = {"importance": 0.8}
