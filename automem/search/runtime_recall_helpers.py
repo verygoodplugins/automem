@@ -348,12 +348,13 @@ def _metadata_match_score(query_text: str, metadata: Dict[str, Any]) -> tuple[fl
 
         value_ratio = len(value_hits) / max(len(value_tokens), 1)
         query_ratio = len(value_hits) / max(len(query_value_tokens), 1)
+        full_query_exact = exact_hit and len(value_hits) == len(query_value_tokens)
         score = min(
             1.0,
             0.15
-            + (0.45 * value_ratio)
-            + (0.20 * query_ratio)
-            + (0.15 if exact_hit else 0.0)
+            + (0.50 * query_ratio)
+            + (0.15 * value_ratio)
+            + (0.15 if full_query_exact else 0.0)
             + (0.20 if requested_fields and field_requested else 0.0),
         )
         if requested_fields and not field_requested:

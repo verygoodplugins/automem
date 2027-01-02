@@ -798,3 +798,213 @@ def test_source_agent_aliases_are_one_logical_field(query) -> None:
     grouped = {"source_agents": ["falcon", "harbor"]}
     split = {"source_agent": "falcon", "source_agents": ["harbor"]}
     assert _metadata_match_score(query, grouped)[0] == _metadata_match_score(query, split)[0]
+
+
+def test_metadata_match_score_ranks_multiword_query_coverage_above_single_word_hit() -> None:
+    query = "voice endpoint detection"
+    single_word, _ = _metadata_match_score(query, {"model": "voice"})
+    partial_phrase, _ = _metadata_match_score(query, {"project": "voice endpoint"})
+    full_query_long, _ = _metadata_match_score(
+        query, {"project": "acme nextgen semantic voice endpoint detection"}
+    )
+    full_query_superset, _ = _metadata_match_score(
+        query, {"project": "semantic voice endpoint detection"}
+    )
+    exact_project, _ = _metadata_match_score(query, {"project": "voice endpoint detection"})
+
+    assert (
+        0
+        < single_word
+        < partial_phrase
+        < full_query_long
+        < full_query_superset
+        < exact_project
+        <= 1.0
+    )
+
+
+def test_metadata_recall_ranks_multiword_project_ahead_of_five_single_word_hits_in_top_five() -> (
+    None
+):
+    _configure_metadata_helpers()
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    for i in range(6):
+        graph.memories[f"model-voice-{i}"] = {
+            "id": f"model-voice-{i}",
+            "content": f"Audio pipeline observation {i}.",
+            "tags": ["automem"],
+            "metadata": {"model": "voice"},
+            "importance": 0.6,
+            "confidence": 0.8,
+            "timestamp": ts,
+        }
+    graph.memories["project-target"] = {
+        "id": "project-target",
+        "content": "Audio pipeline observation target.",
+        "tags": ["automem"],
+        "metadata": {"project": "semantic voice endpoint detection"},
+        "importance": 0.6,
+        "confidence": 0.8,
+        "timestamp": ts,
+    }
+
+    sidecar_results = _metadata_keyword_search(
+        graph,
+        "voice endpoint detection",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+    assert len(sidecar_results) == 5
+    assert sidecar_results[0]["id"] == "project-target"
+
+    with app.app.test_request_context(
+        "/recall?query=voice%20endpoint%20detection&tags=automem&limit=5&current_only=false"
+    ):
+        response = handle_recall(
+            get_memory_graph=lambda: graph,
+            get_qdrant_client=lambda: None,
+            normalize_tag_list=lambda value: value if isinstance(value, list) else [],
+            normalize_timestamp=lambda value: value,
+            parse_time_expression=lambda _value: (None, None),
+            extract_keywords=_extract_keywords,
+            compute_metadata_score=_compute_metadata_score,
+            result_passes_filters=lambda *_args, **_kwargs: True,
+            graph_keyword_search=lambda *_args, **_kwargs: [],
+            vector_search=lambda *_args, **_kwargs: [],
+            vector_filter_only_tag_search=lambda *_args, **_kwargs: [],
+            metadata_keyword_search=_metadata_keyword_search,
+            recall_max_limit=50,
+            logger=Mock(),
+        )
+
+    recall_ids = [result["id"] for result in response.get_json()["results"]]
+    assert len(recall_ids) == 5
+    assert recall_ids[0] == "project-target"
+
+
+def test_metadata_recall_ranks_multiword_project_first_on_indexed_and_prefetched_paths(
+    monkeypatch,
+) -> None:
+    from automem.stores import metadata_index
+
+    _configure_metadata_helpers()
+    ts = datetime.now(timezone.utc).isoformat()
+    docs = [
+        {
+            "id": f"model-voice-{i}",
+            "content": f"Audio note {i}.",
+            "tags": ["automem"],
+            "metadata": json.dumps({"model": "voice"}),
+            "importance": 0.6,
+            "timestamp": ts,
+        }
+        for i in range(6)
+    ] + [
+        {
+            "id": "project-target",
+            "content": "Project architecture note.",
+            "tags": ["automem"],
+            "metadata": json.dumps({"project": "semantic voice endpoint detection"}),
+            "importance": 0.6,
+            "timestamp": ts,
+        }
+    ]
+    for doc in docs:
+        tokens = metadata_index._values(doc["metadata"]).split()
+        assert "vvoice0" in tokens
+    assert "vendpoint0" in metadata_index._values(docs[-1]["metadata"]).split()
+    assert "vdetection0" in metadata_index._values(docs[-1]["metadata"]).split()
+
+    # Prefetched rows path (used during parallel recall / shadow evaluation)
+    graph = FakeGraph()
+    for doc in docs:
+        graph.memories[doc["id"]] = dict(doc)
+    prefetched = [(idx, doc["id"], None, doc["metadata"], 1) for idx, doc in enumerate(docs)]
+    prefetch_results = _metadata_keyword_search(
+        graph,
+        "voice endpoint detection",
+        5,
+        set(),
+        tag_filters=["automem"],
+        prefetched_rows=prefetched,
+    )
+    assert len(prefetch_results) == 5
+    assert prefetch_results[0]["id"] == "project-target"
+
+    # Indexed lookup path (RECALL_METADATA_INDEX=on)
+    monkeypatch.setattr(metadata_index, "MODE", "on")
+    indexed_rows = [[SimpleNamespace(properties=docs[-1]), 3, 0.6, ts]] + [
+        [SimpleNamespace(properties=doc), 1, 0.6 + idx * 0.01, ts]
+        for idx, doc in reversed(list(enumerate(docs[:-1])))
+    ]
+    indexed_graph = Mock()
+    indexed_graph.query.side_effect = [
+        SimpleNamespace(
+            result_set=[
+                [[metadata_index.FIELD], {metadata_index.FIELD: ["FULLTEXT"]}, "OPERATIONAL"]
+            ]
+        ),
+        SimpleNamespace(result_set=indexed_rows),
+    ]
+    indexed_results = _metadata_keyword_search(
+        indexed_graph,
+        "voice endpoint detection",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+    assert len(indexed_results) == 5
+    assert indexed_results[0]["id"] == "project-target"
+
+
+def test_metadata_recall_preserves_explicit_field_single_term_and_cross_field_ranking() -> None:
+    _configure_metadata_helpers()
+
+    # Explicit field request ("model voice") boosts matching requested field and rejects noise
+    model_exact, _ = _metadata_match_score("model voice", {"model": "voice"})
+    model_partial, _ = _metadata_match_score("model voice", {"model": "voice v2"})
+    unrequested_project, _ = _metadata_match_score("model voice", {"project": "voice"})
+    assert model_exact > model_partial > 0
+    assert unrequested_project == 0.0
+
+    graph = FakeGraph()
+    ts = datetime.now(timezone.utc).isoformat()
+    graph.memories["project-voice"] = {
+        "id": "project-voice",
+        "content": "Unrelated A.",
+        "tags": ["automem"],
+        "metadata": {"project": "voice"},
+        "importance": 0.9,
+        "timestamp": ts,
+    }
+    graph.memories["model-voice"] = {
+        "id": "model-voice",
+        "content": "Unrelated B.",
+        "tags": ["automem"],
+        "metadata": {"model": "voice"},
+        "importance": 0.2,
+        "timestamp": ts,
+    }
+    explicit_results = _metadata_keyword_search(
+        graph,
+        "model voice",
+        5,
+        set(),
+        tag_filters=["automem"],
+    )
+    assert [result["id"] for result in explicit_results] == ["model-voice"]
+
+    # Single-term lookups still prefer exact 1-word values over longer multi-word values
+    single_exact, _ = _metadata_match_score("voice", {"model": "voice"})
+    single_multiword, _ = _metadata_match_score(
+        "voice", {"project": "semantic voice endpoint detection"}
+    )
+    assert single_exact > single_multiword > 0
+
+    # Cross-field matches from #369/#375 still outrank single-field hits
+    cross_field, _ = _metadata_match_score("falcon harbor", {"project": "falcon", "tool": "harbor"})
+    single_field, _ = _metadata_match_score("falcon harbor", {"project": "falcon"})
+    exact_single_field, _ = _metadata_match_score("falcon harbor", {"project": "falcon harbor"})
+    assert 0 < single_field < cross_field <= exact_single_field <= 1.0
