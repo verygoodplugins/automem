@@ -206,8 +206,9 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
             input_type: Optional input type hint ("query" or "document")
             query_input_type: Optional input type for search queries; when set,
                 generate_query_embedding sends it instead of input_type
-            max_retry_wait: Total seconds one batch call may wait on cooldowns,
-                pacing and backoff (default VOYAGE_MAX_RETRY_WAIT_SECONDS)
+            max_retry_wait: Total seconds one batch request (up to 128 texts) may
+                wait on cooldowns, pacing and backoff (default
+                VOYAGE_MAX_RETRY_WAIT_SECONDS)
             query_max_retry_wait: Wait budget for single-text calls such as recall
                 queries, PATCH and per-item fallback (default
                 VOYAGE_QUERY_MAX_RETRY_WAIT_SECONDS)
@@ -501,16 +502,20 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
         )[0]
 
     def generate_embeddings_batch(self, texts: List[str]) -> List[List[float]]:
-        """Generate embeddings for multiple texts, using the batch wait budget.
+        """Generate embeddings for multiple texts.
+
+        Texts are sent in requests of up to 128, each with its own
+        ``max_retry_wait`` budget, so a longer list can wait several times that
+        long.
 
         Args:
-            texts: List of texts to embed (max 128 per batch for Voyage)
+            texts: List of texts to embed
 
         Returns:
             List of embedding vectors from Voyage
 
         Raises:
-            VoyageRateLimitError: If a batch's wait would exceed max_retry_wait
+            VoyageRateLimitError: If one request's wait would exceed max_retry_wait
             Exception: If API call fails
         """
         if not texts:

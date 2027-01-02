@@ -607,10 +607,11 @@ VOYAGE_MAX_RETRIES = max(0, int(os.getenv("VOYAGE_MAX_RETRIES", "2")))
 # Upper bound for any single wait: a Retry-After value, an exponential backoff
 # step, or the shared cooldown set after a 429.
 VOYAGE_RETRY_MAX_DELAY_SECONDS = max(0.0, float(os.getenv("VOYAGE_RETRY_MAX_DELAY_SECONDS", "30")))
-# Total time one batch call may spend waiting (cooldown, pacing, and backoff)
-# before it gives up. The default must exceed VOYAGE_RETRY_MAX_DELAY_SECONDS so
-# a bulk caller can wait out a full capped cooldown instead of failing batch
-# after batch.
+# Total time one batch request (up to 128 texts) may spend waiting (cooldown,
+# pacing, and backoff) before it gives up. Larger inputs get one budget per
+# request. The default must exceed VOYAGE_RETRY_MAX_DELAY_SECONDS so a bulk
+# caller can wait out a full capped cooldown instead of failing batch after
+# batch.
 VOYAGE_MAX_RETRY_WAIT_SECONDS = max(0.0, float(os.getenv("VOYAGE_MAX_RETRY_WAIT_SECONDS", "35")))
 # Wait budget for single-text calls (recall queries, PATCH, per-item fallback),
 # so request threads fail fast instead of blocking.
