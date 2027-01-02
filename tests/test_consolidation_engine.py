@@ -68,18 +68,76 @@ def test_calculate_relevance_score_accounts_for_relationships(dummy_graph) -> No
     assert 0 < boosted <= 1
 
 
-def test_discover_creative_associations_builds_connections(dummy_graph) -> None:
-    graph = dummy_graph
-    graph.sample_rows = [
-        ["decision-a", "Chose approach A", "Decision", [1.0, 0.0, 0.0], iso_days_ago(3)],
-        ["decision-b", "Chose approach B", "Decision", [0.0, 1.0, 0.0], iso_days_ago(4)],
-        ["insight", "Insight about A", "Insight", [0.9, 0.1, 0.0], iso_days_ago(5)],
+@pytest.mark.parametrize("second", [[0, 1], [1, 0], [-1, 0], None])
+def test_creative_skips_decision_pairs(dummy_graph, second) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Choose blue glaze for the mugs.", "Decision", [1, 0], iso_days_ago(3)],
+        ["b", "Schedule choir rehearsal for Tuesday.", "Decision", second, iso_days_ago(4)],
     ]
+    engine = MemoryConsolidator(dummy_graph)
+    for dry_run in (True, False):
+        result = engine.consolidate(mode="creative", dry_run=dry_run)
+        assert result["success"]
+        assert result["steps"]["creative"]["discovered"] == 0
+    assert dummy_graph.relationships == []
 
-    consolidator = MemoryConsolidator(graph)
-    associations = consolidator.discover_creative_associations(sample_size=3)
 
-    assert any(item["type"] == "CONTRASTS_WITH" for item in associations)
+@pytest.mark.parametrize("second", [None, [], [0, 0], [1], [float("nan"), 1], [float("inf"), 0]])
+def test_creative_skips_unusable_vectors(dummy_graph, second) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Ceramics class", "Insight", [1, 0], iso_days_ago(1)],
+        ["b", "Choir practice", "Pattern", second, iso_days_ago(2)],
+    ]
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert result["steps"]["creative"]["discovered"] == 0
+    assert dummy_graph.relationships == []
+
+
+def test_creative_missing_qdrant_vectors_do_not_create_links(dummy_graph) -> None:
+    class Unavailable:
+        def retrieve(self, **kwargs):
+            raise ConnectionError("unavailable")
+
+    dummy_graph.sample_rows = [
+        ["a", "Choose blue glaze", "Decision", None, iso_days_ago(1)],
+        ["b", "Schedule rehearsal", "Decision", None, iso_days_ago(2)],
+        ["c", "Photo shoot", "Context", None, iso_days_ago(3)],
+    ]
+    result = MemoryConsolidator(dummy_graph, vector_store=Unavailable()).consolidate(
+        mode="creative", dry_run=False
+    )
+    assert result["success"]
+    assert result["steps"]["creative"]["created"] == 0
+    assert dummy_graph.relationships == []
+
+
+def test_creative_preserves_valid_mixed_pairs(dummy_graph) -> None:
+    dummy_graph.sample_rows = [
+        ["a", "Book a ceramics class", "Decision", [1, 0], iso_days_ago(1)],
+        ["b", "Ceramics schedule", "Context", [1, 0], iso_days_ago(2)],
+        ["c", "Choir rehearsal", "Decision", [0, 1], iso_days_ago(3)],
+    ]
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert {(r["id1"], r["id2"], r["type"], r["kind"]) for r in dummy_graph.relationships} == {
+        ("a", "b", "DISCOVERED", "shares_theme"),
+        ("b", "c", "DISCOVERED", "parallel_context"),
+    }
+
+
+@pytest.mark.parametrize("kind", ["CONTRASTS_WITH", "CONTRADICTS", "UNKNOWN"])
+def test_creative_writer_rejects_non_discovery_edges(dummy_graph, monkeypatch, kind) -> None:
+    engine = MemoryConsolidator(dummy_graph)
+    monkeypatch.setattr(
+        engine,
+        "discover_creative_associations",
+        lambda **kwargs: [{"memory1_id": "a", "memory2_id": "b", "type": kind}],
+    )
+    result = engine.consolidate(mode="creative", dry_run=False)
+    assert result["success"]
+    assert result["steps"]["creative"]["created"] == 0
+    assert dummy_graph.relationships == []
 
 
 def test_consolidate_creative_writes_discovered_edges(dummy_graph) -> None:
