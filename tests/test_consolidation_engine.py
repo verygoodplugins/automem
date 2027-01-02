@@ -390,6 +390,18 @@ def test_dry_run_reports_decay_without_writing_scores(dummy_graph, mode: str) ->
     assert [points for _, points, _ in store.payloads] == [["a"]]
 
 
+def test_decay_includes_node_zero_without_a_negative_id_bound(dummy_graph) -> None:
+    # FalkorDB 4.14.12 returns no rows for an ID range starting at > -1.
+    dummy_graph.memories["only"] = {"importance": 0.8}
+    result = MemoryConsolidator(dummy_graph).consolidate(mode="decay", dry_run=False)
+    assert result["success"]
+    assert [mid for mid, _ in dummy_graph.updated_scores] == ["only"]
+    pages = [(q, p) for q, p in dummy_graph.queries if "AS old_score" in q]
+    assert len(pages) == 1
+    query, params = pages[0]
+    assert "id(m) >= $lo" in query and params["lo"] == 0
+
+
 def test_decay_covers_more_than_ten_thousand_memories(dummy_graph) -> None:
     graph = dummy_graph
     graph.resultset_cap = 10_000
@@ -402,8 +414,8 @@ def test_decay_covers_more_than_ten_thousand_memories(dummy_graph) -> None:
 
     preview = engine.consolidate(mode="decay", dry_run=True)
     assert preview["steps"]["decay"]["processed"] == len(graph.memories)
-    ranges = [(p["after"], p["end"]) for q, p in graph.queries if "AS old_score" in q]
-    assert ranges == [(-1, 4999), (4999, 9999), (9999, 10002)]
+    ranges = [(p["lo"], p["hi"]) for q, p in graph.queries if "AS old_score" in q]
+    assert ranges == [(0, 5000), (5000, 10000), (10000, 10003)]
     assert not graph.updated_scores and not store.payloads
 
     applied = engine.consolidate(mode="decay", dry_run=False)
@@ -468,7 +480,7 @@ def test_decay_defers_new_appends_to_the_next_scan(dummy_graph, monkeypatch) -> 
 
     def append_after_first_page(statement, params=None):
         result = query(statement, params)
-        if params and params.get("after") == -1:
+        if params and params.get("lo") == 0:
             graph.memories["new"] = {}
         return result
 
@@ -489,9 +501,9 @@ def test_bad_decay_page_fails_before_writes(dummy_graph, monkeypatch, repeat, er
 
     def corrupt_second_page(statement, params=None):
         result = query(statement, params)
-        if params and params.get("after") == 0:
+        if params and params.get("lo") == 1:
             if repeat:
-                return query(statement, {**params, "after": -1})
+                return query(statement, {**params, "lo": 0, "hi": 1})
             result.result_set = []
         return result
 
