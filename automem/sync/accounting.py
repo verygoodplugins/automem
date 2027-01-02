@@ -151,19 +151,22 @@ def _vector_writes(state: Any) -> Set[str]:
 
 
 def find_outdated_vectors(
-    graph: Any, qdrant_client: Any, collection_name: str, memory_ids: Iterable[str], state: Any
+    graph: Any, qdrant_client: Any, collection_name: str, ids: List[str], state: Any = None
 ) -> Dict[str, str]:
-    """Return the present text of each given memory whose point was written for another one."""
-    ids = list(memory_ids)
+    """Return the present text of each given memory whose point was written for another one.
+
+    With `state`, leave out the memories whose point a request is about to write.
+    """
     outdated: Dict[str, str] = {}
-    for start in range(0, len(ids), RECHECK_PAGE_SIZE):
-        page = ids[start : start + RECHECK_PAGE_SIZE]
+    page_size = _resultset_cap(graph, RECHECK_PAGE_SIZE) if ids else RECHECK_PAGE_SIZE
+    for start in range(0, len(ids), page_size):
+        page = ids[start : start + page_size]
         # The same order as in `find_vector_drift`: the graph, the notes, the points
         rows = graph.query(
             "MATCH (m:Memory) WHERE m.id IN $ids RETURN m.id AS id, m.content AS content",
             {"ids": page},
         ).result_set
-        writes = _vector_writes(state)
+        writes = _vector_writes(state) if state else ()
         points = qdrant_client.retrieve(
             collection_name=collection_name,
             ids=page,

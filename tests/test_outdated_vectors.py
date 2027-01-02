@@ -3,6 +3,8 @@
 Its id is not missing, so only the text tells. Recall would answer with the old vector.
 """
 
+from functools import partial
+
 import pytest
 
 import app as automem_app
@@ -28,29 +30,28 @@ def sync_check():
     return APP_STATE.sync_last_result
 
 
-def run_before(monkeypatch, target, name, action):
-    """Run `action` once, right before the next call of a method."""
+def delete(stack):  # noqa: F811
+    response = stack.request("DELETE", f"/memory/{MEMORY_ID}")
+    assert response.status_code == 200, response.json
+
+
+def run_before(monkeypatch, target, name, action, after=False):
+    """Run `action` once, right before or after the next call of a method."""
     call = getattr(target, name)
 
     def wrapped(*args, **kwargs):
         monkeypatch.setattr(target, name, call)
-        action()
-        return call(*args, **kwargs)
-
-    monkeypatch.setattr(target, name, wrapped)
-
-
-def run_after(monkeypatch, target, name, action):
-    """Run `action` once, right after the next call of a method."""
-    call = getattr(target, name)
-
-    def wrapped(*args, **kwargs):
-        monkeypatch.setattr(target, name, call)
+        if not after:
+            action()
         result = call(*args, **kwargs)
-        action()
+        if after:
+            action()
         return result
 
     monkeypatch.setattr(target, name, wrapped)
+
+
+run_after = partial(run_before, after=True)
 
 
 # ---- The sync check ----
@@ -96,24 +97,27 @@ def test_memory_without_a_text_is_not_outdated(stack, text):  # noqa: F811
 
 
 def test_sync_check_covers_memories_beyond_the_result_limit(stack):  # noqa: F811
-    """FalkorDB cuts a longer result off without an error."""
+    """FalkorDB cuts a longer result off without an error, also when memories are read again."""
     stack.graph.resultset_cap = 2
     memory = stack.graph.memories.pop(MEMORY_ID)
-    for number in range(5):
+    for number in range(8):
         id_ = f"00000000-0000-0000-0000-00000000000{number}"
         stack.graph.memories[id_] = {**memory, "id": id_, "content": f"Text {number}"}
-    stack.graph.memories[MEMORY_ID] = {**memory, "content": NEW_TEXT}
+        if number < 3:
+            stack.qdrant.points[id_] = stack.qdrant.points[MEMORY_ID]
+    del stack.qdrant.points[MEMORY_ID]
 
     found = sync_check()
 
     assert found == {
-        "falkordb_count": 6,
-        "qdrant_count": 1,
+        "falkordb_count": 8,
+        "qdrant_count": 3,
         "missing_count": 5,
-        "outdated_count": 1,
+        "outdated_count": 3,
     }
     assert set(stack.run_worker()) == set(stack.graph.memories)
-    stack.assert_right()
+    for id_ in stack.graph.memories:
+        stack.assert_right(id_)
 
 
 def test_sync_check_waits_for_an_edit_that_is_still_embedding(stack):  # noqa: F811
@@ -232,35 +236,78 @@ def test_edit_of_other_fields_does_not_bring_an_older_text_back(
     stack.assert_right()
 
 
-def test_slow_edit_does_not_bring_a_deleted_memory_back(stack):  # noqa: F811
-    def delete():
-        response = stack.request("DELETE", f"/memory/{MEMORY_ID}")
-        assert response.status_code == 200, response.json
+@pytest.mark.parametrize("moment", ["_embed", "upsert"])
+@pytest.mark.parametrize("edit", [{"content": NEW_TEXT}, None])
+def test_memory_deleted_meanwhile_stays_deleted(stack, monkeypatch, moment, edit):  # noqa: F811
+    """Deleting it has removed the point before the write of an edit or a repair arrives."""
+    APP_STATE.embedding_queue.put((MEMORY_ID, OLD_TEXT))
+    target = stack.qdrant if moment == "upsert" else stack.provider
+    run_before(monkeypatch, target, moment, lambda: delete(stack))
 
-    stack.provider.during = delete
-
-    stack.patch(content=NEW_TEXT)
+    stack.patch(**edit) if edit else stack.run_worker()
 
     assert MEMORY_ID not in stack.graph.memories
     assert stack.point() is None
 
 
+@pytest.mark.parametrize("edit", [{"content": NEW_TEXT}, {"importance": 0.9}, None])
+def test_memory_created_again_meanwhile_keeps_its_vector(stack, monkeypatch, edit):  # noqa: F811
+    """An idempotency key gives it the same id, after the other write has missed it."""
+    memory = stack.graph.memories[MEMORY_ID]
+
+    def create_again():
+        stack.graph.memories[MEMORY_ID] = {**memory, "content": LATEST_TEXT}
+        stack.store_point(LATEST_TEXT)
+
+    def delete_first():
+        delete(stack)
+        run_before(monkeypatch, stack.qdrant, "delete", create_again)
+
+    run_before(monkeypatch, stack.qdrant, "upsert", delete_first)
+
+    APP_STATE.embedding_queue.put((MEMORY_ID, OLD_TEXT))
+
+    stack.patch(**edit) if edit else stack.run_worker()
+
+    stack.assert_right()
+
+
 # ---- Reports ----
 
 
-def test_health_reports_an_outdated_vector_until_it_is_replaced(stack):  # noqa: F811
+def test_health_reports_an_outdated_vector_until_it_is_replaced(stack, monkeypatch):  # noqa: F811
     stack.graph.memories[MEMORY_ID]["content"] = NEW_TEXT
     sync_check()
 
     health = stack.health()
     assert (health["status"], health["sync_status"]) == ("degraded", "drift_detected")
     assert health["outdated_vector_count"] == 1
+    APP_STATE.vector_writes.append(MEMORY_ID)  # an edit that can still fail
+    stack.health()
+    APP_STATE.vector_writes.clear()
+    assert stack.health()["outdated_vector_count"] == 1
 
     stack.run_worker()
 
     health = stack.health()
     assert (health["status"], health["sync_status"]) == ("healthy", "synced")
     assert health["outdated_vector_count"] == 0
+    # Probes are frequent, so it does not look at that memory again
+    monkeypatch.setattr(stack.qdrant, "retrieve", refuse)
+    assert stack.health()["outdated_vector_count"] == 0
+
+
+def test_health_keeps_what_a_sync_check_finds_meanwhile(stack, monkeypatch):  # noqa: F811
+    APP_STATE.outdated_vectors = [MEMORY_ID]  # and its vector has been replaced since
+
+    def find_it_again():
+        stack.graph.memories[MEMORY_ID]["content"] = NEW_TEXT
+        sync_check()
+
+    run_after(monkeypatch, stack.qdrant, "retrieve", find_it_again)
+    stack.health()
+
+    assert stack.health()["outdated_vector_count"] == 1
 
 
 def test_admin_dry_run_reports_outdated_vectors(stack, admin_headers):  # noqa: F811

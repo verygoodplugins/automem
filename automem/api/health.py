@@ -109,20 +109,16 @@ def create_health_blueprint(
                 pass
 
         # The counts do not show a vector of an older text. Only the sync check looks for
-        # them, so see which ones of its last run are still there.
+        # them, so see which ones of its last run are still there, and forget the others.
         outdated_vectors = state.outdated_vectors
         outdated_count = len(outdated_vectors)
         if outdated_vectors and graph_available and qdrant_available:
             try:
-                outdated_count = len(
-                    find_outdated_vectors(
-                        get_memory_graph(),
-                        get_qdrant_client(),
-                        collection_name,
-                        outdated_vectors,
-                        state,
-                    )
+                # Changed in place: a sync check that ends meanwhile sets a new list
+                outdated_vectors[:] = find_outdated_vectors(
+                    get_memory_graph(), get_qdrant_client(), collection_name, outdated_vectors
                 )
+                outdated_count = len(outdated_vectors)
             except Exception:
                 pass
 

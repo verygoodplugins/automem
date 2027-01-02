@@ -172,7 +172,8 @@ def _text_that_replaced(*, graph: Any, memory_id: str, content: str, logger: Any
     """Return the text in the graph if it is no longer `content`, whose point was just saved.
 
     A later PATCH can write the graph after the last look at it and Qdrant before the
-    upsert. Its point is gone then, and the saved one belongs to an older text.
+    upsert. Its point is gone then, and the saved one belongs to an older text. Returns an
+    empty text when the memory was deleted, which can have removed its point too early.
     """
     try:
         properties = _memory_properties(graph, memory_id)
@@ -180,7 +181,9 @@ def _text_that_replaced(*, graph: Any, memory_id: str, content: str, logger: Any
         # The sync check compares the texts later
         logger.exception("Failed to re-read memory %s after its Qdrant upsert", memory_id)
         return None
-    present = (properties or {}).get("content")
+    if properties is None:
+        return ""
+    present = properties.get("content")
     return present if isinstance(present, str) and present != content else None
 
 
@@ -1444,6 +1447,14 @@ def create_memory_blueprint_full(
                         )
                         if replaced_by:
                             enqueue_embedding(memory_id, replaced_by, supersede_inflight=True)
+                        elif replaced_by == "":
+                            remove_outdated_point(
+                                memory_id=memory_id,
+                                get_qdrant_client_fn=get_qdrant_client,
+                                get_memory_graph_fn=get_memory_graph,
+                                collection_name=collection_name,
+                                logger=logger,
+                            )
                         elif content_changed:
                             _resync_payload_enriched_during_patch(
                                 graph=graph,
