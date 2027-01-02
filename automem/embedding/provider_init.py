@@ -148,8 +148,9 @@ def reselect_embedding_provider(*, state: Any, logger: Any, embedding_model: str
             embedding_model=embedding_model,
         )
         chosen = candidate.embedding_provider
-        if chosen.provider_name() == "placeholder" and current.provider_name() != "placeholder":
-            # These have the right size, so nothing would show that recall is broken.
+        if chosen.provider_name() == "placeholder" and _provider_config() != "placeholder":
+            # These have the right size, so nothing would show that recall is broken, and
+            # the sync check would store them for good where a vector is missing.
             raise RuntimeError("only placeholder embeddings are available")
     except Exception as exc:
         logger.error(
@@ -163,6 +164,10 @@ def reselect_embedding_provider(*, state: Any, logger: Any, embedding_model: str
     state.embedding_provider = chosen
     state.embedding_provider_vector_size = vector_size
     return True
+
+
+def _provider_config() -> str:
+    return (os.getenv("EMBEDDING_PROVIDER", "auto") or "auto").strip().lower()
 
 
 def _select_embedding_provider(
@@ -189,7 +194,7 @@ def _select_embedding_provider(
     - "ollama": Use Ollama only, fail if unavailable
     - "placeholder": Use placeholder embeddings
     """
-    provider_config = (os.getenv("EMBEDDING_PROVIDER", "auto") or "auto").strip().lower()
+    provider_config = _provider_config()
 
     # Explicit provider selection
     if provider_config == "voyage":

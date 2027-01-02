@@ -24,6 +24,9 @@ from automem.stores.runtime_clients import init_qdrant as _init_qdrant_runtime
 PROVIDER_WAIT_SECONDS = 5.0
 # Pause before a failed choice is repeated.
 RESELECT_RETRY_SECONDS = 60.0
+# Pause before missing vectors are repaired. The request that connected may still be storing a
+# vector that its caller sent, and the worker may be failing with the old provider.
+REPAIR_DELAY_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,7 @@ def create_service_runtime(
             # their attempts while no provider fitted. Queue them now and not at the next
             # hourly check. No sync worker means no auto-repair.
             if run_sync_check_fn is not None and state.sync_thread is not None:
+                sleep(REPAIR_DELAY_SECONDS)
                 run_sync_check_fn()
         except Exception:
             logger.exception("Recovery after a late Qdrant connection failed")

@@ -1,9 +1,4 @@
-"""Qdrant answering after startup has already picked an embedding provider.
-
-Startup connects to Qdrant first so that the provider is picked for the size of the
-existing collection. When Qdrant is late the provider is picked for VECTOR_SIZE, and
-the collection's size is adopted on a later connection.
-"""
+"""Qdrant answering after startup has already picked an embedding provider."""
 
 import sys
 import time
@@ -120,6 +115,7 @@ def server(monkeypatch):
     monkeypatch.setattr(FakeLocalModel, "download_fails", False)
     monkeypatch.setattr(FakeLocalModel, "on_load", None)
     monkeypatch.setattr(InlineThread, "started", [])
+    monkeypatch.setattr(service_runtime_bindings, "REPAIR_DELAY_SECONDS", 0)
 
     state = ServiceState(effective_vector_size=768)
     qdrant = FakeQdrant(size=1024)
@@ -237,6 +233,28 @@ def test_late_connection_repairs_missing_vectors_with_the_new_provider(server):
     assert provider_sizes == [1024]
 
 
+def test_repair_lets_the_request_that_connected_finish_first(server, monkeypatch):
+    """It may be about to store a vector that its caller sent, which a repair would replace."""
+    missing = {"stored by the request that connected"}
+    repaired = []
+    runtime = server.build(
+        thread_cls=InlineThread, run_sync_check_fn=lambda: repaired.append(set(missing))
+    )
+    server.start(runtime)
+    server.state.sync_thread = object()
+    server.qdrant.reachable = True
+
+    def request_finishes(_seconds):
+        assert server.state.embedding_provider_recovery.is_set()  # so it does not wait for us
+        missing.clear()
+
+    monkeypatch.setattr(service_runtime_bindings, "sleep", request_finishes)
+
+    runtime.get_qdrant_client()
+
+    assert repaired == [set()]
+
+
 def test_every_late_connection_repairs_missing_vectors(server):
     """A parallel attempt that fails can drop a fresh connection; memories miss out again."""
     run_sync_check = MagicMock()
@@ -322,6 +340,8 @@ def test_failed_choice_is_repeated_in_the_background(server, monkeypatch):
     pauses = []
 
     def during_pause(seconds):
+        if seconds != service_runtime_bindings.RESELECT_RETRY_SECONDS:
+            return
         pauses.append(seconds)
         health = server.health(runtime)
         assert health["status"] == "degraded"
@@ -452,10 +472,12 @@ def test_vector_from_before_the_size_was_adopted_is_generated_again(server):
     assert server.state.embedding_stats["exhausted"] == 0
 
 
-def test_auto_does_not_replace_a_real_model_with_placeholders(server, monkeypatch):
-    """Placeholder vectors have the right size, so nothing would show that recall is broken."""
+@pytest.mark.parametrize("at_startup", ["fake-local:768", "placeholder"])
+def test_auto_does_not_recover_with_placeholders(server, monkeypatch, at_startup):
+    """The repair would store them, and a stored vector is not missing, so it would stay."""
     monkeypatch.setenv("EMBEDDING_PROVIDER", "auto")
     runtime = server.build(thread_cls=InlineThread)
+    FakeLocalModel.download_fails = at_startup == "placeholder"
     server.start(runtime)
     FakeLocalModel.download_fails = True
     server.qdrant.reachable = True
@@ -471,8 +493,17 @@ def test_auto_does_not_replace_a_real_model_with_placeholders(server, monkeypatc
 
     runtime.get_qdrant_client()
 
-    assert seen == [("fake-local:768", "degraded")]
+    assert seen == [(at_startup, "degraded")]
     assert server.state.embedding_provider.provider_name() == "fake-local:1024"
+
+
+def test_configured_placeholders_are_chosen_again(server, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_PROVIDER", "placeholder")
+    runtime = server.build(thread_cls=InlineThread)
+    server.start(runtime)
+    server.qdrant.reachable = True
+
+    assert server.health(runtime)["vector_dimensions"]["provider"] == 1024
 
 
 def test_strict_size_still_rejects_a_late_collection(server, monkeypatch):
