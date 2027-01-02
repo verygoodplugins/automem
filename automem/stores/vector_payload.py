@@ -15,15 +15,20 @@ def content_fingerprint(content: Any) -> str:
     return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def payload_fingerprint(payload: Any) -> Optional[str]:
+    """Fingerprint of the text a point was written for, or None when its payload has no text."""
+    if not isinstance(payload, Mapping):
+        return None
+    if payload.get("content_hash"):
+        return str(payload["content_hash"])
+    # A point from before `content_hash` existed
+    return content_fingerprint(payload["content"]) if "content" in payload else None
+
+
 def point_has_text(point: Any, content: str) -> bool:
     """False when a Qdrant point was written for another text than `content`."""
-    payload = getattr(point, "payload", None)
-    if not isinstance(payload, dict):
-        return True
-    stored_hash = payload.get("content_hash")
-    if not stored_hash and "content" in payload:  # written before `content_hash` existed
-        stored_hash = content_fingerprint(payload["content"])
-    return not stored_hash or stored_hash == content_fingerprint(content)
+    stored_hash = payload_fingerprint(getattr(point, "payload", None))
+    return stored_hash is None or stored_hash == content_fingerprint(content)
 
 
 def point_revision_filter(memory_id: str, content_hash: Optional[str]) -> Any:

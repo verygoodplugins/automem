@@ -8,7 +8,11 @@ from urllib.parse import urlsplit
 
 from flask import Blueprint, jsonify
 
-from automem.sync.accounting import count_falkor_memories, count_qdrant_points
+from automem.sync.accounting import (
+    count_falkor_memories,
+    count_qdrant_points,
+    find_outdated_vectors,
+)
 
 _MCP_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _MCP_HOST = re.compile(rf"{_MCP_LABEL}(?:\.{_MCP_LABEL})*")
@@ -104,6 +108,24 @@ def create_health_blueprint(
             except Exception:
                 pass
 
+        # The counts do not show a vector of an older text. Only the sync check looks for
+        # them, so see which ones of its last run are still there.
+        outdated_vectors = state.outdated_vectors
+        outdated_count = len(outdated_vectors)
+        if outdated_vectors and graph_available and qdrant_available:
+            try:
+                outdated_count = len(
+                    find_outdated_vectors(
+                        get_memory_graph(),
+                        get_qdrant_client(),
+                        collection_name,
+                        outdated_vectors,
+                        state,
+                    )
+                )
+            except Exception:
+                pass
+
         # Index creation may be asynchronous or fail after connection. Query its
         # live state so the diagnostic cannot remain stuck at startup status.
         original_text_index = getattr(state, "original_text_index_status", "unknown")
@@ -120,10 +142,10 @@ def create_health_blueprint(
         # Determine sync status
         sync_status = "unknown"
         if memory_count is not None and vector_count is not None:
-            if memory_count == vector_count:
-                sync_status = "synced"
-            elif vector_count < memory_count:
+            if vector_count < memory_count or outdated_count:
                 sync_status = "drift_detected"
+            elif memory_count == vector_count:
+                sync_status = "synced"
             else:
                 # More vectors than memories (orphaned vectors)
                 sync_status = "orphaned_vectors"
@@ -160,6 +182,7 @@ def create_health_blueprint(
             "qdrant": "connected" if qdrant_available else "disconnected",
             "memory_count": memory_count,
             "vector_count": vector_count,
+            "outdated_vector_count": outdated_count,
             "sync_status": sync_status,
             "original_text_index": original_text_index,
             "vector_dimensions": {

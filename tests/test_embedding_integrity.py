@@ -121,6 +121,7 @@ def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
     from flask import Flask
 
     from automem.api import admin
+    from automem.sync.accounting import VectorDrift
 
     row = [
         "00000000-0000-0000-0000-000000000001",
@@ -141,8 +142,8 @@ def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
     graph = Mock()
     graph.query.return_value = SimpleNamespace(result_set=[row])
     qdrant = Mock()
-    monkeypatch.setattr(admin, "fetch_falkor_memory_ids", lambda *a, **kw: {row[0]})
-    monkeypatch.setattr(admin, "_get_all_qdrant_ids", lambda *a, **kw: set())
+    drift = VectorDrift(memory_ids={row[0]}, point_ids=set(), missing={row[0]}, outdated={})
+    monkeypatch.setattr(admin, "find_vector_drift", lambda *a, **kw: drift)
     app = Flask(__name__)
     app.register_blueprint(
         admin.create_admin_blueprint_full(
@@ -154,6 +155,8 @@ def test_admin_writers_preserve_full_graph_state(endpoint, monkeypatch):
             generate_real_embeddings_batch=lambda *a, **kw: [[1.0]],
             utc_now=lambda: row[4],
             logger=LOG,
+            state=None,
+            enqueue_embedding=Mock(),
         )
     )
     response = app.test_client().post(endpoint, json={"force": True})

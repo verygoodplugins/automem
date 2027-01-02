@@ -127,7 +127,7 @@ def process_embedding_batch(
     Generated vectors are cached during storage retries, unless a late Qdrant connection
     changes the vector size. Queue task accounting and duplicate suppression cover all
     attempts, including backoff. An exhausted memory must not keep the vector of an older
-    text: the sync check repairs a missing point, but cannot see an outdated one.
+    text: recall would use it until the sync check finds it and the provider works again.
     """
     if not batch:
         return
@@ -281,9 +281,9 @@ def remove_outdated_point(
     """Delete a memory's point if it was written for another text than the graph has.
 
     For a memory whose changed text could not be embedded. Recall would return the old text
-    from the old point, and the sync check, which looks for missing points only, would never
-    replace it. Only the version of the point that was read here is deleted, so one that
-    another writer stores meanwhile stays. Errors are only logged.
+    from the old point until the sync check has found it and a provider has embedded the new
+    one. Only the version of the point that was read here is deleted, so one that another
+    writer stores meanwhile stays. Errors are only logged.
     """
     try:
         qdrant_client = get_qdrant_client_fn()
