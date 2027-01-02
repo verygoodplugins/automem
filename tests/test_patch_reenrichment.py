@@ -139,6 +139,9 @@ def _seed(mock_state, *, enriched=True):
         ),
     }
     mock_state.qdrant = qdrant
+    # Without a provider here, the route would choose one from the environment.
+    mock_state.embedding_provider = FakeEmbeddingProvider([[0.2] * 768] * 5)
+    mock_state.effective_vector_size = 768
     mock_state.enrichment_queue = Queue()
     return qdrant
 

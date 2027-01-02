@@ -10,8 +10,8 @@ class AppHelperBindings:
     coerce_importance: Callable[[Any], float]
     coerce_embedding: Callable[[Any], Optional[List[float]]]
     generate_placeholder_embedding: Callable[[str], List[float]]
-    generate_real_embedding: Callable[[str], List[float]]
-    generate_real_embeddings_batch: Callable[..., List[List[float]]]
+    generate_real_embedding: Callable[..., List[float]]
+    generate_real_embeddings_batch: Callable[..., List[Optional[List[float]]]]
     fetch_relations: Callable[[Any, str], List[Dict[str, Any]]]
 
 
@@ -26,7 +26,7 @@ def create_app_helper_runtime(
     coerce_embedding_value_fn: Callable[[Any, int], Optional[List[float]]],
     generate_placeholder_embedding_value_fn: Callable[[str, int], List[float]],
     generate_real_embedding_value_fn: Callable[..., List[float]],
-    generate_real_embeddings_batch_value_fn: Callable[..., List[List[float]]],
+    generate_real_embeddings_batch_value_fn: Callable[..., List[Optional[List[float]]]],
     fetch_relations_runtime_fn: Callable[..., List[Dict[str, Any]]],
     relation_limit: int,
     serialize_node_fn: Callable[[Any], Dict[str, Any]],
@@ -53,7 +53,9 @@ def create_app_helper_runtime(
             content, get_state_fn().effective_vector_size
         )
 
-    def generate_real_embedding(content: str, *, query: bool = False) -> List[float]:
+    def generate_real_embedding(
+        content: str, *, query: bool = False, allow_placeholder_fallback: bool = True
+    ) -> List[float]:
         return generate_real_embedding_value_fn(
             content,
             query=query,
@@ -61,6 +63,7 @@ def create_app_helper_runtime(
             state=get_state_fn(),
             logger=logger,
             placeholder_embedding=get_generate_placeholder_embedding_fn(),
+            allow_placeholder_fallback=allow_placeholder_fallback,
         )
 
     def generate_real_embeddings_batch(
@@ -68,7 +71,8 @@ def create_app_helper_runtime(
         *,
         allow_placeholder_fallback: bool = True,
         allow_placeholder_provider: bool = False,
-    ) -> List[List[float]]:
+        allow_missing: bool = False,
+    ) -> List[Optional[List[float]]]:
         return generate_real_embeddings_batch_value_fn(
             contents,
             init_embedding_provider=init_embedding_provider_fn,
@@ -77,6 +81,7 @@ def create_app_helper_runtime(
             placeholder_embedding=get_generate_placeholder_embedding_fn(),
             allow_placeholder_fallback=allow_placeholder_fallback,
             allow_placeholder_provider=allow_placeholder_provider,
+            allow_missing=allow_missing,
         )
 
     def fetch_relations(graph: Any, memory_id: str) -> List[Dict[str, Any]]:

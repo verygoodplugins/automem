@@ -191,6 +191,8 @@ class ServiceState:
     embedding_thread: Optional[Thread] = None
     embedding_inflight: Set[str] = field(default_factory=set)
     embedding_pending: Set[str] = field(default_factory=set)
+    # The newer text of a pending memory that was edited after it was queued
+    embedding_new_texts: Dict[str, str] = field(default_factory=dict)
     embedding_lock: Lock = field(default_factory=Lock)
     # Memories that a request is storing with a vector from its caller, once per request
     vector_writes: List[str] = field(default_factory=list)

@@ -3,7 +3,11 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, List, Tuple
 
-from automem.stores.vector_payload import build_qdrant_payload
+from automem.stores.vector_payload import (
+    build_qdrant_payload,
+    point_has_text,
+    point_revision_filter,
+)
 
 
 class EmbeddingContentChanged(RuntimeError):
@@ -32,13 +36,24 @@ def init_embedding_pipeline(
     logger.info("Embedding pipeline initialized")
 
 
-def enqueue_embedding(*, state: Any, memory_id: str, content: str) -> None:
-    """Queue a memory for async embedding generation."""
+def enqueue_embedding(
+    *, state: Any, memory_id: str, content: str, supersede_inflight: bool = False
+) -> None:
+    """Queue a memory for async embedding generation.
+
+    A pending or in-flight job absorbs a new request. `supersede_inflight` says that the
+    text has changed since that job may have read it. Then a pending job takes over the new
+    text, and one more job is queued behind an in-flight one.
+    """
     if not memory_id or not content or state.embedding_queue is None:
         return
 
     with state.embedding_lock:
-        if memory_id in state.embedding_pending or memory_id in state.embedding_inflight:
+        if memory_id in state.embedding_pending:
+            if supersede_inflight:
+                state.embedding_new_texts[memory_id] = content
+            return
+        if memory_id in state.embedding_inflight and not supersede_inflight:
             return
 
         state.embedding_pending.add(memory_id)
@@ -104,23 +119,26 @@ def process_embedding_batch(
     max_attempts: int = 3,
     retry_backoff_seconds: float = 1.0,
     sleep_fn: Callable[[float], None] | None = None,
+    remove_outdated_point_fn: Callable[[str], None] | None = None,
 ) -> None:
     """Retry failed items only, retaining ownership until success or exhaustion.
 
     Generated vectors are cached during storage retries, unless a late Qdrant connection
     changes the vector size. Queue task accounting and duplicate suppression cover all
-    attempts, including backoff.
+    attempts, including backoff. An exhausted memory must not keep the vector of an older
+    text: the sync check repairs a missing point, but cannot see an outdated one.
     """
     if not batch:
         return
     sleep = sleep_fn or time.sleep
-    remaining = list(batch)
+    remaining = []
     vectors: dict[str, List[float]] = {}
     vector_size = state.effective_vector_size
     with state.embedding_lock:
-        for memory_id, _ in batch:
+        for memory_id, content in batch:
             state.embedding_pending.discard(memory_id)
             state.embedding_inflight.add(memory_id)
+            remaining.append((memory_id, state.embedding_new_texts.pop(memory_id, content)))
 
     def count(key: str, amount: int = 1, error: Exception | None = None) -> None:
         with state.embedding_lock:
@@ -175,6 +193,9 @@ def process_embedding_batch(
         if remaining:
             count("exhausted", len(remaining))
             logger.error("Embedding retries exhausted for %s", [mid for mid, _ in remaining])
+            if remove_outdated_point_fn is not None:
+                for memory_id, _ in remaining:
+                    remove_outdated_point_fn(memory_id)
     finally:
         with state.embedding_lock:
             for memory_id, _ in batch:
@@ -235,6 +256,50 @@ def store_embedding_in_qdrant(
             raise EmbeddingContentChanged(memory_id, latest_content)
     logger.info("Stored embedding for %s in Qdrant", memory_id)
     return True
+
+
+def remove_outdated_point(
+    *,
+    memory_id: str,
+    get_qdrant_client_fn: Callable[[], Any],
+    get_memory_graph_fn: Callable[[], Any],
+    collection_name: str,
+    logger: Any,
+) -> None:
+    """Delete a memory's point if it was written for another text than the graph has.
+
+    For a memory whose changed text could not be embedded. Recall would return the old text
+    from the old point, and the sync check, which looks for missing points only, would never
+    replace it. Only the version of the point that was read here is deleted, so one that
+    another writer stores meanwhile stays. Errors are only logged.
+    """
+    try:
+        qdrant_client = get_qdrant_client_fn()
+        graph = get_memory_graph_fn()
+        if qdrant_client is None or graph is None:
+            return
+        # Read the point before the graph. The other way round, an edit that finishes in
+        # between would make its new point look outdated.
+        points = qdrant_client.retrieve(
+            collection_name=collection_name,
+            ids=[memory_id],
+            with_payload=["content_hash", "content"],
+        )
+        if not points:
+            return
+        result = graph.query("MATCH (m:Memory {id: $id}) RETURN m", {"id": memory_id})
+        if not getattr(result, "result_set", None):
+            return  # deleting a memory also deletes its point
+        content = getattr(result.result_set[0][0], "properties", {}).get("content")
+        if not isinstance(content, str) or point_has_text(points[0], content):
+            return
+        qdrant_client.delete(
+            collection_name=collection_name,
+            points_selector=point_revision_filter(memory_id, points[0].payload.get("content_hash")),
+            wait=True,
+        )
+    except Exception:
+        logger.exception("Failed to remove the outdated vector of memory %s", memory_id)
 
 
 def generate_and_store_embedding(

@@ -203,6 +203,11 @@ class FakeGraph:
             )
             return FakeResult([[count]])
 
+        # Text of a memory that the sync check queues again
+        if query.strip() == "MATCH (m:Memory {id: $id}) RETURN m.content":
+            memory = self.memories.get(params.get("id"))
+            return FakeResult([] if memory is None else [[memory.get("content")]])
+
         # JIT canonical enrichment state check
         if "MATCH (m:Memory {id: $id}) RETURN m.enriched, m.processed" in query:
             memory_id = params.get("id")
