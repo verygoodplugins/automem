@@ -189,21 +189,22 @@ def test_backoff_jitter_stays_within_step():
 
 def test_slow_request_time_does_not_use_up_wait_budget():
     clock = FakeClock()
-    failing = status_response(503)
-    replies = iter([failing, ok_response()])
+    replies = iter([httpx.ReadTimeout("slow"), status_response(503), ok_response()])
     provider, client = make_provider(make_limiter(clock), [])
 
     def slow_post(*_args, **_kwargs):
         reply = next(replies)
-        if reply is failing:
-            clock.now += 25.0  # the request itself takes 25s, beyond the 3s budget
+        clock.now += 25.0  # every request takes longer than the 3s single-text budget
+        if isinstance(reply, Exception):
+            raise reply
         return reply
 
     client.post.side_effect = slow_post
 
     assert len(provider.generate_embedding("hello")) == DIM
-    assert client.post.call_count == 2
-    assert clock.sleeps == [0.5]
+    assert client.post.call_count == 3
+    # The network error has no backoff; the 503 is the second attempt, so it backs off once.
+    assert clock.sleeps == [1.0]
 
 
 def test_query_embedding_fails_fast_when_retry_after_exceeds_budget():
