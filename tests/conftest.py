@@ -9,6 +9,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from tests.support import isolation  # noqa: E402 - needs the path above
+
+# First, because automem.config reads its settings when it is imported.
+isolation.install()
+
 
 def _install_falkordb_stub() -> None:
     module = ModuleType("falkordb")
@@ -188,6 +193,30 @@ if "openai" not in sys.modules:
 
 
 from tests.support.fake_graph import FakeGraph  # noqa: E402 - after stubs installed
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_protocol(item: pytest.Item):
+    opt_in = any(item.get_closest_marker(name) for name in ("integration", "live"))
+    with isolation.settings_for_test(opt_in=opt_in):
+        return (yield)
+
+
+@pytest.fixture(autouse=True)
+def fail_on_outside_calls():
+    """Fail a test that called another machine, even if the code under test hid the error."""
+    yield
+    calls = isolation.take_outside_calls()
+    if calls:
+        pytest.fail(f"Outside calls: {', '.join(calls)}", pytrace=False)
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """Fail the run for calls that no test could be failed for, such as late threads."""
+    calls = isolation.take_outside_calls()
+    if calls:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        print(f"\nOutside calls after the last check: {', '.join(calls)}")
 
 
 @pytest.fixture()
