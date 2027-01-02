@@ -82,6 +82,7 @@ are not migrated by this change.
   - `content`, when provided, must be a non-empty string no longer than `MEMORY_CONTENT_HARD_LIMIT`. Invalid content returns `400` and leaves the memory unchanged.
   - Body: any subset of fields (`content`, `tags`, `importance`, `type`, `confidence`, `timestamp`, `metadata`)
   - `importance` and `confidence` must be numbers between 0 and 1. Numeric strings are converted to numbers, as in POST.
+  - `updated_at` is set to the current time unless the body sends one (`400` if it is invalid); `timestamp` and `last_accessed` keep their values.
   - Response: `{ "status": "success", "memory_id": "..." }`
 
 - DELETE `/memory/{id}`

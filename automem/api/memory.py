@@ -19,8 +19,14 @@ from automem.config import (
     normalize_memory_type,
 )
 from automem.embedding.provider_init import embedding_provider_is_outdated
+from automem.embedding.runtime_pipeline import remove_outdated_point
 from automem.stores.metadata_index import label_clause, projection
-from automem.stores.vector_payload import build_qdrant_payload, content_fingerprint
+from automem.stores.vector_payload import (
+    build_qdrant_payload,
+    content_fingerprint,
+    point_has_text,
+    point_revision_filter,
+)
 from automem.utils.entity_extraction import _slugify
 from automem.utils.text import should_summarize_content, summarize_content
 
@@ -105,7 +111,12 @@ def _memory_properties(graph: Any, memory_id: str) -> Optional[Dict[str, Any]]:
 
 
 def _graph_payload_for_content(
-    *, graph: Any, memory_id: str, content: str, logger: Any
+    *,
+    graph: Any,
+    memory_id: str,
+    content: str,
+    logger: Any,
+    fallback: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Build the Qdrant payload from what the graph holds now, if that is still `content`.
 
@@ -113,16 +124,67 @@ def _graph_payload_for_content(
     That takes long enough for another PATCH or an enrichment run to finish, and each
     of those writes the graph first. Reading the graph again just before the upsert
     lets the new point carry what they wrote, not the snapshot taken before embedding.
-    Returns None when the memory is gone or a later PATCH has replaced the text.
+
+    Returns None when the memory is gone or a later PATCH has replaced the text. Nothing
+    may be saved then: that PATCH takes care of its own text, and its point can be there
+    already. Returns `fallback` when the graph cannot be read.
     """
     try:
         properties = _memory_properties(graph, memory_id)
     except Exception:
         logger.exception("Failed to re-read memory %s before its Qdrant upsert", memory_id)
-        return None
+        return fallback
     if not properties or properties.get("content") != content:
         return None
     return build_qdrant_payload(properties)
+
+
+def _update_payload_of_unread_point(
+    *,
+    graph: Any,
+    qdrant_client: Any,
+    collection_name: str,
+    memory_id: str,
+    content: str,
+    logger: Any,
+) -> None:
+    """Write the graph's present fields to a point whose vector could not be read.
+
+    The vector stays as it is, so a point that was written for another text is left alone.
+    """
+    payload = _graph_payload_for_content(
+        graph=graph, memory_id=memory_id, content=content, logger=logger
+    )
+    if payload is None:
+        return
+    try:
+        qdrant_client.set_payload(
+            collection_name=collection_name,
+            payload=payload,
+            points=point_revision_filter(memory_id, payload["content_hash"]),
+            wait=True,
+        )
+    except Exception:
+        logger.exception("Failed to update the Qdrant payload of memory %s", memory_id)
+
+
+def _text_that_replaced(*, graph: Any, memory_id: str, content: str, logger: Any) -> Optional[str]:
+    """Return the text in the graph if it is no longer `content`, whose point was just saved.
+
+    A later PATCH can write the graph after the last look at it and Qdrant before the
+    upsert. Its point is gone then, and the saved one belongs to an older text. Returns an
+    empty text when the memory was deleted, which can have removed its point too early.
+    """
+    try:
+        properties = _memory_properties(graph, memory_id)
+    except Exception:
+        # The sync check compares the texts later
+        logger.exception("Failed to re-read memory %s after its Qdrant upsert", memory_id)
+        return None
+    if properties is None:
+        return ""
+    present = properties.get("content")
+    return present if isinstance(present, str) and present != content else None
 
 
 def _derived_payload_fields(payload: Dict[str, Any]) -> Any:
@@ -646,9 +708,9 @@ def create_memory_blueprint_full(
     utc_now: Callable[[], str],
     serialize_node: Callable[[Any], Dict[str, Any]],
     parse_metadata_field: Callable[[Any], Any],
-    generate_real_embedding: Callable[[str], List[float]],
+    generate_real_embedding: Callable[..., List[float]],
     enqueue_enrichment: Callable[..., None],
-    enqueue_embedding: Callable[[str, str], None],
+    enqueue_embedding: Callable[..., None],
     memory_classify: Callable[[str], tuple[str, float]],
     point_struct: Any,
     collection_name: str,
@@ -658,7 +720,7 @@ def create_memory_blueprint_full(
     logger: Any,
     on_access: Optional[Callable[[List[str]], None]] = None,
     get_openai_client: Optional[Callable[[], Any]] = None,
-    generate_real_embeddings_batch: Optional[Callable[[List[str]], List[List[float]]]] = None,
+    generate_real_embeddings_batch: Optional[Callable[..., List[List[float]]]] = None,
 ) -> Blueprint:
     bp = Blueprint("memory", __name__)
 
@@ -668,6 +730,27 @@ def create_memory_blueprint_full(
         if memory_id is not None:
             with state.embedding_lock:
                 state.vector_writes.remove(memory_id)
+
+    def begin_vector_write(memory_id: str) -> None:
+        """Keep the sync check from repairing a point that this request writes itself.
+
+        Call it before the graph write. The note stays until the request has ended.
+        """
+        g.vector_write = memory_id
+        with state.embedding_lock:
+            state.vector_writes.append(memory_id)
+
+    def embed_for_storage(content: str) -> Optional[List[float]]:
+        """Embed a text whose vector is saved. Returns None when the provider fails.
+
+        A placeholder must not stand in for the missing vector. Its point would look like any
+        other, so nothing would ever replace it. The embedding worker tries again instead.
+        """
+        try:
+            return generate_real_embedding(content, allow_placeholder_fallback=False)
+        except Exception as exc:
+            logger.warning("No embedding to store, leaving it to the worker: %s", exc)
+            return None
 
     @bp.route("/memory", methods=["POST"])
     def store() -> Any:
@@ -820,9 +903,7 @@ def create_memory_blueprint_full(
             last_accessed = updated_at
 
         if embedding is not None:
-            g.vector_write = memory_id
-            with state.embedding_lock:
-                state.vector_writes.append(memory_id)
+            begin_vector_write(memory_id)
 
         try:
             graph_result = graph.query(
@@ -1131,7 +1212,7 @@ def create_memory_blueprint_full(
         t_valid = payload.get("t_valid", current.get("t_valid"))
         t_invalid = payload.get("t_invalid", current.get("t_invalid"))
         metadata_raw = payload.get("metadata", current_metadata)
-        updated_at = payload.get("updated_at", current.get("updated_at", utc_now()))
+        updated_at = payload.get("updated_at") or utc_now()
         last_accessed = payload.get("last_accessed", current.get("last_accessed"))
 
         if metadata_raw is None:
@@ -1239,6 +1320,9 @@ def create_memory_blueprint_full(
         """
         )
 
+        if content_changed:
+            begin_vector_write(memory_id)
+
         graph.query(
             update_query,
             {
@@ -1265,7 +1349,16 @@ def create_memory_blueprint_full(
         vector = None
         if qdrant_client is not None:
             if content_changed:
-                vector = generate_real_embedding(new_content)
+                vector = embed_for_storage(new_content)
+                if vector is None:
+                    remove_outdated_point(
+                        memory_id=memory_id,
+                        get_qdrant_client_fn=get_qdrant_client,
+                        get_memory_graph_fn=get_memory_graph,
+                        collection_name=collection_name,
+                        logger=logger,
+                    )
+                    enqueue_embedding(memory_id, new_content, supersede_inflight=True)
             else:
                 try:
                     existing = qdrant_client.retrieve(
@@ -1273,14 +1366,31 @@ def create_memory_blueprint_full(
                         ids=[memory_id],
                         with_vectors=True,
                     )
-                    if existing:
+                    if existing and point_has_text(existing[0], new_content):
                         vector = existing[0].vector
+                    elif existing:
+                        # An earlier edit could not replace this point. Saving its vector
+                        # with the present text would hide that it belongs to another one.
+                        enqueue_embedding(memory_id, new_content, supersede_inflight=True)
                 except Exception:
                     logger.exception("Failed to retrieve existing vector; regenerating")
-                    vector = generate_real_embedding(new_content)
+                    vector = embed_for_storage(new_content)
+                    if vector is None:
+                        # The text is the same, so the vector that could not be read is
+                        # still right. Write the other fields now: the worker does that
+                        # only with a new vector, which it may not get either.
+                        _update_payload_of_unread_point(
+                            graph=graph,
+                            qdrant_client=qdrant_client,
+                            collection_name=collection_name,
+                            memory_id=memory_id,
+                            content=new_content,
+                            logger=logger,
+                        )
+                        enqueue_embedding(memory_id, new_content, supersede_inflight=True)
 
             if vector is not None:
-                payload = build_qdrant_payload(
+                own_payload = build_qdrant_payload(
                     {
                         "archived": current.get("archived", False),
                         "relevance_score": current.get("relevance_score"),
@@ -1298,37 +1408,63 @@ def create_memory_blueprint_full(
                         "metadata": metadata,
                     }
                 )
-                if content_changed:
-                    # The values above predate the embedding call. Prefer the graph's
-                    # present state so a write that finished meanwhile is not replaced.
-                    payload = (
-                        _graph_payload_for_content(
-                            graph=graph, memory_id=memory_id, content=new_content, logger=logger
-                        )
-                        or payload
-                    )
-                try:
-                    qdrant_client.upsert(
-                        collection_name=collection_name,
-                        points=[point_struct(id=memory_id, vector=vector, payload=payload)],
-                    )
-                except Exception:
-                    logger.exception(
-                        "Qdrant upsert failed for memory %s in collection %s",
+                # These values predate the embedding call or the read of the old vector.
+                # Prefer the graph's present state so a write that finished meanwhile is
+                # not replaced.
+                point_payload = _graph_payload_for_content(
+                    graph=graph,
+                    memory_id=memory_id,
+                    content=new_content,
+                    fallback=own_payload,
+                    logger=logger,
+                )
+                if point_payload is None:
+                    logger.info(
+                        "Memory %s was edited or deleted meanwhile, not saving its vector",
                         memory_id,
-                        collection_name,
                     )
                 else:
-                    if content_changed:
-                        _resync_payload_enriched_during_patch(
-                            graph=graph,
-                            qdrant_client=qdrant_client,
+                    try:
+                        qdrant_client.upsert(
                             collection_name=collection_name,
-                            memory_id=memory_id,
-                            content=new_content,
-                            upserted=payload,
-                            logger=logger,
+                            points=[
+                                point_struct(id=memory_id, vector=vector, payload=point_payload)
+                            ],
                         )
+                    except Exception:
+                        logger.exception(
+                            "Qdrant upsert failed for memory %s in collection %s",
+                            memory_id,
+                            collection_name,
+                        )
+                        # Qdrant still has the vector of the old text. With the same text
+                        # the vector is right, and can come from the caller, so it stays.
+                        if content_changed:
+                            enqueue_embedding(memory_id, new_content, supersede_inflight=True)
+                    else:
+                        replaced_by = _text_that_replaced(
+                            graph=graph, memory_id=memory_id, content=new_content, logger=logger
+                        )
+                        if replaced_by:
+                            enqueue_embedding(memory_id, replaced_by, supersede_inflight=True)
+                        elif replaced_by == "":
+                            remove_outdated_point(
+                                memory_id=memory_id,
+                                get_qdrant_client_fn=get_qdrant_client,
+                                get_memory_graph_fn=get_memory_graph,
+                                collection_name=collection_name,
+                                logger=logger,
+                            )
+                        elif content_changed:
+                            _resync_payload_enriched_during_patch(
+                                graph=graph,
+                                qdrant_client=qdrant_client,
+                                collection_name=collection_name,
+                                memory_id=memory_id,
+                                content=new_content,
+                                upserted=point_payload,
+                                logger=logger,
+                            )
 
         if content_changed:
             # Queue after the new point is written so the run syncs onto it. A run
@@ -1560,10 +1696,14 @@ def create_memory_blueprint_full(
 
     def _generate_batch_embeddings_sync(contents: List[str]) -> List[Optional[List[float]]]:
         """Generate vectors inline; failed items are returned as ``None``."""
-        embeddings: List[Optional[List[float]]] = [None] * len(contents)
         if generate_real_embeddings_batch:
             try:
-                batch_result = generate_real_embeddings_batch(contents)
+                batch_result = generate_real_embeddings_batch(
+                    contents,
+                    allow_placeholder_fallback=False,
+                    allow_placeholder_provider=True,
+                    allow_missing=True,
+                )
                 if len(batch_result) != len(contents):
                     logger.warning(
                         "Batch embedding returned %d vectors for %d contents, falling back",
@@ -1574,18 +1714,12 @@ def create_memory_blueprint_full(
                 return list(batch_result)
             except Exception:
                 logger.exception("Batch embedding failed, falling back to individual")
-        for j, c in enumerate(contents):
-            try:
-                embeddings[j] = generate_real_embedding(c)
-            except Exception as e:
-                logger.warning("Individual embedding failed for item %d: %s", j, e)
-        return embeddings
+        return [embed_for_storage(c) for c in contents]
 
     def _store_batch_embeddings_sync(qdrant_client: Any, validated: List[Dict[str, Any]]) -> str:
         """Embed and upsert persisted batch memories inline; queue any failures."""
-        # After a late Qdrant connection the provider may not fit the collection yet. These
-        # calls would then return placeholders, and nothing replaces a stored vector later.
-        # Without a vector the memories go to the worker, which stores no placeholders.
+        # A memory without a vector goes to the worker below. After a late Qdrant connection
+        # the provider may not fit the collection yet, and then these calls cannot succeed.
         vector_size = state.effective_vector_size
         embeddings: List[Optional[List[float]]] = [None] * len(validated)
         if embedding_provider_is_outdated(state):

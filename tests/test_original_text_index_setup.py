@@ -160,6 +160,7 @@ def test_health_refreshes_index_readiness_and_marks_failure_degraded(monkeypatch
         embedding_queue=None,
         embedding_pending=set(),
         embedding_inflight=set(),
+        outdated_vectors=[],
         effective_vector_size=None,
     )
     qdrant = SimpleNamespace(

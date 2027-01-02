@@ -38,6 +38,8 @@ def test_cors_preserves_configured_origin_restriction():
     # than reloading the shared test application's registered blueprints.
     script = """
 import json
+import dotenv
+dotenv.load_dotenv = lambda *args, **kwargs: False  # a developer's .env must not matter here
 import app
 with app.app.test_client() as client:
     result = {}

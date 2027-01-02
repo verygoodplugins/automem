@@ -86,6 +86,10 @@ flowchart TD
 - Tests API logic, validation, edge cases
 - Safe to run anytime
 - Internally runs: `pytest -m unit`
+- Ignores `.env` files, API tokens and provider settings such as `VOYAGE_API_KEY`, and uses placeholder embeddings. A test that needs a setting sets it itself.
+- Fails a test that calls another machine, even if the code under test hides the error. See `tests/support/isolation.py`.
+
+Tests marked `integration` or `live` keep the shell's settings and the `.env` files that the code loads, and may use the network.
 
 ### 2. Integration Tests (Local)
 **Command**: `make test-integration`

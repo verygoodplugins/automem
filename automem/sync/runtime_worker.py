@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from automem.config import RECALL_EXCLUDED_TYPES
-from automem.sync.accounting import fetch_falkor_memory_ids, fetch_qdrant_point_ids
+from automem.sync.accounting import find_vector_drift
 
 
 def init_sync_worker(
@@ -69,32 +69,33 @@ def run_sync_check(
         return
 
     try:
-        falkor_ids = fetch_falkor_memory_ids(graph, RECALL_EXCLUDED_TYPES)
-        # A repair would replace a vector that a caller sent and that is still being written.
-        # Read between the two scans: a write that has ended by now is in the second one.
-        with state.embedding_lock:
-            vector_writes = set(state.vector_writes)
-        qdrant_ids = fetch_qdrant_point_ids(qdrant, collection_name, RECALL_EXCLUDED_TYPES)
-
-        missing_ids = falkor_ids - qdrant_ids - vector_writes
+        drift = find_vector_drift(graph, qdrant, collection_name, RECALL_EXCLUDED_TYPES, state)
 
         state.sync_last_run = utc_now_fn()
+        state.outdated_vectors = list(drift.outdated)
         state.sync_last_result = {
-            "falkordb_count": len(falkor_ids),
-            "qdrant_count": len(qdrant_ids),
-            "missing_count": len(missing_ids),
+            "falkordb_count": len(drift.memory_ids),
+            "qdrant_count": len(drift.point_ids),
+            "missing_count": len(drift.missing),
+            "outdated_count": len(drift.outdated),
         }
 
-        if not missing_ids:
-            logger.debug("Sync check: no drift detected (%d memories)", len(falkor_ids))
+        if not drift.missing and not drift.outdated:
+            logger.debug("Sync check: no drift detected (%d memories)", len(drift.memory_ids))
             return
 
         logger.warning(
-            "Sync drift detected: %d memories missing from Qdrant (will auto-repair)",
-            len(missing_ids),
+            "Sync drift detected: %d memories missing from Qdrant, "
+            "%d with the vector of an older text (will auto-repair)",
+            len(drift.missing),
+            len(drift.outdated),
         )
 
-        for memory_id in missing_ids:
+        # The worker reads the text again before and after it writes, so a later edit wins
+        for memory_id, content in drift.outdated.items():
+            enqueue_embedding_fn(memory_id, content)
+
+        for memory_id in drift.missing:
             mem_result = graph.query(
                 "MATCH (m:Memory {id: $id}) RETURN m.content", {"id": memory_id}
             )
@@ -103,6 +104,6 @@ def run_sync_check(
                 if content:
                     enqueue_embedding_fn(memory_id, content)
 
-        logger.info("Queued %d memories for sync repair", len(missing_ids))
+        logger.info("Queued %d memories for sync repair", len(drift.missing) + len(drift.outdated))
     except Exception:
         logger.exception("Sync check failed")
