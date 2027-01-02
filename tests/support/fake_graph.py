@@ -195,8 +195,8 @@ class FakeGraph:
                 )
             if "AS decay_count" in query:
                 return FakeResult([[len(eligible), eligible[-1][0] if eligible else None]])
-            rows = [r for r in eligible if params["after"] < r[0] <= params["last"]]
-            return FakeResult(self._apply_result_limits(rows[: params["limit"]], query))
+            rows = [r for r in eligible if params["after"] < r[0] <= params["end"]]
+            return FakeResult(self._apply_result_limits(rows, query))
 
         if "m.relevance_score as score" in query and "m.last_accessed as last_accessed" in query:
             return FakeResult(self.forgetting_rows)

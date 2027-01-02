@@ -402,6 +402,8 @@ def test_decay_covers_more_than_ten_thousand_memories(dummy_graph) -> None:
 
     preview = engine.consolidate(mode="decay", dry_run=True)
     assert preview["steps"]["decay"]["processed"] == len(graph.memories)
+    ranges = [(p["after"], p["end"]) for q, p in graph.queries if "AS old_score" in q]
+    assert ranges == [(-1, 4999), (4999, 9999), (9999, 10002)]
     assert not graph.updated_scores and not store.payloads
 
     applied = engine.consolidate(mode="decay", dry_run=False)
@@ -440,6 +442,22 @@ def test_decay_keeps_filters_across_short_pages(dummy_graph, threshold, expected
     assert result["success"]
     assert result["steps"]["decay"]["processed"] == len(expected)
     assert [mid for mid, _ in graph.updated_scores] == expected
+
+
+def test_decay_crosses_empty_ranges_and_an_unreported_cap(dummy_graph, monkeypatch) -> None:
+    graph = dummy_graph
+    graph.resultset_cap = 2
+    graph.memories = {"a": {}, "b": {}, "c": {}}
+    graph.memories.update({f"skip-{i}": {"archived": True} for i in range(5_001)})
+    graph.memories["last"] = {}
+
+    def denied(*args):
+        raise PermissionError("GRAPH.CONFIG denied")
+
+    monkeypatch.setattr(graph, "execute_command", denied)
+    stats = MemoryConsolidator(graph)._apply_decay()
+    assert stats["processed"] == 4
+    assert [mid for mid, _ in graph.updated_scores] == ["a", "b", "c", "last"]
 
 
 def test_decay_defers_new_appends_to_the_next_scan(dummy_graph, monkeypatch) -> None:
