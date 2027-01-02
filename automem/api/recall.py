@@ -1494,6 +1494,189 @@ def _results_have_priority_ids(results: List[Dict[str, Any]], profile: Dict[str,
     return priority_ids.issubset(seen_priority_ids)
 
 
+_FULL_NAME_LEADING_STOPWORDS: Set[str] = {
+    "About",
+    "Check",
+    "Explain",
+    "Find",
+    "Get",
+    "Give",
+    "List",
+    "Recall",
+    "Search",
+    "Show",
+    "Summarize",
+    "Tell",
+}
+
+
+def _extract_query_full_names(query: str) -> List[str]:
+    """Extract capitalized multi-word person-like names (e.g. 'Alex Panagis') from a query."""
+    if not query:
+        return []
+
+    raw_words = query.split()
+    names: List[str] = []
+    current: List[str] = []
+
+    def _flush() -> None:
+        if len(current) >= 2:
+            full_name = " ".join(current).lower()
+            if full_name not in names:
+                names.append(full_name)
+        current.clear()
+
+    for raw_word in raw_words:
+        stripped = re.sub(r"^[(\[\"'“‘]+", "", raw_word)
+        had_trailing_punct = bool(re.search(r"[.,;:!?)\]}'\"”’]+$", stripped))
+        stripped = re.sub(r"['’]s$", "", stripped)
+        clean = re.sub(r"[^A-Za-z]", "", stripped)
+
+        is_title_word = (
+            len(clean) >= 2
+            and clean[0].isupper()
+            and clean[1:].islower()
+            and clean not in ENTITY_STOPWORDS
+            and not (not current and clean in _FULL_NAME_LEADING_STOPWORDS)
+        )
+        if is_title_word:
+            current.append(clean)
+            if had_trailing_punct:
+                _flush()
+        else:
+            _flush()
+
+    _flush()
+    return names
+
+
+def _normalize_entity_filter_tags(raw_values: List[str]) -> List[str]:
+    """Normalize query-time entity_filter values into entity:{category}:{slug} tags."""
+    normalized: List[str] = []
+    for raw in raw_values:
+        value = (raw or "").strip()
+        if not value:
+            continue
+        lowered = value.lower()
+        if lowered.startswith("entity:"):
+            parts = lowered.split(":", 2)
+            if len(parts) == 3 and parts[1].strip() and parts[2].strip():
+                slug = re.sub(r"[^a-z0-9]+", "-", parts[2].strip()).strip("-")
+                if slug:
+                    tag = f"entity:{parts[1].strip()}:{slug}"
+                    if tag not in normalized:
+                        normalized.append(tag)
+        else:
+            slug = re.sub(r"[^a-z0-9]+", "-", lowered).strip("-")
+            if slug:
+                tag = f"entity:people:{slug}"
+                if tag not in normalized:
+                    normalized.append(tag)
+    return normalized
+
+
+def _extract_result_people_slugs(result: Dict[str, Any]) -> Set[str]:
+    """Extract normalized people entity slugs from a recall result's tags and metadata."""
+    memory = result.get("memory") or result
+    slugs: Set[str] = set()
+
+    tags = memory.get("tags") or []
+    if isinstance(tags, list):
+        for tag in tags:
+            if isinstance(tag, str) and tag.lower().startswith("entity:people:"):
+                slug = tag.lower().split(":", 2)[-1].strip("-")
+                if slug:
+                    slugs.add(slug)
+
+    metadata = memory.get("metadata")
+    if isinstance(metadata, dict):
+        ent_section = metadata.get("entities")
+        if isinstance(ent_section, dict):
+            people = ent_section.get("people") or []
+            if isinstance(people, list):
+                for person in people:
+                    if isinstance(person, str):
+                        slug = re.sub(r"[^a-z0-9]+", "-", person.lower()).strip("-")
+                        if slug:
+                            slugs.add(slug)
+
+    return slugs
+
+
+def _result_conflicts_with_full_names(result: Dict[str, Any], query_full_names: List[str]) -> bool:
+    """Return True if result refers to a different person sharing a queried first name."""
+    if not query_full_names:
+        return False
+    people_slugs = _extract_result_people_slugs(result)
+    if not people_slugs:
+        return False
+
+    query_slugs = {name.replace(" ", "-") for name in query_full_names}
+    query_firsts = {name.split()[0] for name in query_full_names}
+
+    has_exact_full = any(
+        slug in query_slugs or any(slug.startswith(f"{qs}-") for qs in query_slugs)
+        for slug in people_slugs
+    )
+    if has_exact_full:
+        return False
+
+    return any(
+        "-" in slug
+        and slug.split("-")[0] in query_firsts
+        and not any(slug == qs or slug.startswith(f"{qs}-") for qs in query_slugs)
+        for slug in people_slugs
+    )
+
+
+def _apply_full_name_disambiguation(
+    results: List[Dict[str, Any]], query_full_names: List[str]
+) -> None:
+    """Boost exact full-name entity matches and penalize partial/conflicting first-name matches."""
+    if not query_full_names:
+        return
+
+    query_slugs = {name.replace(" ", "-") for name in query_full_names}
+    query_firsts = {name.split()[0] for name in query_full_names}
+
+    for result in results:
+        people_slugs = _extract_result_people_slugs(result)
+        if not people_slugs:
+            continue
+
+        has_exact_full = any(
+            slug in query_slugs or any(slug.startswith(f"{qs}-") for qs in query_slugs)
+            for slug in people_slugs
+        )
+        has_conflicting_full = not has_exact_full and any(
+            "-" in slug
+            and slug.split("-")[0] in query_firsts
+            and not any(slug == qs or slug.startswith(f"{qs}-") for qs in query_slugs)
+            for slug in people_slugs
+        )
+        has_only_bare_first = (
+            not has_exact_full
+            and not has_conflicting_full
+            and any(slug in query_firsts for slug in people_slugs)
+        )
+
+        delta = 0.0
+        if has_exact_full:
+            delta = 0.15
+        elif has_conflicting_full:
+            delta = -0.35
+        elif has_only_bare_first:
+            content = str((result.get("memory") or result).get("content") or "").lower()
+            if not any(full_name in content for full_name in query_full_names):
+                delta = -0.15
+
+        if delta != 0.0:
+            new_score = max(0.0, float(result.get("final_score", 0.0)) + delta)
+            result["final_score"] = new_score
+            result["score"] = new_score
+            result.setdefault("score_components", {})["entity_disambiguation"] = delta
+
+
 def _extract_entities_from_results(results: List[Dict[str, Any]]) -> Set[str]:
     """
     Extract entity names (people, places) from seed result metadata.
@@ -1528,6 +1711,18 @@ def _extract_entities_from_results(results: List[Dict[str, Any]]) -> Set[str]:
                     name = tag.split(":")[-1].replace("-", " ").strip()
                     if name:
                         entities.add(name)
+
+    # Drop bare single-token names when a multi-token name with the same first token exists
+    # (e.g. "alex panagis" subsumes bare "alex").
+    multi_token_firsts = {
+        tokens[0] for entity in entities for tokens in [entity.split()] if len(tokens) >= 2
+    }
+    if multi_token_firsts:
+        entities = {
+            entity
+            for entity in entities
+            if len(entity.split()) >= 2 or entity not in multi_token_firsts
+        }
 
     return entities
 
@@ -1587,7 +1782,45 @@ def _expand_entity_memories(
     if not entities:
         return []
 
-    logger.debug("Entity expansion: found entities %s", entities)
+    query_full_names = _extract_query_full_names(query_text)
+    query_full_set = set(query_full_names)
+    query_full_first_tokens = {name.split()[0] for name in query_full_names}
+
+    # Filter out ambiguous single-token first names or conflicting full names when the
+    # query specifies a full name (e.g. "Alex Panagis" blocks bare "alex" and "alex beck").
+    if query_full_first_tokens:
+        filtered_entities: Set[str] = set()
+        for entity in entities:
+            tokens = entity.split()
+            if not tokens:
+                continue
+            if len(tokens) == 1 and tokens[0] in query_full_first_tokens:
+                continue
+            if (
+                len(tokens) >= 2
+                and tokens[0] in query_full_first_tokens
+                and entity not in query_full_set
+                and not any(entity.startswith(f"{qfn} ") for qfn in query_full_names)
+            ):
+                continue
+            filtered_entities.add(entity)
+        entities = filtered_entities
+
+    if not entities:
+        return []
+
+    # Prefer multi-token entities (especially those matching a queried full name) over
+    # single-token entities so full-name expansion runs first.
+    ordered_entities = sorted(
+        entities,
+        key=lambda ent: (
+            0 if ent in query_full_set else (1 if len(ent.split()) >= 2 else 2),
+            -len(ent.split()),
+            ent,
+        ),
+    )
+
+    logger.debug("Entity expansion: found entities %s", ordered_entities)
 
     expanded: Dict[str, Dict[str, Any]] = {}
     total_added = 0
@@ -1595,20 +1828,25 @@ def _expand_entity_memories(
     # Add any required tag filters (e.g., conversation tag)
     base_filters = list(additional_tag_filters) if additional_tag_filters else []
 
-    for entity in list(entities)[:5]:  # Limit to 5 entities
+    for entity in ordered_entities[:5]:  # Limit to 5 entities
         if total_added >= total_limit:
             break
 
-        # Search for entity tag (prefix match) + any additional filters
+        # Search for entity tag + any additional filters.
+        # Single-token people entities use exact match so "entity:people:alex" cannot
+        # prefix-match "entity:people:alex-beck". Multi-token entities use prefix match
+        # so "entity:people:alex-panagis" still matches role-suffixed variants.
+        is_multi_token = len(entity.split()) >= 2
         entity_slug = entity.lower().replace(" ", "-")
         entity_tags = [f"entity:people:{entity_slug}"] + base_filters
+        entity_tag_match = "prefix" if is_multi_token else "exact"
 
         try:
             entity_results = vector_filter_only_tag_search(
                 qdrant_client,
                 entity_tags,
                 "all" if base_filters else "any",  # Must match all tags if filtering
-                "prefix",  # tag_match
+                entity_tag_match,
                 limit_per_entity,
                 seen_ids,
             )
@@ -1616,9 +1854,13 @@ def _expand_entity_memories(
             logger.exception("Entity expansion search failed for %s", entity)
             continue
 
+        expansion_boost = 0.20 if is_multi_token else 0.15
+
         for result in entity_results:
             result_id = str(result.get("id") or (result.get("memory") or {}).get("id") or "")
             if not result_id or result_id in seen_ids:
+                continue
+            if query_full_names and _result_conflicts_with_full_names(result, query_full_names):
                 continue
 
             # Mark as entity-expanded result
@@ -1632,9 +1874,9 @@ def _expand_entity_memories(
                 query_tokens,
                 context_profile,
             )
-            components["entity_expansion"] = 0.15  # Small boost for entity matches
+            components["entity_expansion"] = expansion_boost
             result.setdefault("score_components", {}).update(components)
-            result["final_score"] = final_score + 0.15
+            result["final_score"] = final_score + expansion_boost
             result["score"] = result["final_score"]
 
             if result_id not in expanded:
@@ -2016,6 +2258,15 @@ def handle_recall(
 
     tag_filters = normalize_tag_list(tags_param)
 
+    # Optional query-time entity filter (issue #71): constrain recall results
+    # to memories carrying specific entity tag(s) before expansion begins.
+    entity_filter_input = _split_multi_value(
+        request.args.getlist("entity_filter") or request.args.get("entity_filter")
+    )
+    entity_filter_tags = _normalize_entity_filter_tags(entity_filter_input)
+    if entity_filter_tags:
+        tag_filters = list(dict.fromkeys(tag_filters + entity_filter_tags))
+
     # Parse exclude_tags parameter
     exclude_tags_input = _split_multi_value(
         request.args.getlist("exclude_tags") or request.args.get("exclude_tags")
@@ -2057,7 +2308,7 @@ def handle_recall(
     )
     expand_respect_tags = _parse_bool_param(
         request.args.get("expand_respect_tags"),
-        False,
+        bool(entity_filter_tags),
     )
     # Opt-in scope fallback (issue #130): when tag scoping plus a semantic
     # query leaves the response under the requested limit, fill the remaining
@@ -2723,6 +2974,14 @@ def handle_recall(
                 components["temporal"] = relative_recency
             results.sort(key=_score_sort_key)
 
+    # Full-name entity disambiguation (issue #71): when the query names a specific
+    # full person (e.g. "Alex Panagis"), boost exact full-name entity matches and
+    # penalize partial/conflicting first-name matches (e.g. "Alex Beck" / bare "Alex").
+    query_full_names = _extract_query_full_names(query_text) if query_text else []
+    if query_full_names and sort_param == "score" and results:
+        _apply_full_name_disambiguation(results, query_full_names)
+        results.sort(key=_score_sort_key)
+
     pre_filter_count = len(results)
 
     # Apply adaptive score floor: detect a pronounced dropoff without discarding most results.
@@ -2985,6 +3244,8 @@ def handle_recall(
         response["recency_bias"] = "on"
     if exclude_tags:
         response["exclude_tags"] = exclude_tags
+    if entity_filter_tags:
+        response["entity_filter"] = entity_filter_tags
     if state_filter_info is not None:
         response["state_filter"] = state_filter_info
     response["tag_mode"] = tag_mode

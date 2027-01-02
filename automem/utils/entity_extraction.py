@@ -245,6 +245,21 @@ def extract_entities(content: str) -> Dict[str, List[str]]:
 
     cleaned_sets["tools"].difference_update(cleaned_sets["people"])
 
+    # Suppress bare first-name people entities when a full name sharing that
+    # first name is extracted from the same text (e.g. "Alex Panagis" -> drop "Alex").
+    full_people_first_tokens = {
+        tokens[0]
+        for name in cleaned_sets["people"]
+        for tokens in [name.lower().split()]
+        if len(tokens) >= 2
+    }
+    if full_people_first_tokens:
+        cleaned_sets["people"] = {
+            name
+            for name in cleaned_sets["people"]
+            if len(name.split()) >= 2 or name.lower() not in full_people_first_tokens
+        }
+
     cleaned = {
         key: sorted({value for value in values if value}) for key, values in cleaned_sets.items()
     }
