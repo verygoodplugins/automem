@@ -1090,31 +1090,32 @@ class MemoryConsolidator:
             return []
 
         # LIMIT alone still scans and sorts the entire remaining collection.
-        # Bound both ends of each scan and exclude new IDs beyond the initial max.
+        # Use nonnegative [lo, hi) ranges. FalkorDB 4.14.12 returns an empty
+        # first page for id(m) > -1, even when node zero exists.
         page_size = _resultset_cap(self.graph, 5000)
         page_query = f"""
             MATCH (m:Memory)
-            WHERE {where_clause} AND id(m) > $after AND id(m) <= $end
+            WHERE {where_clause} AND id(m) >= $lo AND id(m) < $hi
             RETURN id(m) AS node_id, m.id AS id, m.timestamp AS timestamp,
                    m.importance AS importance, m.last_accessed AS last_accessed,
                    m.relevance_score AS old_score
             ORDER BY node_id
         """
         rows: List[Sequence[Any]] = []
-        after = -1
-        while after < last:
-            end = min(after + page_size, last)
-            page = self._query_graph(page_query, {**params, "after": after, "end": end})
+        lo = 0
+        while lo <= last:
+            hi = min(lo + page_size, last + 1)
+            page = self._query_graph(page_query, {**params, "lo": lo, "hi": hi})
             if not page:
                 # Archived, filtered or deleted nodes can leave a whole range empty.
-                after = end
+                lo = hi
                 continue
             # The configured result cap may be unreadable. Even on a short page
             # only advance past the rows we received.
             for row in page:
-                if not after < row[0] <= end:
+                if not lo <= row[0] < hi:
                     raise RuntimeError("Decay scan returned out-of-order node IDs")
-                after = row[0]
+                lo = row[0] + 1
                 rows.append(row)
 
         if len(rows) != expected:
