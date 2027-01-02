@@ -2,6 +2,60 @@
 
 All notable changes to AutoMem will be documented in this file.
 
+## [0.19.0](https://github.com/verygoodplugins/automem/compare/v0.18.0...v0.19.0) (2027-01-02)
+
+
+### Features
+
+* **api:** store a memory and its associations in one graph write ([#376](https://github.com/verygoodplugins/automem/issues/376)) ([b6cdc47](https://github.com/verygoodplugins/automem/commit/b6cdc476c6315af2d43ceaf74514357139597e77))
+* **embedding:** support local Voyage Nano queries ([#356](https://github.com/verygoodplugins/automem/issues/356)) ([f856b83](https://github.com/verygoodplugins/automem/commit/f856b83092ae91a232dfdb2913858cbaaf04c02e))
+
+
+### Bug Fixes
+
+* **api:** accept and validate `t_valid`/`t_invalid` in `POST /memory/batch` ([#368](https://github.com/verygoodplugins/automem/issues/368)) ([58f4854](https://github.com/verygoodplugins/automem/commit/58f4854bb0b1a65911fc61f8d2d35d4fced8d9f1))
+* **api:** persist batch memories before queuing embeddings ([#298](https://github.com/verygoodplugins/automem/issues/298)) ([b6b5ca7](https://github.com/verygoodplugins/automem/commit/b6b5ca7bd609b9a2f69685b28a2e344567efc311))
+* **api:** re-embed every memory, not only the first 10,000 ([#391](https://github.com/verygoodplugins/automem/issues/391)) ([ba158fb](https://github.com/verygoodplugins/automem/commit/ba158fbec31bc73776f6b6500a119a195686d027))
+* **api:** set updated_at to the current time on PATCH /memory ([#353](https://github.com/verygoodplugins/automem/issues/353)) ([9b1db14](https://github.com/verygoodplugins/automem/commit/9b1db14257bfd460a6861d06e0ec0b5e84b0ccd0))
+* **api:** validate content on PATCH /memory ([#378](https://github.com/verygoodplugins/automem/issues/378)) ([4722f2e](https://github.com/verygoodplugins/automem/commit/4722f2e8a6dc1b5c0991578795121b1e2adc88e7))
+* **api:** validate importance and confidence on PATCH /memory ([#379](https://github.com/verygoodplugins/automem/issues/379)) ([d0569ee](https://github.com/verygoodplugins/automem/commit/d0569eeb950f0db2d39c2fa994888e35c12cd814))
+* **config:** migrate default gpt-4o-mini model to gpt-6-luna ([#366](https://github.com/verygoodplugins/automem/issues/366)) ([afb717f](https://github.com/verygoodplugins/automem/commit/afb717fbd43b7c55b13f9d0c10b14d0c0b314fcb))
+* **config:** use OpenAI's address when OPENAI_BASE_URL is blank ([#383](https://github.com/verygoodplugins/automem/issues/383)) ([bf0e989](https://github.com/verygoodplugins/automem/commit/bf0e989b8722fd8f67e7e6e2d1ca3f697f35867e))
+* **consolidation:** include the first decay page on FalkorDB 4.14 ([#394](https://github.com/verygoodplugins/automem/issues/394)) ([e812a0b](https://github.com/verygoodplugins/automem/commit/e812a0bf3654bd740ef9ee9c7c44b85a09211bc9))
+* **consolidation:** make cluster meta-memory creation idempotent ([#360](https://github.com/verygoodplugins/automem/issues/360)) ([a598b41](https://github.com/verygoodplugins/automem/commit/a598b410e328c4988baaf0e8425a5f1eeb71b755))
+* **consolidation:** page decay past the graph result limit ([#393](https://github.com/verygoodplugins/automem/issues/393)) ([182e896](https://github.com/verygoodplugins/automem/commit/182e8962bf1a6efa5d58cd6196450fea3fd7e788))
+* **consolidation:** reject concurrent POST /consolidate runs and expose the active run ([#301](https://github.com/verygoodplugins/automem/issues/301)) ([fe297c5](https://github.com/verygoodplugins/automem/commit/fe297c5f1d4a6e317dd212bb9d3d008b1f3df88d))
+* **consolidation:** skip excluded types in decay vector updates ([#395](https://github.com/verygoodplugins/automem/issues/395)) ([649cb58](https://github.com/verygoodplugins/automem/commit/649cb5834cc00e988eff39c4d1d49885b95fc68c))
+* **consolidation:** stop inferring conflicts from dissimilarity ([#392](https://github.com/verygoodplugins/automem/issues/392)) ([accfd7c](https://github.com/verygoodplugins/automem/commit/accfd7c378f902b5a8e8caba24ae7ca5bdc5b29d))
+* **docker:** bind the local API to loopback by default ([#380](https://github.com/verygoodplugins/automem/issues/380)) ([e8e556f](https://github.com/verygoodplugins/automem/commit/e8e556f56d9bf0df74f6a446cd594076a1027c9e))
+* **docker:** pin Railway FalkorDB Dockerfile to v4.20.7 ([#359](https://github.com/verygoodplugins/automem/issues/359)) ([19f6507](https://github.com/verygoodplugins/automem/commit/19f6507fd80c7abe16f4cd07094d07d6027e8c6c))
+* **embedding:** choose the provider again after a late Qdrant connection ([#385](https://github.com/verygoodplugins/automem/issues/385)) ([4130ad9](https://github.com/verygoodplugins/automem/commit/4130ad9652aa13ebc8a0768b4738bd2415aaab40))
+* **embedding:** do not save placeholder vectors when the provider fails ([#386](https://github.com/verygoodplugins/automem/issues/386)) ([686d0aa](https://github.com/verygoodplugins/automem/commit/686d0aaf06d9839885f6d6c8149477d37dea04a7))
+* **embedding:** retry only the texts that the provider failed on ([#389](https://github.com/verygoodplugins/automem/issues/389)) ([050e83f](https://github.com/verygoodplugins/automem/commit/050e83f542c8568dfbbc13f43b0aa86ab0ceec65))
+* **enrichment:** keep summaries of text without spaces from shrinking to one word ([#344](https://github.com/verygoodplugins/automem/issues/344)) ([e9b0b6d](https://github.com/verygoodplugins/automem/commit/e9b0b6d91ddc616c97ca6bcacaf790abf88c8826))
+* **enrichment:** wait for pending embedding before semantic linking ([#297](https://github.com/verygoodplugins/automem/issues/297)) ([5d7659e](https://github.com/verygoodplugins/automem/commit/5d7659e83e8e94cfee330afafb704b0b035538a2))
+* keep non-ASCII letters when extracting recall keywords ([#305](https://github.com/verygoodplugins/automem/issues/305)) ([ac91e16](https://github.com/verygoodplugins/automem/commit/ac91e1618224469f55ec3a0487b9dc2faf603417))
+* **recall:** count hyphenated and underscored query terms found in the content ([#345](https://github.com/verygoodplugins/automem/issues/345)) ([f574366](https://github.com/verygoodplugins/automem/commit/f5743667785afdd63c216f8228bb0b3c0bb9bcdd))
+* **recall:** preserve distinct memories during deduplication ([#282](https://github.com/verygoodplugins/automem/issues/282)) ([d368e22](https://github.com/verygoodplugins/automem/commit/d368e22e8b8d79050bf4c0510b63338d2d047fc8))
+* **recall:** reward complementary fields and whole metadata tokens ([#375](https://github.com/verygoodplugins/automem/issues/375)) ([806a0ec](https://github.com/verygoodplugins/automem/commit/806a0ec8ac9219b4cca786955e9d5fdf1dfcc6bd))
+* **recall:** use explicit hints for coding language and style ([#384](https://github.com/verygoodplugins/automem/issues/384)) ([ff5414d](https://github.com/verygoodplugins/automem/commit/ff5414d0f7edeb53d0d569e5b866b61940f9ca3e))
+* **scripts:** leave a memory unchanged when reclassification fails ([#382](https://github.com/verygoodplugins/automem/issues/382)) ([ede8c7b](https://github.com/verygoodplugins/automem/commit/ede8c7bc2d067b70c04442fbdd425fccc8b4ec2b))
+* **sync:** find and replace vectors that belong to an older text ([#390](https://github.com/verygoodplugins/automem/issues/390)) ([9679bff](https://github.com/verygoodplugins/automem/commit/9679bff99603da9205d18a66b24d0482a88406d9))
+* **viewer:** keep the request path out of the redirect script ([#349](https://github.com/verygoodplugins/automem/issues/349)) ([9f2a7b3](https://github.com/verygoodplugins/automem/commit/9f2a7b33fe7e8cd6458c990d80fc771d6ab2147a))
+
+
+### Performance Improvements
+
+* **recall:** add a guarded metadata index with shadow comparisons ([#365](https://github.com/verygoodplugins/automem/issues/365)) ([8e825a9](https://github.com/verygoodplugins/automem/commit/8e825a9df23701c5cfdf587676b86afe43723c6d))
+* **recall:** batch graph reads and trace request latency ([#358](https://github.com/verygoodplugins/automem/issues/358)) ([f8b3088](https://github.com/verygoodplugins/automem/commit/f8b30882e3029b9ca43d1b7611c6cf479104ea8d))
+* **recall:** batch keyword and trending relationship reads ([#374](https://github.com/verygoodplugins/automem/issues/374)) ([10c1f66](https://github.com/verygoodplugins/automem/commit/10c1f66968bfb532496ba0ddebf62350349c3291))
+* **recall:** index searchable metadata values and compare ranked hits ([#372](https://github.com/verygoodplugins/automem/issues/372)) ([beea989](https://github.com/verygoodplugins/automem/commit/beea98959e32d4f787c8206cb88b4ecd32209d09))
+* **recall:** load full nodes only for metadata matches ([#370](https://github.com/verygoodplugins/automem/issues/370)) ([83801e7](https://github.com/verygoodplugins/automem/commit/83801e7675e1fd81d8ecd7bf2ec9be0116556b8e))
+* **recall:** load independent query candidates in parallel ([#352](https://github.com/verygoodplugins/automem/issues/352)) ([c7466df](https://github.com/verygoodplugins/automem/commit/c7466df3260c10ef0e1d004a458a390e2132a263))
+* **recall:** overlap metadata scans with vector search ([#354](https://github.com/verygoodplugins/automem/issues/354)) ([baeecd4](https://github.com/verygoodplugins/automem/commit/baeecd46a1898a087a26c162658c08d3a4a761ed))
+* **recall:** score metadata keywords inline during graph scans ([#355](https://github.com/verygoodplugins/automem/issues/355)) ([147ef26](https://github.com/verygoodplugins/automem/commit/147ef26e3838c5ee2247b91abea889db5a9eaf59))
+* **recall:** separate query embedding and Qdrant timings ([#363](https://github.com/verygoodplugins/automem/issues/363)) ([4fc40d8](https://github.com/verygoodplugins/automem/commit/4fc40d8bd580a33bf060b81383a1b05c44297474))
+
 ## [0.18.0](https://github.com/verygoodplugins/automem/compare/v0.17.0...v0.18.0) (2026-12-26)
 
 
