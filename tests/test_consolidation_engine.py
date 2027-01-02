@@ -346,3 +346,126 @@ def test_failed_consolidation_records_when_it_stopped(dummy_graph, monkeypatch) 
     assert result["error"] == "graph went away"
     started = datetime.fromisoformat(result["started_at"])
     assert datetime.fromisoformat(result["completed_at"]) >= started
+
+
+def test_cluster_similar_memories_uses_deterministic_signature(dummy_graph) -> None:
+    rows = [
+        ["m1", "Alpha one", [1.0, 0.0], "Insight"],
+        ["m2", "Alpha two", [0.99, 0.01], "Insight"],
+        ["m3", "Alpha three", [0.98, 0.02], "Pattern"],
+        ["m4", "Alpha four", [0.97, 0.03], "Insight"],
+        ["m5", "Alpha five", [0.96, 0.04], "Pattern"],
+    ]
+
+    dummy_graph.cluster_rows = list(rows)
+    first = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+
+    dummy_graph.cluster_rows = list(reversed(rows))
+    second = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+
+    assert len(first) == 1
+    assert len(second) == 1
+    assert first[0]["cluster_id"] == second[0]["cluster_id"]
+    assert first[0]["cluster_signature"] == second[0]["cluster_signature"]
+    assert first[0]["memory_ids"] == ["m1", "m2", "m3", "m4", "m5"]
+    assert second[0]["memory_ids"] == ["m1", "m2", "m3", "m4", "m5"]
+
+    dummy_graph.cluster_rows = rows + [["m6", "Alpha six", [0.95, 0.05], "Insight"]]
+    expanded = MemoryConsolidator(dummy_graph).cluster_similar_memories()
+    assert expanded[0]["cluster_id"] != first[0]["cluster_id"]
+    assert expanded[0]["cluster_signature"] != first[0]["cluster_signature"]
+
+
+def test_consolidate_cluster_is_idempotent_across_reruns() -> None:
+    """Re-running cluster consolidation on an unchanged graph must not duplicate MetaMemory nodes or SUMMARIZES edges."""
+
+    class MetaTrackingGraph:
+        def __init__(self, cluster_rows: List[List[Any]]) -> None:
+            self.cluster_rows = cluster_rows
+            self.meta_nodes: List[Dict[str, Any]] = []
+            self.summarizes_edges: List[tuple[str, str]] = []
+
+        def query(self, query: str, params: Dict[str, Any] | None = None) -> Any:
+            params = params or {}
+            if "WHERE m.embeddings IS NOT NULL" in query:
+                return SimpleNamespace(result_set=self.cluster_rows)
+
+            if "MetaMemory" in query and "SUMMARIZES" not in query:
+                if "MERGE" in query:
+                    existing = next(
+                        (node for node in self.meta_nodes if node["id"] == params["id"]),
+                        None,
+                    )
+                    if existing is None:
+                        node = {
+                            "id": params["id"],
+                            "content": params["content"],
+                            "cluster_size": params["size"],
+                            "cluster_signature": params.get("signature"),
+                            "timestamp": params["timestamp"],
+                            "consolidation_count": 1,
+                        }
+                        self.meta_nodes.append(node)
+                        return SimpleNamespace(result_set=[[True]])
+                    existing["content"] = params["content"]
+                    existing["cluster_size"] = params["size"]
+                    existing["cluster_signature"] = params.get("signature")
+                    existing["updated_at"] = params["timestamp"]
+                    existing["consolidation_count"] += 1
+                    return SimpleNamespace(result_set=[[False]])
+
+                # Unconditional CREATE duplicates nodes on every call
+                self.meta_nodes.append(
+                    {
+                        "id": params["id"],
+                        "content": params["content"],
+                        "cluster_size": params["size"],
+                        "timestamp": params["timestamp"],
+                    }
+                )
+                return SimpleNamespace(result_set=[])
+
+            if "SUMMARIZES" in query:
+                edge = (str(params["meta_id"]), str(params["mem_id"]))
+                if "MERGE" in query:
+                    if edge not in self.summarizes_edges:
+                        self.summarizes_edges.append(edge)
+                else:
+                    self.summarizes_edges.append(edge)
+                return SimpleNamespace(result_set=[])
+
+            return SimpleNamespace(result_set=[])
+
+    graph = MetaTrackingGraph(
+        [
+            ["m1", "Alpha one", [1.0, 0.0], "Insight"],
+            ["m2", "Alpha two", [0.99, 0.01], "Insight"],
+            ["m3", "Alpha three", [0.98, 0.02], "Pattern"],
+            ["m4", "Alpha four", [0.97, 0.03], "Insight"],
+            ["m5", "Alpha five", [0.96, 0.04], "Pattern"],
+        ]
+    )
+    consolidator = MemoryConsolidator(graph)
+
+    dry = consolidator.consolidate(mode="cluster", dry_run=True)
+    assert dry["success"] is True
+    assert graph.meta_nodes == []
+    assert graph.summarizes_edges == []
+
+    first = consolidator.consolidate(mode="cluster", dry_run=False)
+    assert first["success"] is True
+    assert first["steps"]["cluster"]["meta_memories_created"] == 1
+    assert first["steps"]["cluster"]["meta_memories_updated"] == 0
+    assert len(graph.meta_nodes) == 1
+    assert len(graph.summarizes_edges) == 5
+
+    second = consolidator.consolidate(mode="cluster", dry_run=False)
+    assert second["success"] is True
+    assert second["steps"]["cluster"]["meta_memories_created"] == 0
+    assert second["steps"]["cluster"]["meta_memories_updated"] == 1
+    assert len(graph.meta_nodes) == 1
+    assert len(graph.summarizes_edges) == 5
+    assert (
+        first["steps"]["cluster"]["sample_clusters"][0]["cluster_id"]
+        == second["steps"]["cluster"]["sample_clusters"][0]["cluster_id"]
+    )
