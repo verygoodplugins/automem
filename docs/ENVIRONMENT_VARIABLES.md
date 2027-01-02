@@ -697,8 +697,9 @@ fails on a batch, the worker embeds its texts one by one, stores those that work
 and retries only the others, so a text that the provider always refuses does not
 hold back the rest. When a text fails, a short test text shows whether the
 provider works at all. If it does not, the remaining texts wait for the next
-attempt without a call for each of them. `POST /memory/batch` does the same, and
-leaves the memories without a vector to the worker. Failed items stay
+attempt without a call for each of them. `POST /memory/batch` with
+`"sync_embeddings": true` does the same, and leaves the memories without a vector
+to the worker. Failed items stay
 inflight until success or exhaustion, so duplicate API enqueues do not create
 concurrent retries. `/health.embedding` exposes successes, failed attempts,
 retries, exhausted memories, skipped deleted memories, last error and queue counts.
@@ -717,8 +718,8 @@ Background retries suppress automatic placeholder fallback after a real provider
 fails, allowing the failure to be retried and counted. An explicitly configured
 `EMBEDDING_PROVIDER=placeholder` continues to work for local/dev installations.
 
-`PATCH /memory/<id>` and `POST /memory/batch` embed by themselves, and they do not save
-such a placeholder either. When the provider fails or returns another size than the
+`PATCH /memory/<id>` and `POST /memory/batch` with `"sync_embeddings": true` embed by
+themselves, and they do not save such a placeholder either. When the provider fails or returns another size than the
 collection has, they leave the memory to the background worker. A PATCH that changed the
 text also removes the vector of the old text. Until the memory has its new vector, semantic
 recall cannot find it, and `/health` reports `degraded` with `sync_status: drift_detected`.
