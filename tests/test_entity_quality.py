@@ -331,3 +331,96 @@ def test_brandlike_token_pairs_rejected_on_slug_path_without_context() -> None:
 
     assert result.accepted is False
     assert result.reason == "low_signal_people_slug"
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "cache-performance",
+        "tcp-proxy",
+        "framer-motion",
+        "keep-stripe",
+        "server-vad",
+        "mac-catalyst",
+        "google-calendar",
+        "raspberry-pi",
+        "mile-method",
+        "loading-suredash",
+        "solana-agent",
+        "locomo-benchmark",
+        "rag-implementation",
+        "decap-cms",
+        "watapana-tattoo",
+    ],
+)
+def test_issue181_word_pair_noise_is_not_accepted_as_people(slug: str) -> None:
+    from automem.utils.entity_quality import validate_entity_slug
+
+    result = validate_entity_slug("people", slug)
+
+    assert result.accepted is False
+    assert result.reason == "low_signal_people_slug"
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "needs-jack",
+        "jack-mentions",
+        "demonstrates-steve",
+        "loading-dashboard",
+        "asking-alice",
+        "bob-confirmed",
+    ],
+)
+def test_issue181_verb_person_fragments_are_rejected(slug: str) -> None:
+    from automem.utils.entity_quality import validate_entity_slug
+
+    result = validate_entity_slug("people", slug)
+
+    assert result.accepted is False
+    assert result.reason == "low_signal_people_slug"
+
+
+@pytest.mark.parametrize("slug", ["jack-s", "alex-a", "j-s"])
+def test_issue181_two_token_single_letter_people_slugs_are_rejected(slug: str) -> None:
+    from automem.utils.entity_quality import validate_entity_slug
+
+    result = validate_entity_slug("people", slug)
+
+    assert result.accepted is False
+    assert result.reason == "non_name_people_slug"
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "alan-turing",
+        "ian-fleming",
+        "peyton-manning",
+        "samantha-power",
+        "robert-stack",
+        "mac-miller",
+        "priya-j-raman",
+        "jean-de-gaulle",
+    ],
+)
+def test_issue181_real_people_names_are_not_false_positived(slug: str) -> None:
+    from automem.utils.entity_quality import validate_entity_slug
+
+    result = validate_entity_slug("people", slug)
+
+    assert result.accepted is True
+    assert result.canonical_slug == slug
+
+
+def test_issue181_corpus_brands_are_not_hardcoded_in_validator_source() -> None:
+    """Issue #181 rules must be general, not corpus-specific brand deny entries."""
+    import inspect
+
+    from automem.utils import entity_quality
+
+    source = inspect.getsource(entity_quality)
+    for brand in ("suredash", "watapana", "locomo", "solana", "framer", "decap", "google"):
+        assert f'"{brand}"' not in source
+        assert f"'{brand}'" not in source

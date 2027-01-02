@@ -98,28 +98,64 @@ _GENERIC_ENTITY_TOKENS = {
 
 _ACTION_PREFIXES = {
     "add",
+    "ask",
     "build",
+    "check",
     "clean",
     "cleaned",
     "complete",
+    "configure",
+    "confirm",
     "create",
+    "demonstrate",
     "deploy",
     "deployed",
+    "describe",
+    "disable",
+    "discuss",
+    "enable",
+    "explain",
     "fix",
+    "follow",
+    "handle",
+    "include",
+    "install",
+    "keep",
+    "launch",
+    "load",
+    "manage",
+    "mention",
+    "migrate",
+    "need",
+    "note",
+    "provide",
     "pull",
     "push",
     "reach",
     "recall",
     "reclaim",
     "remove",
+    "replace",
     "reply",
+    "report",
+    "request",
+    "require",
     "retry",
+    "review",
     "run",
+    "schedule",
+    "send",
+    "share",
+    "ship",
     "show",
     "start",
     "started",
+    "support",
     "sync",
     "update",
+    "use",
+    "validate",
+    "want",
     "write",
 }
 
@@ -140,6 +176,20 @@ _ACTION_STATUS_ROOTS = (
     "start",
     "sync",
     "update",
+)
+
+_ACTION_VERB_ROOTS = frozenset(_ACTION_PREFIXES | set(_ACTION_STATUS_ROOTS))
+
+_VERB_INFLECTIONS = (
+    ("", ""),
+    ("s", ""),
+    ("es", ""),
+    ("ed", ""),
+    ("ed", "e"),
+    ("ing", ""),
+    ("ing", "e"),
+    ("ied", "y"),
+    ("ies", "y"),
 )
 
 _ABSTRACT_SINGLETON_SUFFIXES = ("acy", "ment", "ness")
@@ -194,32 +244,126 @@ _NON_PERSON_COMMON_TOKENS = {
     "highlight",
     "highlights",
     "line",
+    "method",
+    "methods",
+    "motion",
     "plugin",
     "plugins",
+    "raspberry",
+    "tattoo",
     "today",
     "tomorrow",
     "yesterday",
 }
 
 _NON_PERSON_TECH_TOKENS = {
+    "agent",
+    "agents",
     "api",
     "app",
+    "auth",
+    "backend",
+    "benchmark",
+    "benchmarks",
     "bot",
+    "browser",
+    "cache",
+    "caching",
+    "calendar",
+    "catalyst",
     "cli",
+    "client",
     "cloud",
+    "cluster",
+    "cms",
+    "compiler",
     "compose",
+    "container",
+    "containers",
+    "daemon",
+    "dashboard",
     "data",
+    "database",
     "db",
+    "debug",
+    "deployment",
+    "dns",
     "docker",
+    "endpoint",
+    "endpoints",
+    "engine",
+    "framework",
+    "frontend",
+    "gateway",
+    "gpu",
+    "http",
     "hub",
+    "implementation",
+    "index",
+    "infra",
+    "infrastructure",
+    "interface",
+    "kernel",
+    "latency",
+    "library",
+    "linux",
+    "localhost",
+    "logger",
+    "logging",
+    "metric",
+    "metrics",
+    "middleware",
+    "migration",
     "model",
+    "module",
+    "network",
+    "oauth",
+    "package",
+    "parser",
+    "payload",
+    "performance",
     "pipeline",
     "platform",
+    "protocol",
+    "proxy",
+    "query",
+    "queue",
+    "repo",
+    "repository",
+    "router",
+    "runtime",
+    "schema",
+    "script",
     "sdk",
+    "search",
+    "server",
+    "servers",
     "service",
+    "socket",
+    "sql",
+    "ssh",
+    "ssl",
+    "storage",
     "system",
+    "tcp",
+    "telemetry",
+    "terminal",
+    "timeout",
+    "tls",
+    "token",
+    "tokens",
     "tool",
     "tools",
+    "udp",
+    "ui",
+    "ux",
+    "vad",
+    "vector",
+    "version",
+    "vm",
+    "webhook",
+    "websocket",
+    "widget",
 }
 
 _GENERATED_PHRASE_TOKENS = {
@@ -395,27 +539,23 @@ def _looks_like_duration_or_count_slug(slug: str) -> bool:
     return False
 
 
+def _matches_verb_roots(token: str, roots: set[str] | frozenset[str] | tuple[str, ...]) -> bool:
+    for suffix, root_ending in _VERB_INFLECTIONS:
+        if token.endswith(suffix):
+            stem = token[: len(token) - len(suffix)]
+            if stem + root_ending in roots:
+                return True
+    return False
+
+
 def _looks_like_action_status_slug(parts: list[str]) -> bool:
     if len(parts) != 1:
         return False
+    return _matches_verb_roots(parts[0], _ACTION_STATUS_ROOTS)
 
-    token = parts[0]
-    # Undo each inflection to find the candidate root, e.g. "approving" -> "approve".
-    inflections = (
-        ("", ""),
-        ("s", ""),
-        ("ed", ""),
-        ("ed", "e"),
-        ("ing", ""),
-        ("ing", "e"),
-        ("ied", "y"),
-    )
-    for suffix, root_ending in inflections:
-        if token.endswith(suffix):
-            stem = token[: len(token) - len(suffix)]
-            if stem + root_ending in _ACTION_STATUS_ROOTS:
-                return True
-    return False
+
+def _is_action_verb_token(token: str) -> bool:
+    return _matches_verb_roots(token, _ACTION_VERB_ROOTS)
 
 
 def _looks_like_abstract_singleton_slug(parts: list[str]) -> bool:
@@ -502,9 +642,9 @@ def _has_person_name_shape(tokens: list[str]) -> bool:
     if len(tokens) == 1:
         return True
     if len(tokens) == 2:
-        return tokens[0] != tokens[1]
+        return len(tokens[0]) >= 2 and len(tokens[1]) >= 2 and tokens[0] != tokens[1]
     if len(tokens) == 3 and (len(tokens[1]) == 1 or tokens[1] in _PERSON_NAME_PARTICLES):
-        return tokens[0] != tokens[-1]
+        return len(tokens[0]) >= 2 and len(tokens[-1]) >= 2 and tokens[0] != tokens[-1]
     return False
 
 
@@ -648,6 +788,8 @@ def validate_entity_slug(
         ):
             if not vocabulary.isdisjoint(tokens):
                 return reject("low_signal_people_slug")
+        if any(_is_action_verb_token(token) for token in tokens):
+            return reject("low_signal_people_slug")
         if not _has_person_name_shape(tokens):
             return reject("non_name_people_slug")
         if _looks_tool_or_org_like(
