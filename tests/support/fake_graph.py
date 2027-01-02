@@ -220,6 +220,16 @@ class FakeGraph:
             ]
             return FakeResult(self._apply_result_limits(rows, query))
 
+        # Ids of the memories to embed again, in windows of node ids
+        if " ".join(query.split()).endswith("RETURN m.id AS id, m.timestamp AS timestamp"):
+            rows = [
+                [memory_id, memory.get("timestamp")]
+                for node_id, (memory_id, memory) in enumerate(self.memories.items())
+                if params["lo"] <= node_id < params["hi"]
+                and ("m.content IS NOT NULL" not in query or memory.get("content") is not None)
+            ]
+            return FakeResult(self._apply_result_limits(rows, query))
+
         # Text of a memory that the sync check queues again
         if query.strip() == "MATCH (m:Memory {id: $id}) RETURN m.content":
             memory = self.memories.get(params.get("id"))
@@ -558,11 +568,11 @@ class FakeGraph:
         ):
             rows = []
             for memory_id, memory in self.memories.items():
-                if memory.get("content") and memory_id in params.get("ids", [memory_id]):
+                if memory_id in params.get("ids", [memory_id]):
                     rows.append(
                         [
                             memory_id,
-                            memory.get("content", ""),
+                            memory.get("content"),
                             memory.get("tags", []),
                             memory.get("importance", 0.5),
                             memory.get("timestamp"),
@@ -573,7 +583,7 @@ class FakeGraph:
                             memory.get("last_accessed"),
                         ]
                     )
-            return FakeResult(rows)
+            return FakeResult(self._apply_result_limits(rows, query))
 
         if "MATCH (m:Memory)" in query and "RETURN m.id AS id" in query:
             excluded_types = params.get("excluded_types") or []

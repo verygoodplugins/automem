@@ -471,8 +471,7 @@ looked at no more than the first 10,000 (`RESULTSET_SIZE` of FalkorDB).
 The check cannot tell whether a vector itself is right. It does not see a placeholder or
 other wrong vector that was saved with the present text, nor other fields of a point that
 differ from the graph, such as tags after Qdrant refused an update that left the text as it
-was. `POST /admin/reembed` with `{"force": true}` repairs both, for the 10,000 newest
-memories at most (`RESULTSET_SIZE`).
+was. `POST /admin/reembed` with `{"force": true}` repairs both, for all memories.
 
 ### Recall Settings
 
